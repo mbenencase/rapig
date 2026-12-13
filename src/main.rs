@@ -10,6 +10,7 @@ use axum::{
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use parser::Config;
 use std::{
+    io::Write,
     net::{IpAddr, SocketAddr},
     process::ExitCode,
     sync::{
@@ -23,8 +24,9 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
-const CONFIG_PATH: &str = "./config.json";
-const LISTEN_ADDR: &str = "0.0.0.0:3000";
+const DEFAULT_CONFIG_PATH: &str = "./config.json";
+const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
+const DEFAULT_LOG_LEVEL: &str = "info";
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -42,19 +44,125 @@ struct AppState {
     http_client: reqwest::Client,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+struct Settings {
+    listen_addr: String,
+    config_path: String,
+    log_level: tracing::Level,
+}
+
+enum Startup {
+    Run(Settings),
+    Print(String),
+}
+
+fn usage() -> String {
+    format!(
+        "Usage: rapig [OPTIONS]
+
+Options:
+  --listen-addr <addr>  Address to listen on [env: RAPIG_LISTEN_ADDR] [default: {DEFAULT_LISTEN_ADDR}]
+  --config <path>       Config file to read [env: RAPIG_CONFIG] [default: {DEFAULT_CONFIG_PATH}]
+  --log-level <level>   One of trace, debug, info, warn, error [env: RAPIG_LOG_LEVEL] [default: {DEFAULT_LOG_LEVEL}]
+  --help                Print this help
+  --version             Print the version"
+    )
+}
+
+fn parse_log_level(value: &str) -> Result<tracing::Level, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "trace" => Ok(tracing::Level::TRACE),
+        "debug" => Ok(tracing::Level::DEBUG),
+        "info" => Ok(tracing::Level::INFO),
+        "warn" => Ok(tracing::Level::WARN),
+        "error" => Ok(tracing::Level::ERROR),
+        _ => Err(format!(
+            "invalid log level `{value}`: expected one of trace, debug, info, warn, error"
+        )),
+    }
+}
+
+fn resolve_settings() -> Result<Startup, String> {
+    let mut listen_addr = None;
+    let mut config_path = None;
+    let mut log_level = None;
+
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned());
+    while let Some(arg) = args.next() {
+        let (name, inline_value) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let setting = match name {
+            "--help" => return Ok(Startup::Print(usage())),
+            "--version" => {
+                return Ok(Startup::Print(format!(
+                    "rapig {}",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            "--listen-addr" => &mut listen_addr,
+            "--config" => &mut config_path,
+            "--log-level" => &mut log_level,
+            _ => return Err(format!("unknown argument `{name}`")),
+        };
+        let value = inline_value.or_else(|| args.next().filter(|next| !next.starts_with("--")));
+        let Some(value) = value else {
+            return Err(format!("flag `{name}` needs a value"));
+        };
+        *setting = Some(value);
+    }
+
+    let or_variable = |flag: Option<String>, variable: &str, default: &str| {
+        flag.or_else(|| {
+            std::env::var_os(variable)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| default.to_string())
+    };
+
+    Ok(Startup::Run(Settings {
+        listen_addr: or_variable(listen_addr, "RAPIG_LISTEN_ADDR", DEFAULT_LISTEN_ADDR),
+        config_path: or_variable(config_path, "RAPIG_CONFIG", DEFAULT_CONFIG_PATH),
+        log_level: parse_log_level(&or_variable(
+            log_level,
+            "RAPIG_LOG_LEVEL",
+            DEFAULT_LOG_LEVEL,
+        ))?,
+    }))
+}
+
+fn init_logging(level: tracing::Level) {
     tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(level)
         .init();
+}
 
-    let config = match parser::parse_config_from_file(CONFIG_PATH) {
+#[tokio::main]
+async fn main() -> ExitCode {
+    let settings = match resolve_settings() {
+        Ok(Startup::Run(settings)) => settings,
+        Ok(Startup::Print(text)) => {
+            let _ = writeln!(std::io::stdout(), "{text}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            init_logging(tracing::Level::INFO);
+            tracing::error!("error" = %e, "Failed to read the startup settings");
+            return ExitCode::FAILURE;
+        }
+    };
+    init_logging(settings.log_level);
+
+    let config = match parser::parse_config_from_file(&settings.config_path) {
         Ok(config) => config,
         Err(e) => {
             tracing::error!(
-                "gateway.config_path" = CONFIG_PATH,
+                "gateway.config_path" = %settings.config_path,
                 "error" = %e,
                 "Failed to load the config file"
             );
@@ -64,11 +172,11 @@ async fn main() -> ExitCode {
 
     let app = app_router(config);
 
-    let listener = match tokio::net::TcpListener::bind(LISTEN_ADDR).await {
+    let listener = match tokio::net::TcpListener::bind(&settings.listen_addr).await {
         Ok(listener) => listener,
         Err(e) => {
             tracing::error!(
-                "gateway.listen_addr" = LISTEN_ADDR,
+                "gateway.listen_addr" = %settings.listen_addr,
                 "error" = %e,
                 "Failed to bind the listen address"
             );
@@ -76,7 +184,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    tracing::info!("Gateway listening on {}", LISTEN_ADDR);
+    tracing::info!("Gateway listening on {}", settings.listen_addr);
 
     let served = axum::serve(
         listener,
@@ -86,7 +194,7 @@ async fn main() -> ExitCode {
 
     if let Err(e) = served {
         tracing::error!(
-            "gateway.listen_addr" = LISTEN_ADDR,
+            "gateway.listen_addr" = %settings.listen_addr,
             "error" = %e,
             "Gateway stopped serving"
         );
