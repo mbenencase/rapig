@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::{
     Router,
     extract::{Request, State},
-    http::{HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::Response,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -24,6 +24,17 @@ use tower_http::{
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
+const HOP_BY_HOP_HEADERS: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
 
 struct AppState {
     config: Config,
@@ -81,6 +92,22 @@ fn drop_invalid_request_id(mut req: Request<Body>) -> Request<Body> {
         req.headers_mut().remove(&REQUEST_ID);
     }
     req
+}
+
+fn remove_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let nominated: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
+        .collect();
+
+    for name in nominated {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP_HEADERS {
+        headers.remove(name);
+    }
 }
 
 fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
@@ -183,8 +210,14 @@ async fn proxy_handler(
 
     let downstream_url = upstream_url(endpoint, &path, &query);
 
+    let request_id = req.headers().get(&REQUEST_ID).cloned();
+
     let mut headers = req.headers().clone();
-    headers.remove(axum::http::header::HOST);
+    headers.remove(header::HOST);
+    remove_hop_by_hop_headers(&mut headers);
+    if let Some(request_id) = request_id {
+        headers.insert(REQUEST_ID.clone(), request_id);
+    }
 
     let too_large = Arc::new(AtomicBool::new(false));
     let too_large_flag = too_large.clone();
@@ -198,7 +231,7 @@ async fn proxy_handler(
 
     let start = Instant::now();
 
-    let res = state
+    let mut res = state
         .http_client
         .request(method.clone(), &downstream_url)
         .headers(headers)
@@ -223,14 +256,9 @@ async fn proxy_handler(
     let request_time = start.elapsed();
     let status_code = res.status();
 
-    let mut response_builder = axum::http::Response::builder().status(status_code);
-    if let Some(headers_mut) = response_builder.headers_mut() {
-        for (k, v) in res.headers() {
-            if k != REQUEST_ID {
-                headers_mut.insert(k, v.clone());
-            }
-        }
-    }
+    let mut response_headers = std::mem::take(res.headers_mut());
+    remove_hop_by_hop_headers(&mut response_headers);
+    response_headers.remove(&REQUEST_ID);
 
     tracing::info!(
         "trace_id" = %trace_id,
@@ -241,9 +269,11 @@ async fn proxy_handler(
         "gateway.upstream_url" = %downstream_url
     );
 
-    Ok(response_builder
-        .body(Body::from_stream(res.bytes_stream()))
-        .unwrap())
+    let mut response = Response::new(Body::from_stream(res.bytes_stream()));
+    *response.status_mut() = status_code;
+    *response.headers_mut() = response_headers;
+
+    Ok(response)
 }
 
 // ==========================================
@@ -253,7 +283,6 @@ async fn proxy_handler(
 mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
-    use axum::http::HeaderMap;
     use std::{net::SocketAddr, sync::Mutex};
     use tower::ServiceExt;
 
@@ -340,6 +369,52 @@ mod tests {
             .await
             .unwrap();
         (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn serve_gateway(app: Router) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    async fn raw_request(gateway: SocketAddr, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut client = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    async fn spawn_raw_upstream(response: &'static str) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&chunk[..read]);
+                }
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    fn has_header(upstream_saw: &str, name: &str) -> bool {
+        upstream_saw
+            .lines()
+            .any(|line| line.starts_with(&format!("{name}: ")))
     }
 
     fn request_ids(headers: &HeaderMap) -> Vec<String> {
@@ -589,6 +664,104 @@ mod tests {
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn test_hop_by_hop_request_headers_are_dropped() {
+        let app = gateway_to(spawn_echo_upstream().await);
+        let request = Request::builder()
+            .uri("/up")
+            .header("Connection", "keep-alive")
+            .header("Keep-Alive", "timeout=5")
+            .header("Proxy-Authenticate", "Basic")
+            .header("Proxy-Authorization", "Basic abc")
+            .header("Proxy-Connection", "keep-alive")
+            .header("TE", "trailers")
+            .header("Trailer", "Expires")
+            .header("Transfer-Encoding", "chunked")
+            .header("Upgrade", "websocket")
+            .header("Accept", "*/*")
+            .body(Body::empty())
+            .unwrap();
+
+        let (status, _, upstream_saw) = send(app, request).await;
+
+        assert_eq!(status, StatusCode::OK);
+        for name in HOP_BY_HOP_HEADERS {
+            assert!(!has_header(&upstream_saw, name), "{name} reached upstream");
+        }
+        assert!(upstream_saw.contains("accept: */*\n"));
+    }
+
+    #[tokio::test]
+    async fn test_connection_nominated_request_headers_are_dropped() {
+        let upstream = spawn_echo_upstream().await;
+        let request = Request::builder()
+            .uri("/up")
+            .header("Connection", "close, X-Secret-Hop")
+            .header("Connection", "X-SECOND-HOP")
+            .header("X-Secret-Hop", "1")
+            .header("x-second-hop", "2")
+            .header("X-Secret-Hop-Not", "kept")
+            .body(Body::empty())
+            .unwrap();
+
+        let (status, _, upstream_saw) = send(gateway_to(upstream), request).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!has_header(&upstream_saw, "x-secret-hop"));
+        assert!(!has_header(&upstream_saw, "x-second-hop"));
+        assert!(!has_header(&upstream_saw, "connection"));
+        assert!(upstream_saw.contains("x-secret-hop-not: kept\n"));
+
+        let request = Request::builder()
+            .uri("/up")
+            .header("Connection", "x-request-id")
+            .header("x-request-id", "abc-123")
+            .body(Body::empty())
+            .unwrap();
+
+        let (_, headers, upstream_saw) = send(gateway_to(upstream), request).await;
+
+        assert_eq!(request_ids(&headers), ["abc-123"]);
+        assert!(upstream_saw.contains("x-request-id: abc-123\n"));
+    }
+
+    #[tokio::test]
+    async fn test_hop_by_hop_response_headers_are_dropped() {
+        let upstream = spawn_raw_upstream(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nKeep-Alive: timeout=5\r\n\
+             Connection: close, X-Up-Hop\r\nX-Up-Hop: 1\r\nUpgrade: h2c\r\nTrailer: Expires\r\n\
+             Proxy-Authenticate: Basic\r\nX-Up-Kept: yes\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .await;
+        let request = Request::builder().uri("/up").body(Body::empty()).unwrap();
+
+        let (status, headers, body) = send(gateway_to(upstream), request).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok");
+        for name in HOP_BY_HOP_HEADERS {
+            assert!(!headers.contains_key(name), "{name} reached the client");
+        }
+        assert!(!headers.contains_key("x-up-hop"));
+        assert_eq!(headers["content-type"], "text/plain");
+        assert_eq!(headers["x-up-kept"], "yes");
+    }
+
+    #[tokio::test]
+    async fn test_chunked_body_reaches_upstream_in_full() {
+        let gateway = serve_gateway(gateway_to(spawn_echo_upstream().await)).await;
+
+        let response = raw_request(
+            gateway,
+            "POST /up HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\
+             Transfer-Encoding: chunked\r\n\r\n4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("body: 12345678\n"), "{response}");
     }
 
     #[tokio::test]
