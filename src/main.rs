@@ -27,6 +27,8 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 const DEFAULT_CONFIG_PATH: &str = "./config.json";
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_LOG_LEVEL: &str = "info";
+const DEFAULT_SHUTDOWN_TIMEOUT: &str = "25";
+const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 3600;
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -52,6 +54,7 @@ struct Settings {
     listen_addr: String,
     config_path: String,
     log_level: tracing::Level,
+    shutdown_timeout: u64,
 }
 
 enum Startup {
@@ -67,6 +70,8 @@ Options:
   --listen-addr <addr>  Address to listen on [env: RAPIG_LISTEN_ADDR] [default: {DEFAULT_LISTEN_ADDR}]
   --config <path>       Config file to read [env: RAPIG_CONFIG] [default: {DEFAULT_CONFIG_PATH}]
   --log-level <level>   One of trace, debug, info, warn, error [env: RAPIG_LOG_LEVEL] [default: {DEFAULT_LOG_LEVEL}]
+  --shutdown-timeout <seconds>
+                        Seconds to let in-flight requests finish after SIGTERM or SIGINT, from 0 to {MAX_SHUTDOWN_TIMEOUT_SECS} [env: RAPIG_SHUTDOWN_TIMEOUT] [default: {DEFAULT_SHUTDOWN_TIMEOUT}]
   --help                Print this help
   --version             Print the version"
     )
@@ -85,10 +90,23 @@ fn parse_log_level(value: &str) -> Result<tracing::Level, String> {
     }
 }
 
+fn parse_shutdown_timeout(value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|seconds| *seconds <= MAX_SHUTDOWN_TIMEOUT_SECS)
+        .ok_or_else(|| {
+            format!(
+                "invalid shutdown timeout `{value}`: expected a whole number of seconds from 0 to {MAX_SHUTDOWN_TIMEOUT_SECS}"
+            )
+        })
+}
+
 fn resolve_settings() -> Result<Startup, String> {
     let mut listen_addr = None;
     let mut config_path = None;
     let mut log_level = None;
+    let mut shutdown_timeout = None;
 
     let mut args = std::env::args_os()
         .skip(1)
@@ -109,6 +127,7 @@ fn resolve_settings() -> Result<Startup, String> {
             "--listen-addr" => &mut listen_addr,
             "--config" => &mut config_path,
             "--log-level" => &mut log_level,
+            "--shutdown-timeout" => &mut shutdown_timeout,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = inline_value.or_else(|| args.next().filter(|next| !next.starts_with("--")));
@@ -135,6 +154,11 @@ fn resolve_settings() -> Result<Startup, String> {
             "RAPIG_LOG_LEVEL",
             DEFAULT_LOG_LEVEL,
         ))?,
+        shutdown_timeout: parse_shutdown_timeout(&or_variable(
+            shutdown_timeout,
+            "RAPIG_SHUTDOWN_TIMEOUT",
+            DEFAULT_SHUTDOWN_TIMEOUT,
+        ))?,
     }))
 }
 
@@ -146,8 +170,60 @@ fn init_logging(level: tracing::Level) {
         .init();
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+#[cfg(unix)]
+struct Signals {
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    async fn next(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.terminate.recv() => "SIGTERM",
+            _ = self.interrupt.recv() => "SIGINT",
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Signals(tokio::signal::windows::CtrlC);
+
+#[cfg(windows)]
+impl Signals {
+    fn install() -> std::io::Result<Self> {
+        tokio::signal::windows::ctrl_c().map(Self)
+    }
+
+    async fn next(&mut self) -> &'static str {
+        self.0.recv().await;
+        "Ctrl-C"
+    }
+}
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            init_logging(tracing::Level::INFO);
+            tracing::error!("error" = %e, "Failed to start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(run());
+    runtime.shutdown_background();
+    code
+}
+
+async fn run() -> ExitCode {
     let settings = match resolve_settings() {
         Ok(Startup::Run(settings)) => settings,
         Ok(Startup::Print(text)) => {
@@ -182,6 +258,14 @@ async fn main() -> ExitCode {
         }
     };
 
+    let mut signals = match Signals::install() {
+        Ok(signals) => signals,
+        Err(e) => {
+            tracing::error!("error" = %e, "Failed to install the shutdown signal handlers");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let listener = match tokio::net::TcpListener::bind(&settings.listen_addr).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -194,13 +278,38 @@ async fn main() -> ExitCode {
         }
     };
 
-    tracing::info!("Gateway listening on {}", settings.listen_addr);
+    tracing::info!(
+        "gateway.shutdown_timeout_s" = settings.shutdown_timeout,
+        "Gateway listening on {}",
+        settings.listen_addr
+    );
 
-    let served = axum::serve(
+    let (drain, draining) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await;
+    .with_graceful_shutdown(async {
+        let _ = draining.await;
+    })
+    .into_future();
+    tokio::pin!(server);
+
+    let served = tokio::select! {
+        served = &mut server => served,
+        signal = signals.next() => {
+            tracing::info!("gateway.signal" = signal, "Shutdown signal received");
+            let _ = drain.send(());
+            tokio::select! {
+                served = &mut server => served,
+                () = tokio::time::sleep(Duration::from_secs(settings.shutdown_timeout)) => {
+                    tracing::warn!("Shutdown timeout passed");
+                    Ok(())
+                }
+                _ = signals.next() => Ok(()),
+            }
+        }
+    };
 
     if let Err(e) = served {
         tracing::error!(

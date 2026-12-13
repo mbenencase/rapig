@@ -23,12 +23,21 @@ Each startup setting is read from its flag, then from its environment variable, 
 | Listen address | `--listen-addr <addr>` | `RAPIG_LISTEN_ADDR` | `0.0.0.0:3000` |
 | Config file path | `--config <path>` | `RAPIG_CONFIG` | `./config.json` |
 | Log level | `--log-level <level>` | `RAPIG_LOG_LEVEL` | `info` |
+| Shutdown timeout | `--shutdown-timeout <seconds>` | `RAPIG_SHUTDOWN_TIMEOUT` | `25` |
 
-A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case.
+A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case. The shutdown timeout is a whole number of seconds from `0` to `3600`, and the `Gateway listening on` log line shows the value in use as `gateway.shutdown_timeout_s`.
 
 `--help` prints the settings and `--version` prints the version. Both exit with code `0`.
 
 A startup problem, such as an unknown flag, a config that does not load or a listen address that cannot be bound, is written as one JSON `ERROR` log line and the gateway exits with code `1`.
+
+### Shutdown
+
+On `SIGTERM` or `SIGINT` the gateway writes the `Shutdown signal received` log line, closes its listener so new connections are refused, closes idle connections and lets every request in flight finish. It exits with code `0` when the last one ends.
+
+When requests are still in flight once the shutdown timeout has passed since the signal, the gateway writes the `Shutdown timeout passed` warning and exits with code `0` without waiting for them. A second `SIGTERM` or `SIGINT` during the drain makes the gateway exit with code `0` at once.
+
+The health probes are refused while the gateway drains, because the listener is already closed. Set the shutdown timeout below the grace period of your orchestrator, so the gateway ends the drain itself before it is killed.
 
 ## Configuration
 
