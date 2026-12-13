@@ -94,6 +94,14 @@ The config file is a JSON document. This example uses every field:
         {
             "base": "http://orders:8000",
             "path": "/orders",
+            "cors": {
+                "allow_origins": ["https://app.example"],
+                "allow_methods": ["GET", "POST"],
+                "allow_headers": ["authorization", "content-type"],
+                "expose_headers": ["x-total"],
+                "allow_credentials": true,
+                "max_age_s": 600
+            },
             "auth": {
                 "jwt": {
                     "algorithm": "RS256",
@@ -135,6 +143,13 @@ Endpoint fields:
 | `auth.jwt.key_file` | string | one of `key_env` and `key_file` | none | The path of a file that holds the key, read as `expected_value_file` is. |
 | `auth.jwt.issuer` | string, not empty | no | `iss` is not checked | The value the `iss` claim of a token must hold. |
 | `auth.jwt.audience` | string, not empty | no | a token with `aud` is refused | The value the `aud` claim of a token must hold or list. |
+| `cors` | object | no | no CORS handling | Lets a browser application on another origin call this endpoint: see [CORS](#cors). |
+| `cors.allow_origins` | list of strings | yes, inside `cors` | none | The origins that may call the endpoint, each an `http` or `https` origin in canonical form such as `https://app.example`, with no path, no trailing `/`, a lower case host and no default port; or exactly `["*"]` for any origin. No value may appear twice. |
+| `cors.allow_methods` | list of strings | yes, inside `cors` | none | The methods a preflight allows, by the rules of `methods`. |
+| `cors.allow_headers` | list of header names | no | `[]` | The request headers a preflight allows, such as `authorization`. |
+| `cors.expose_headers` | list of header names | no | `[]` | The response headers a browser lets the application read. |
+| `cors.allow_credentials` | boolean | no | `false` | Sends `Access-Control-Allow-Credentials: true`, so a browser may send cookies and `Authorization`. It cannot be `true` with `allow_origins` of `["*"]`. |
+| `cors.max_age_s` | integer from `0` to `86400` | no | header not sent | Seconds a browser may cache a preflight answer, sent as `Access-Control-Max-Age`. |
 | `timeouts` | object | no | every field at its default | How long the gateway waits on the upstream. Each timeout is counted from the start of the upstream call, and a field left out takes its default. With `retries`, `connect_ms` and `response_ms` apply to each attempt and `total_ms` to all attempts of a request together. |
 | `timeouts.connect_ms` | integer, at least `1` | no | `5000` | Milliseconds to open the connection to the upstream. |
 | `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
@@ -235,6 +250,18 @@ An endpoint whose `auth` holds `jwt` passes a request only when it holds exactly
 
 A refused request gets `401` with an empty body and `WWW-Authenticate: Bearer` when it holds no `Authorization` header, more than one, another scheme or an empty token, and `WWW-Authenticate: Bearer error="invalid_token"` otherwise. The client learns nothing more. The `WARN` log line names the reason in `gateway.auth_failure`, one of `missing`, `malformed`, `algorithm`, `signature`, `expired`, `not_yet_valid`, `issuer`, `audience` and `claims`, and never holds the token or a claim.
 
+### CORS
+
+An endpoint with `cors` speaks CORS for browsers on the origins it lists.
+
+- Preflight: every `OPTIONS` request that matches the endpoint is answered by the gateway with `200` and an empty body, and never reaches the upstream. The answer comes right after the endpoint match, before `methods`, the rate limit and `auth`, because a browser sends no credentials with a preflight. It carries `Access-Control-Allow-Methods` with `allow_methods`, `Access-Control-Allow-Headers` with `allow_headers` when the list is not empty, `Access-Control-Max-Age` when `max_age_s` is set, `Access-Control-Allow-Credentials: true` when `allow_credentials` is `true`, and `Vary: origin`. An endpoint with `cors` therefore cannot proxy `OPTIONS` to its upstream.
+- Every other answer of the endpoint, from the upstream or from the gateway's own `405`, `429`, `401`, `503`, `502` or `504`, carries `Access-Control-Expose-Headers` when `expose_headers` is not empty, `Access-Control-Allow-Credentials: true` when configured, and `origin` in `Vary`, beside any `Vary` of the upstream.
+- `Access-Control-Allow-Origin` holds the request's `Origin` only when that origin is in `allow_origins`, compared as an exact string, so the origin must be written in canonical form. With `["*"]` it is `*` for any `Origin`. `*` cannot be combined with `allow_credentials`, and such a config does not load.
+- A request from an origin that is not listed, or without `Origin`, is still proxied like any other request and gets no `Access-Control-Allow-Origin`: CORS is enforced by the browser, and a client without a browser can send any `Origin` it likes.
+- The upstream's own `Access-Control-*` response headers are removed before the gateway adds its own, so the browser never sees a mix of the two.
+
+An endpoint without `cors` proxies `OPTIONS` requests and relays the upstream's `Access-Control-*` headers as before.
+
 ### Request limits
 
 The gateway refuses a request that could confuse it or the upstream about where the request goes or where it ends, before it matches an endpoint and before any upstream is called. Each refusal has an empty body, carries `x-request-id` and writes one `WARN` log line.
@@ -292,7 +319,7 @@ The same rule applies when you go back to an older version: an older binary does
 
 ## Gateway answers
 
-The gateway checks each proxied request in this order, and the first check that fails gives the answer. Every answer the gateway gives carries `x-request-id`, and only `405` and `429` carry a header of their own. The one exception is a request the HTTP library refuses before the gateway sees it, as [Request limits](#request-limits) lists: that answer carries no `x-request-id`.
+The gateway checks each proxied request in this order, and the first check that fails gives the answer. Every answer the gateway gives carries `x-request-id`, and only `405`, `429`, the JWT form of `401` and the CORS answers carry headers of their own. The one exception is a request the HTTP library refuses before the gateway sees it, as [Request limits](#request-limits) lists: that answer carries no `x-request-id`.
 
 | Order | Check | Status | Cause |
 | --- | --- | --- | --- |
@@ -302,14 +329,15 @@ The gateway checks each proxied request in this order, and the first check that 
 | 4 | path | `400` | The request path holds a `.` or `..` segment, also when written with `%2e`, `%2f` or `%5c` or followed by `;`, or an invalid percent escape. |
 | 5 | endpoint match | `404` | No endpoint `path` matches the canonical form of the request path. |
 | 6 | path prefix | `400` | The endpoint has `strip_prefix` and the request path matches it only in canonical form. |
-| 7 | method | `405` | The endpoint has `methods` and the request method is not in it. The answer carries `Allow`. |
-| 8 | rate limit | `429` | The client's bucket for the endpoint is empty. The answer carries `Retry-After`. |
-| 9 | auth | `401` | The endpoint has `auth`, and the request lacks the header or holds a wrong value in the header form, or lacks a valid bearer token in the JWT form. The JWT form answers with `WWW-Authenticate`. |
-| 10 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
-| 11 | body size | `413` | The request body is larger than `max_body_bytes`. |
-| 12 | target selection | `503` | The endpoint has `circuit_breaker` and every one of its targets is open. No upstream is called. |
-| 13 | upstream | `502` | The last upstream attempt failed for a reason other than a timeout, such as a refused connection. |
-| 13 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
+| 7 | cors preflight | `200` | The endpoint has `cors` and the request is `OPTIONS`. The gateway answers it with the CORS headers. |
+| 8 | method | `405` | The endpoint has `methods` and the request method is not in it. The answer carries `Allow`. |
+| 9 | rate limit | `429` | The client's bucket for the endpoint is empty. The answer carries `Retry-After`. |
+| 10 | auth | `401` | The endpoint has `auth`, and the request lacks the header or holds a wrong value in the header form, or lacks a valid bearer token in the JWT form. The JWT form answers with `WWW-Authenticate`. |
+| 11 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
+| 12 | body size | `413` | The request body is larger than `max_body_bytes`. |
+| 13 | target selection | `503` | The endpoint has `circuit_breaker` and every one of its targets is open. No upstream is called. |
+| 14 | upstream | `502` | The last upstream attempt failed for a reason other than a timeout, such as a refused connection. |
+| 14 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
 
 A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
 

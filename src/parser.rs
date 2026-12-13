@@ -81,6 +81,22 @@ pub struct Endpoint {
     pub circuit_breaker: Option<CircuitBreaker>,
 
     pub retries: Option<Retries>,
+
+    pub cors: Option<Cors>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cors {
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<String>,
+    #[serde(default)]
+    pub allow_headers: Vec<String>,
+    #[serde(default)]
+    pub expose_headers: Vec<String>,
+    #[serde(default)]
+    pub allow_credentials: bool,
+    pub max_age_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -157,6 +173,7 @@ const MAX_RETRIES_PER_REQUEST: u64 = 10;
 const MAX_RETRY_BUDGET_PERCENT: u64 = 100;
 const MAX_SECRET_FILE_BYTES: usize = 65536;
 const MIN_HS256_KEY_BYTES: usize = 32;
+const MAX_CORS_MAX_AGE_S: u64 = 86_400;
 
 pub struct Sources<'a> {
     pub var: &'a dyn Fn(&str) -> Option<OsString>,
@@ -432,6 +449,75 @@ fn methods_problem(methods: &[String]) -> Option<String> {
     }
 }
 
+fn is_canonical_origin(origin: &str) -> bool {
+    reqwest::Url::parse(origin).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin
+    })
+}
+
+fn header_names_problem(names: &[String]) -> Option<&'static str> {
+    let lower: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    if names
+        .iter()
+        .any(|name| reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err())
+    {
+        Some("must hold only header names")
+    } else if (1..lower.len()).any(|i| lower[..i].contains(&lower[i])) {
+        Some("must not hold a name twice")
+    } else {
+        None
+    }
+}
+
+fn cors_problems(index: usize, cors: &Cors) -> Vec<String> {
+    let at = format!("endpoints[{index}].cors");
+    let origins = &cors.allow_origins;
+    let mut problems = Vec::new();
+    if origins.is_empty() {
+        problems.push(format!("{at}.allow_origins must not be empty"));
+    } else if origins.len() > 1 && origins.iter().any(|origin| origin == "*") {
+        problems.push(format!(
+            "{at}.allow_origins must be exactly [\"*\"] when it holds `*`"
+        ));
+    } else if origins == &["*"] && cors.allow_credentials {
+        problems.push(format!(
+            "{at}.allow_credentials cannot be true when allow_origins is [\"*\"]"
+        ));
+    }
+    for (position, origin) in origins.iter().enumerate() {
+        if origin != "*" && !is_canonical_origin(origin) {
+            problems.push(format!(
+                "{at}.allow_origins[{position}] is not an origin in canonical form, such as `https://app.example`"
+            ));
+        }
+        if origins[..position].contains(origin) {
+            problems.push(format!(
+                "{at}.allow_origins[{position}] is already in the list"
+            ));
+        }
+    }
+    if let Some(cause) = methods_problem(&cors.allow_methods) {
+        problems.push(format!("{at}.allow_methods {cause}"));
+    }
+    for (field, names) in [
+        ("allow_headers", &cors.allow_headers),
+        ("expose_headers", &cors.expose_headers),
+    ] {
+        if let Some(cause) = header_names_problem(names) {
+            problems.push(format!("{at}.{field} {cause}"));
+        }
+    }
+    if cors
+        .max_age_s
+        .is_some_and(|max_age_s| max_age_s > MAX_CORS_MAX_AGE_S)
+    {
+        problems.push(format!(
+            "{at}.max_age_s must be from 0 to {MAX_CORS_MAX_AGE_S}"
+        ));
+    }
+    problems
+}
+
 fn validate(config: &mut Config, sources: &Sources) -> Result<(), String> {
     let mut problems = Vec::new();
     if let Some(cause) = concurrency_problem(config.max_concurrent_requests) {
@@ -468,6 +554,9 @@ fn validate(config: &mut Config, sources: &Sources) -> Result<(), String> {
             problems.push(format!(
                 "endpoints[{index}].max_concurrent_requests {cause}"
             ));
+        }
+        if let Some(cors) = &endpoint.cors {
+            problems.extend(cors_problems(index, cors));
         }
         if let Some(rate_limit) = &endpoint.rate_limit {
             for (field, value, max) in [
@@ -913,6 +1002,13 @@ mod tests {
             "key_file",
             "issuer",
             "audience",
+            "cors",
+            "allow_origins",
+            "allow_methods",
+            "allow_headers",
+            "expose_headers",
+            "allow_credentials",
+            "max_age_s",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
@@ -1166,6 +1262,7 @@ mod tests {
             ("path", "400"),
             ("endpoint match", "404"),
             ("path prefix", "400"),
+            ("cors preflight", "200"),
             ("method", "405"),
             ("rate limit", "429"),
             ("auth", "401"),
@@ -1916,6 +2013,129 @@ mod tests {
         )
         .expect_err("31 bytes must not load");
         assert!(problems.contains("at least 32 bytes"), "{problems}");
+    }
+
+    fn cors_endpoint(cors: &str) -> String {
+        format!(r#"{{ "base": "http://a", "path": "/a", "cors": {{ {cors} }} }}"#)
+    }
+
+    #[test]
+    fn test_cors_config_loads_with_defaults() {
+        let raw = format!(
+            r#"{{ "endpoints": [{}, {}] }}"#,
+            cors_endpoint(
+                r#""allow_origins": ["https://app.example", "http://localhost:5173"], "allow_methods": ["GET"]"#
+            ),
+            r#"{ "base": "http://a", "path": "/b", "cors": { "allow_origins": ["*"], "allow_methods": ["GET", "POST"],
+                 "allow_headers": ["authorization"], "expose_headers": ["x-total"], "max_age_s": 86400 } }"#
+        );
+        let config = parse_config_from_str(&raw).unwrap();
+        let cors = config.endpoints[0].cors.as_ref().unwrap();
+        assert!(cors.allow_headers.is_empty());
+        assert!(cors.expose_headers.is_empty());
+        assert!(!cors.allow_credentials);
+        assert_eq!(cors.max_age_s, None);
+        assert_eq!(
+            config.endpoints[1].cors.as_ref().unwrap().max_age_s,
+            Some(86400)
+        );
+
+        for max_age_s in [0, 86400] {
+            let raw = format!(
+                r#"{{ "endpoints": [{}] }}"#,
+                cors_endpoint(&format!(
+                    r#""allow_origins": ["https://app.example"], "allow_methods": ["GET"], "max_age_s": {max_age_s}"#
+                ))
+            );
+            assert!(parse_config_from_str(&raw).is_ok(), "{max_age_s}");
+        }
+    }
+
+    #[test]
+    fn test_cors_config_problems_are_named() {
+        let get = r#""allow_methods": ["GET"]"#;
+        let cases = [
+            (
+                format!(r#""allow_origins": [], {get}"#),
+                "endpoints[0].cors.allow_origins must not be empty".to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["*", "https://a.example"], {get}"#),
+                "endpoints[0].cors.allow_origins must be exactly".to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["*"], {get}, "allow_credentials": true"#),
+                "endpoints[0].cors.allow_credentials cannot be true when allow_origins is [\"*\"]"
+                    .to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["https://a.example", "https://a.example"], {get}"#),
+                "endpoints[0].cors.allow_origins[1] is already in the list".to_string(),
+            ),
+            (
+                r#""allow_origins": ["https://a.example"], "allow_methods": []"#.to_string(),
+                "endpoints[0].cors.allow_methods must not be empty".to_string(),
+            ),
+            (
+                r#""allow_origins": ["https://a.example"], "allow_methods": ["FETCH"]"#.to_string(),
+                "endpoints[0].cors.allow_methods must hold only".to_string(),
+            ),
+            (
+                format!(
+                    r#""allow_origins": ["https://a.example"], {get}, "allow_headers": ["x y"]"#
+                ),
+                "endpoints[0].cors.allow_headers must hold only header names".to_string(),
+            ),
+            (
+                format!(
+                    r#""allow_origins": ["https://a.example"], {get}, "expose_headers": ["x-a", "X-A"]"#
+                ),
+                "endpoints[0].cors.expose_headers must not hold a name twice".to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["https://a.example"], {get}, "max_age_s": 86401"#),
+                "endpoints[0].cors.max_age_s must be from 0 to 86400".to_string(),
+            ),
+        ];
+        for (cors, expected) in cases {
+            let problems = problems_of(&cors_endpoint(&cors));
+            assert!(problems.starts_with(&expected), "{cors}: {problems}");
+        }
+
+        for (position, origin) in [
+            "https://app.example/",
+            "https://App.Example",
+            "https://app.example:443",
+            "http://app.example:80",
+            "app.example",
+            "null",
+            "ftp://a",
+            "https://user@app.example",
+            "https://app.example/x",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let problems = problems_of(&cors_endpoint(&format!(
+                r#""allow_origins": ["https://ok.example", "{origin}"], {get}"#
+            )));
+            assert_eq!(
+                problems,
+                "endpoints[0].cors.allow_origins[1] is not an origin in canonical form, such as `https://app.example`",
+                "{position} {origin}"
+            );
+        }
+
+        let error =
+            parse_config_from_str(&format!(r#"{{ "endpoints": [{}] }}"#, cors_endpoint(get)))
+                .expect_err("allow_origins is required");
+        assert!(error.contains("missing field `allow_origins`"), "{error}");
+        let error = parse_config_from_str(&format!(
+            r#"{{ "endpoints": [{}] }}"#,
+            cors_endpoint(r#""allow_origin": ["https://a.example"], "allow_methods": ["GET"]"#)
+        ))
+        .expect_err("allow_origin is not a field");
+        assert!(error.contains("unknown field `allow_origin`"), "{error}");
     }
 
     #[test]

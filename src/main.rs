@@ -5,7 +5,7 @@ use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -22,7 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
-use tower::util::MapRequestLayer;
+use tower::{Layer, ServiceExt, util::MapRequestLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -147,6 +148,43 @@ fn jwt_auth_check(auth: &JwtAuth, headers: &HeaderMap) -> Result<(), JwtRefusal>
         })
 }
 
+fn cors_layer(cors: &parser::Cors) -> CorsLayer {
+    let header_names = |names: &[String]| -> Vec<HeaderName> {
+        names
+            .iter()
+            .filter_map(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+            .collect()
+    };
+    let origin = if cors.allow_origins == ["*"] {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(
+            cors.allow_origins
+                .iter()
+                .filter_map(|origin| HeaderValue::from_str(origin).ok()),
+        )
+    };
+    let mut layer = CorsLayer::new()
+        .allow_origin(origin)
+        .allow_methods(
+            cors.allow_methods
+                .iter()
+                .filter_map(|method| Method::from_bytes(method.as_bytes()).ok())
+                .collect::<Vec<_>>(),
+        )
+        .allow_credentials(cors.allow_credentials);
+    if !cors.allow_headers.is_empty() {
+        layer = layer.allow_headers(header_names(&cors.allow_headers));
+    }
+    if !cors.expose_headers.is_empty() {
+        layer = layer.expose_headers(header_names(&cors.expose_headers));
+    }
+    if let Some(max_age_s) = cors.max_age_s {
+        layer = layer.max_age(Duration::from_secs(max_age_s));
+    }
+    layer
+}
+
 fn jwt_auth(index: usize, jwt: &parser::JwtConfig) -> Result<JwtAuth, String> {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
@@ -186,6 +224,7 @@ fn jwt_auth(index: usize, jwt: &parser::JwtConfig) -> Result<JwtAuth, String> {
 
 struct Route {
     auth: Option<Auth>,
+    cors: Option<CorsLayer>,
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
     limiter: Option<RateLimiter>,
@@ -837,6 +876,7 @@ fn app_router(config: Config) -> Result<Router, String> {
         };
         routes.push(Route {
             auth,
+            cors: endpoint.cors.as_ref().map(cors_layer),
             client,
             limit,
             limiter,
@@ -1002,9 +1042,7 @@ async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, StatusCode> {
-    let in_flight = InFlight::start();
     let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or_default().to_string();
     let method = req.method().clone();
 
     let trace_id = req
@@ -1085,6 +1123,34 @@ async fn proxy_handler(
         );
         return Err(StatusCode::BAD_REQUEST);
     }
+
+    let Some(cors) = state.routes[index].cors.clone() else {
+        return endpoint_handler(state, index, path, trace_id, req).await;
+    };
+    let service = cors.layer(tower::service_fn(move |req| {
+        let (state, path, trace_id) = (state.clone(), path.clone(), trace_id.clone());
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                endpoint_handler(state, index, path, trace_id, req)
+                    .await
+                    .into_response(),
+            )
+        }
+    }));
+    service.oneshot(req).await.map_err(|never| match never {})
+}
+
+async fn endpoint_handler(
+    state: Arc<AppState>,
+    index: usize,
+    path: String,
+    trace_id: String,
+    req: Request<Body>,
+) -> Result<Response<Body>, StatusCode> {
+    let in_flight = InFlight::start();
+    let query = req.uri().query().unwrap_or_default().to_string();
+    let method = req.method().clone();
+    let endpoint = &state.config.endpoints[index];
 
     if let Some(methods) = &endpoint.methods
         && !methods.iter().any(|allowed| allowed == method.as_str())
@@ -1404,6 +1470,16 @@ async fn proxy_handler(
     let mut response_headers = parts.headers;
     remove_hop_by_hop_headers(&mut response_headers);
     response_headers.remove(&REQUEST_ID);
+    if route.cors.is_some() {
+        let upstream_cors: Vec<HeaderName> = response_headers
+            .keys()
+            .filter(|name| name.as_str().starts_with("access-control-"))
+            .cloned()
+            .collect();
+        for name in upstream_cors {
+            response_headers.remove(name);
+        }
+    }
 
     tracing::info!(
         "trace_id" = %trace_id,
@@ -5931,6 +6007,354 @@ mod tests {
             }
             assert!(!line.contains("eyJ"), "{line}");
         }
+    }
+
+    const CORS_ANSWER: &str = "HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\naccess-control-allow-credentials: true\r\naccess-control-max-age: 1\r\nvary: accept-encoding\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const APP: &str = "https://app.example";
+
+    fn cors_gateway(mock: &Mock) -> Router {
+        let cors = r#""cors": { "allow_origins": ["https://app.example"], "allow_methods": ["GET", "POST"],
+                      "allow_headers": ["authorization", "content-type"], "expose_headers": ["x-total"],
+                      "allow_credentials": true, "max_age_s": 600 }"#;
+        gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/cors", "methods": ["GET"],
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }}, {cors} }},
+               {{ "base": "http://127.0.0.1:1", "path": "/cors-dead", {cors} }},
+               {{ "base": "{url}", "path": "/plain-cors",
+                  "cors": {{ "allow_origins": ["https://app.example"], "allow_methods": ["GET"] }} }},
+               {{ "base": "{url}", "path": "/any",
+                  "cors": {{ "allow_origins": ["*"], "allow_methods": ["GET"] }} }},
+               {{ "base": "{url}", "path": "/none" }}"#,
+            url = mock.url()
+        ))
+    }
+
+    fn cors_request(
+        method: &str,
+        uri: &str,
+        peer: &str,
+        headers: &[(&str, &str)],
+    ) -> Request<Body> {
+        let mut request = from_peer(method, uri, peer);
+        for (name, value) in headers {
+            request.headers_mut().append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        request
+    }
+
+    fn header_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn varies_on_origin(headers: &HeaderMap) -> bool {
+        header_values(headers, "vary")
+            .iter()
+            .any(|value| value.split(',').any(|part| part.trim() == "origin"))
+    }
+
+    #[tokio::test]
+    async fn test_cors_preflight_is_answered_by_the_gateway_before_every_check() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+        let preflight = |origin: &str| {
+            cors_request(
+                "OPTIONS",
+                "/cors",
+                "192.0.2.1",
+                &[
+                    ("origin", origin),
+                    ("access-control-request-method", "POST"),
+                ],
+            )
+        };
+
+        for _ in 0..3 {
+            let (status, headers, body) = send(app.clone(), preflight(APP)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.is_empty());
+            assert_eq!(request_ids(&headers).len(), 1);
+            assert_eq!(
+                header_values(&headers, "access-control-allow-origin"),
+                [APP]
+            );
+            assert_eq!(
+                header_values(&headers, "access-control-allow-methods"),
+                ["GET,POST"]
+            );
+            assert_eq!(
+                header_values(&headers, "access-control-allow-headers"),
+                ["authorization,content-type"]
+            );
+            assert_eq!(header_values(&headers, "access-control-max-age"), ["600"]);
+            assert_eq!(
+                header_values(&headers, "access-control-allow-credentials"),
+                ["true"]
+            );
+            assert!(varies_on_origin(&headers), "{headers:?}");
+        }
+        for origin in [
+            "https://evil.example",
+            "https://app.example.evil.example",
+            "http://app.example",
+        ] {
+            let (status, headers, _) = send(app.clone(), preflight(origin)).await;
+            assert_eq!(status, StatusCode::OK, "{origin}");
+            assert!(
+                !headers.contains_key("access-control-allow-origin"),
+                "{origin}"
+            );
+        }
+        let (status, _, _) = send(
+            app.clone(),
+            cors_request("OPTIONS", "/cors", "192.0.2.1", &[]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mock.hits(), 0);
+
+        let (status, _, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.1",
+                &[("origin", APP), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mock.hits(), 1);
+
+        let missing = cors_request("OPTIONS", "/nowhere", "192.0.2.1", &[("origin", APP)]);
+        let (status, headers, _) = send(app, missing).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            !headers
+                .keys()
+                .any(|name| name.as_str().starts_with("access-control-"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cors_headers_reach_every_answer_of_the_endpoint() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+        let origin = [("origin", APP)];
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.2",
+                &[("origin", APP), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert_eq!(
+            header_values(&headers, "access-control-expose-headers"),
+            ["x-total"]
+        );
+        assert_eq!(
+            header_values(&headers, "access-control-allow-credentials"),
+            ["true"]
+        );
+        assert!(varies_on_origin(&headers), "{headers:?}");
+        assert!(
+            header_values(&headers, "vary")
+                .iter()
+                .any(|value| value.contains("accept-encoding")),
+            "{headers:?}"
+        );
+        assert!(!headers.contains_key("access-control-max-age"));
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request("GET", "/cors", "192.0.2.3", &origin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.2",
+                &[("origin", APP), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert!(headers.contains_key(header::RETRY_AFTER));
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request("POST", "/cors", "192.0.2.4", &origin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert!(headers.contains_key(header::ALLOW));
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request("GET", "/cors-dead", "192.0.2.5", &origin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+
+        let hits = mock.hits();
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/plain-cors",
+                "192.0.2.6",
+                &[("origin", "https://evil.example")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mock.hits(), hits + 1);
+        assert!(!headers.contains_key("access-control-allow-origin"));
+        let (status, headers, _) =
+            send(app, cors_request("GET", "/plain-cors", "192.0.2.6", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("access-control-allow-origin"));
+    }
+
+    #[tokio::test]
+    async fn test_upstream_cors_headers_are_replaced_by_the_gateway() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+
+        let (_, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/plain-cors",
+                "192.0.2.7",
+                &[("origin", "https://evil.example")],
+            ),
+        )
+        .await;
+        assert!(
+            !headers.contains_key("access-control-allow-origin"),
+            "{headers:?}"
+        );
+        assert!(
+            !headers.contains_key("access-control-allow-credentials"),
+            "{headers:?}"
+        );
+        assert!(
+            !headers.contains_key("access-control-max-age"),
+            "{headers:?}"
+        );
+
+        let (_, headers, _) = send(
+            app.clone(),
+            cors_request("GET", "/plain-cors", "192.0.2.7", &[("origin", APP)]),
+        )
+        .await;
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert!(!headers.contains_key("access-control-allow-credentials"));
+
+        let (_, headers, _) = send(
+            app,
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.8",
+                &[("origin", "https://evil.example"), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert!(
+            !headers.contains_key("access-control-allow-origin"),
+            "{headers:?}"
+        );
+        assert_eq!(
+            header_values(&headers, "access-control-allow-credentials"),
+            ["true"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cors_with_any_origin_answers_star() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+        let origin = ("origin", "https://anything.example");
+
+        for request in [
+            cors_request(
+                "OPTIONS",
+                "/any",
+                "192.0.2.9",
+                &[origin, ("access-control-request-method", "GET")],
+            ),
+            cors_request("GET", "/any", "192.0.2.9", &[origin]),
+        ] {
+            let (status, headers, _) = send(app.clone(), request).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                header_values(&headers, "access-control-allow-origin"),
+                ["*"]
+            );
+        }
+        assert_eq!(mock.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_without_cors_proxies_options_and_upstream_cors_headers() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+
+        let (status, headers, body) = send(
+            app,
+            cors_request("OPTIONS", "/none", "192.0.2.10", &[("origin", APP)]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok");
+        assert_eq!(mock.hits(), 1);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            ["*"]
+        );
+        assert!(mock.heads.lock().unwrap()[0].starts_with("OPTIONS /none HTTP/1.1"));
     }
 
     #[tokio::test]

@@ -1384,3 +1384,20 @@ fn test_endpoint_path_out_of_canonical_form_exits_with_one_error_line() {
     assert_eq!(code, Some(1), "{output}");
     assert_one_error_line(&output, &["endpoints[0].path must be in canonical form"]);
 }
+
+#[test]
+fn test_cors_star_with_credentials_exits_with_one_error_line() {
+    let dir = work_dir("cors-star-credentials");
+    fs::write(
+        dir.join("config.json"),
+        r#"{ "endpoints": [{ "base": "http://host", "path": "/a",
+             "cors": { "allow_origins": ["*"], "allow_methods": ["GET"], "allow_credentials": true } }] }"#,
+    )
+    .unwrap();
+
+    let (code, output) = run_gateway(&dir, &[], &[]);
+
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &["endpoints[0].cors.allow_credentials"]);
+    assert!(!output.contains("Invalid CORS configuration"), "{output}");
+}
