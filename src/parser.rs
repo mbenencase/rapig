@@ -26,6 +26,7 @@ pub struct Config {
     pub endpoints: Vec<Endpoint>,
 }
 
+#[cfg(test)]
 pub fn parse_config_from_str(json_str: &str) -> Result<Config, serde_json::Error> {
     serde_json::from_str(json_str)
 }

@@ -47,6 +47,20 @@ fn app_router(config: Config) -> Router {
         .with_state(state)
 }
 
+fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
+    let path = if endpoint.strip_prefix {
+        path.strip_prefix(&endpoint.path).unwrap_or(path)
+    } else {
+        path
+    };
+
+    if query.is_empty() {
+        format!("{}{}", endpoint.base, path)
+    } else {
+        format!("{}{}?{}", endpoint.base, path, query)
+    }
+}
+
 fn match_endpoint<'a>(
     endpoints: &'a [parser::Endpoint],
     path: &str,
@@ -116,11 +130,7 @@ async fn proxy_handler(
         }
     }
 
-    let downstream_url = if query.is_empty() {
-        format!("{}{}", endpoint.base, path)
-    } else {
-        format!("{}{}?{}", endpoint.base, path, query)
-    };
+    let downstream_url = upstream_url(endpoint, &path, &query);
 
     let mut headers = req.headers().clone();
     headers.remove(axum::http::header::HOST);
@@ -185,6 +195,27 @@ mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
     use tower::ServiceExt;
+
+    #[test]
+    fn test_upstream_url_applies_strip_prefix() {
+        let raw_config = r#"{ "endpoints": [
+            { "base": "http://up/users", "path": "/secure-users", "port": 80, "strip_prefix": true },
+            { "base": "http://up", "path": "/todos", "port": 80 }
+        ] }"#;
+        let config = parse_config_from_str(raw_config).unwrap();
+        let stripped = &config.endpoints[0];
+        let kept = &config.endpoints[1];
+
+        assert_eq!(
+            upstream_url(stripped, "/secure-users", ""),
+            "http://up/users"
+        );
+        assert_eq!(
+            upstream_url(stripped, "/secure-users/1", "a=b"),
+            "http://up/users/1?a=b"
+        );
+        assert_eq!(upstream_url(kept, "/todos/1", ""), "http://up/todos/1");
+    }
 
     #[test]
     fn test_match_endpoint_uses_segments_and_longest_prefix() {
