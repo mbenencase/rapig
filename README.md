@@ -97,6 +97,8 @@ rapig --metrics-addr 127.0.0.1:9100
 - Only proxied requests are counted, each once, with the status of its answer, a retried request included. Requests on the metrics address, `/healthz` and `/readyz`, requests the HTTP library refuses before the gateway sees them, and a request whose client goes away before an answer exists are not counted.
 - The counts live in memory and start at zero with each start of the gateway.
 - `rapig_http_requests_total` has one line per endpoint and status code seen, so an upstream that answers with many different status codes makes many lines. The histogram has one series per endpoint and status class.
+- `rapig_http_requests_in_flight` has one series per configured endpoint from the start. A request is in flight from the moment it matched its endpoint and passed the path prefix check, a CORS preflight excluded, until its response body has been sent in full, its refusal, such as a `401`, `405` or `429`, has been given, or its client went away. A request whose client goes away leaves the gauge at once.
+- `rapig_upstream_errors_total` counts each upstream attempt that ended without response headers, under `error`: `connect` when the connection to the upstream could not be opened, in time or at all; `timeout` when `response_ms` or `total_ms` passed first; and `failed` for any other end, such as an upstream that closed the connection without answering. The count is per attempt, so a retried request can add more than one. An attempt cut because the request body is over `max_body_bytes`, or because another request took the trial of a target, is not counted. A status the upstream answers, a `500` or a `503` included, is counted in `rapig_http_requests_total` and never as an upstream error.
 
 A scrape looks like this, shortened:
 
@@ -109,10 +111,16 @@ rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",
 rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="+Inf"} 2
 rapig_http_request_duration_seconds_sum{endpoint="/todos",status_class="2xx"} 0.0101
 rapig_http_request_duration_seconds_count{endpoint="/todos",status_class="2xx"} 2
+# HELP rapig_http_requests_in_flight Requests in flight.
+# TYPE rapig_http_requests_in_flight gauge
+rapig_http_requests_in_flight{endpoint="/todos"} 0
 # HELP rapig_http_requests_total Requests answered by the gateway.
 # TYPE rapig_http_requests_total counter
 rapig_http_requests_total{endpoint="/todos",status="200"} 2
 rapig_http_requests_total{endpoint="unmatched",status="404"} 1
+# HELP rapig_upstream_errors_total Upstream attempts that ended without a response.
+# TYPE rapig_upstream_errors_total counter
+rapig_upstream_errors_total{endpoint="/todos",error="connect"} 1
 ```
 
 ## Configuration

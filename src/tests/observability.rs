@@ -460,16 +460,20 @@ async fn test_metrics_text_is_well_formed() {
     let echo = spawn_echo_upstream().await;
     let (app, metrics) = observed_with(&format!(
         r#"{{ "base": "http://{echo}", "path": "/todos" }},
-           {{ "base": "http://{echo}", "path": "/we\"ird" }}"#
+           {{ "base": "http://{echo}", "path": "/we\"ird" }},
+           {{ "base": "http://127.0.0.1:1", "path": "/closed" }}"#
     ));
     send(app.clone(), get_request("/todos/1")).await;
     send(app.clone(), get_request("/we%22ird")).await;
     send(app.clone(), get_request("/nope")).await;
+    send(app.clone(), get_request("/closed")).await;
 
     let body = scrape(&metrics).await;
     for (family, kind) in [
         ("rapig_http_requests_total", "counter"),
         ("rapig_http_request_duration_seconds", "histogram"),
+        ("rapig_http_requests_in_flight", "gauge"),
+        ("rapig_upstream_errors_total", "counter"),
     ] {
         let help = format!("# HELP {family} ");
         let kind = format!("# TYPE {family} {kind}");
@@ -505,7 +509,7 @@ async fn test_metrics_text_is_well_formed() {
     }
     assert_eq!(
         names.into_iter().collect::<Vec<_>>(),
-        ["endpoint", "le", "status", "status_class"]
+        ["endpoint", "error", "le", "status", "status_class"]
     );
 }
 
@@ -579,6 +583,201 @@ async fn test_metrics_path_on_the_listen_address_is_an_ordinary_path() {
         assert!(
             refused.contains("endpoints[0].path") && refused.contains("kept for the gateway"),
             "{refused}"
+        );
+    }
+}
+
+fn in_flight_line(endpoint: &str) -> String {
+    format!(r#"rapig_http_requests_in_flight{{endpoint="{endpoint}"}}"#)
+}
+
+fn upstream_errors(endpoint: &str, error: &str) -> String {
+    format!(r#"rapig_upstream_errors_total{{endpoint="{endpoint}",error="{error}"}}"#)
+}
+
+async fn wait_for_value(metrics: &Router, series: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let body = scrape(metrics).await;
+        if value(&body, series).as_deref() == Some(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{series} is not {expected} in {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_in_flight_gauge_has_a_series_per_endpoint_from_the_start() {
+    let (_, metrics) = observed_with(
+        r#"{ "base": "http://127.0.0.1:1", "path": "/a" },
+           { "base": "http://127.0.0.1:1", "path": "/b" }"#,
+    );
+    let body = scrape(&metrics).await;
+    assert_eq!(
+        series(&body, "rapig_http_requests_in_flight"),
+        [
+            r#"rapig_http_requests_in_flight{endpoint="/a"} 0"#,
+            r#"rapig_http_requests_in_flight{endpoint="/b"} 0"#,
+        ],
+        "{body}"
+    );
+    assert!(!body.contains("unmatched"), "{body}");
+}
+
+#[tokio::test]
+async fn test_in_flight_gauge_follows_requests_until_their_body_ends() {
+    let upstream = spawn_gated_upstream().await;
+    let (half, gate) = spawn_half_body_upstream().await;
+    let (app, metrics) = observed_with(&format!(
+        r#"{{ "base": "http://{}", "path": "/g" }},
+           {{ "base": "http://{half}", "path": "/half" }}"#,
+        upstream.addr
+    ));
+
+    let first = in_flight(&app, "/g/hold");
+    let second = in_flight(&app, "/g/hold");
+    upstream.wait_for_hits(2).await;
+    wait_for_value(&metrics, &in_flight_line("/g"), "2").await;
+    upstream.gate.add_permits(2);
+    assert_eq!(first.await.unwrap().2, "released");
+    assert_eq!(second.await.unwrap().2, "released");
+    wait_for_value(&metrics, &in_flight_line("/g"), "0").await;
+
+    let response = app.clone().oneshot(get_request("/half")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first_chunk = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first_chunk, "half");
+    assert_eq!(
+        value(&scrape(&metrics).await, &in_flight_line("/half")).as_deref(),
+        Some("1")
+    );
+    gate.add_permits(1);
+    let rest = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    assert_eq!(rest, "rest");
+    wait_for_value(&metrics, &in_flight_line("/half"), "0").await;
+}
+
+#[tokio::test]
+async fn test_in_flight_gauge_drops_when_the_client_goes_away() {
+    use tokio::io::AsyncWriteExt;
+
+    let (silent, mut closed) = spawn_silent_upstream().await;
+    let (app, metrics) =
+        observed_with(&format!(r#"{{ "base": "http://{silent}", "path": "/s" }}"#));
+    let gateway = serve_gateway(app).await;
+
+    let mut client = tokio::net::TcpStream::connect(gateway).await.unwrap();
+    client
+        .write_all(b"GET /s HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        .await
+        .unwrap();
+    wait_for_value(&metrics, &in_flight_line("/s"), "1").await;
+    drop(client);
+    wait_for_value(&metrics, &in_flight_line("/s"), "0").await;
+    tokio::time::timeout(Duration::from_secs(2), closed.recv())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_in_flight_gauge_drops_after_a_refusal() {
+    let echo = spawn_echo_upstream().await;
+    let (app, metrics) = observed_with(&format!(
+        r#"{{ "base": "http://{echo}", "path": "/r", "methods": ["GET"],
+              "rate_limit": {{ "requests": 2, "per_seconds": 60 }},
+              "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#
+    ));
+
+    for (method, expected) in [
+        ("POST", StatusCode::METHOD_NOT_ALLOWED),
+        ("GET", StatusCode::UNAUTHORIZED),
+        ("GET", StatusCode::UNAUTHORIZED),
+        ("GET", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let (status, _, _) = send(app.clone(), with_method(method, "/r")).await;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(
+        value(&scrape(&metrics).await, &in_flight_line("/r")).as_deref(),
+        Some("0")
+    );
+}
+
+#[tokio::test]
+async fn test_upstream_errors_are_counted_per_attempt_and_kind() {
+    let (silent, _closed) = spawn_silent_upstream().await;
+    let closing = spawn_mock(CLOSING).await;
+    let echo = spawn_echo_upstream().await;
+    let failing = spawn_raw_upstream(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (app, metrics) = observed(&format!(
+        r#"{{ "max_body_bytes": 4, "endpoints": [
+            {{ "base": "http://127.0.0.1:1", "path": "/a" }},
+            {{ "base": "http://{silent}", "path": "/silent",
+               "timeouts": {{ "response_ms": 100 }} }},
+            {{ "base": "{}", "path": "/closing" }},
+            {{ "targets": ["http://127.0.0.1:1", "http://{echo}"], "path": "/retried",
+               "retries": {{ "per_request": 1, "budget_percent": 100 }} }},
+            {{ "base": "http://{failing}", "path": "/failing" }},
+            {{ "base": "http://{echo}", "path": "/upload" }},
+            {{ "base": "http://127.0.0.1:1", "path": "/open",
+               "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}
+        ] }}"#,
+        closing.url()
+    ));
+
+    for (uri, expected) in [
+        ("/a", StatusCode::BAD_GATEWAY),
+        ("/silent", StatusCode::GATEWAY_TIMEOUT),
+        ("/closing", StatusCode::BAD_GATEWAY),
+        ("/retried", StatusCode::OK),
+        ("/failing", StatusCode::INTERNAL_SERVER_ERROR),
+        ("/open", StatusCode::BAD_GATEWAY),
+        ("/open", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let (status, _, _) = send(app.clone(), get_request(uri)).await;
+        assert_eq!(status, expected, "{uri}");
+    }
+    let gateway = serve_gateway(app).await;
+    let response = raw_request(
+        gateway,
+        "POST /upload HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n10\r\naaaaaaaaaaaaaaaa\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+
+    let body = scrape(&metrics).await;
+    assert_eq!(
+        series(&body, "rapig_upstream_errors_total"),
+        [
+            format!("{} 1", upstream_errors("/a", "connect")),
+            format!("{} 1", upstream_errors("/closing", "failed")),
+            format!("{} 1", upstream_errors("/open", "connect")),
+            format!("{} 1", upstream_errors("/retried", "connect")),
+            format!("{} 1", upstream_errors("/silent", "timeout")),
+        ],
+        "{body}"
+    );
+    for (endpoint, status) in [
+        ("/a", 502),
+        ("/silent", 504),
+        ("/closing", 502),
+        ("/retried", 200),
+        ("/failing", 500),
+        ("/upload", 413),
+        ("/open", 503),
+    ] {
+        assert_eq!(
+            value(&body, &requests_total(endpoint, status)).as_deref(),
+            Some("1"),
+            "{endpoint} {status} in {body}"
         );
     }
 }

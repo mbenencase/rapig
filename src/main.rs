@@ -234,6 +234,7 @@ struct Route {
     limiter: Option<RateLimiter>,
     targets: TargetSet,
     budget: Option<RetryBudget>,
+    in_flight: prometheus::IntGauge,
 }
 
 struct RetryBudget {
@@ -278,6 +279,18 @@ enum AttemptError {
     TooLarge,
     TrialTaken,
     Failed(reqwest::Error),
+}
+
+impl AttemptError {
+    fn metric_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Timeout("connect") => Some("connect"),
+            Self::Timeout(_) => Some("timeout"),
+            Self::Failed(e) if e.is_connect() => Some("connect"),
+            Self::Failed(_) => Some("failed"),
+            Self::TooLarge | Self::TrialTaken => None,
+        }
+    }
 }
 
 struct TargetSet {
@@ -992,6 +1005,7 @@ fn gateway_routers(config: Config) -> Result<(Router, Router), String> {
                 .retries
                 .as_ref()
                 .map(|retries| RetryBudget::new(retries.budget_percent)),
+            in_flight: metrics.in_flight(&endpoint.path),
         });
     }
     let global_limit = config
@@ -1294,7 +1308,11 @@ async fn endpoint_handler(
     trace_id: String,
     req: Request<Body>,
 ) -> Result<Response<Body>, StatusCode> {
-    let in_flight = InFlight::start();
+    let route = &state.routes[index];
+    let in_flight = (
+        InFlight::start(),
+        metrics::InFlightGauge::start(&route.in_flight),
+    );
     let query = req.uri().query().unwrap_or_default().to_string();
     let method = req.method().clone();
     let endpoint = &state.config.endpoints[index];
@@ -1317,7 +1335,6 @@ async fn endpoint_handler(
         return Ok(response);
     }
 
-    let route = &state.routes[index];
     let peer = req
         .extensions()
         .get::<ConnectInfo<Peer>>()
@@ -1582,6 +1599,9 @@ async fn endpoint_handler(
             Ok(Err(e)) => (if_body_read(), AttemptError::Failed(e)),
         };
         ticket.report(outcome, Instant::now());
+        if let Some(label) = error.metric_label() {
+            state.metrics.upstream_error(&endpoint.path, label);
+        }
 
         if tried.len() as u64 <= retries {
             if start.elapsed() >= total {

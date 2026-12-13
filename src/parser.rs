@@ -1288,6 +1288,24 @@ mod tests {
         ] {
             assert!(readme.contains(part), "{part} is missing in the README");
         }
+        let (_, metrics) = readme
+            .split_once("### Metrics")
+            .expect("the README must hold the section Metrics");
+        let (_, example) = metrics
+            .split_once("```text\n")
+            .expect("the section Metrics must hold a scrape example");
+        let (example, _) = example.split_once("```").unwrap();
+        for family in [
+            "rapig_http_requests_total{",
+            "rapig_http_request_duration_seconds_bucket{",
+            "rapig_http_requests_in_flight{",
+            "rapig_upstream_errors_total{",
+        ] {
+            assert!(
+                example.lines().any(|line| line.starts_with(family)),
+                "{family} is missing in the scrape example"
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,9 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder};
+use prometheus::{
+    HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
+};
 use std::time::Duration;
 
 pub const UNMATCHED: &str = "unmatched";
@@ -18,6 +20,23 @@ pub struct Metrics {
     registry: Registry,
     requests: IntCounterVec,
     duration: HistogramVec,
+    in_flight: IntGaugeVec,
+    upstream_errors: IntCounterVec,
+}
+
+pub struct InFlightGauge(IntGauge);
+
+impl InFlightGauge {
+    pub fn start(gauge: &IntGauge) -> Self {
+        gauge.inc();
+        Self(gauge.clone())
+    }
+}
+
+impl Drop for InFlightGauge {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
 }
 
 impl Metrics {
@@ -38,13 +57,38 @@ impl Metrics {
             .buckets(DURATION_BOUNDS.to_vec()),
             &["endpoint", "status_class"],
         )?;
+        let in_flight = IntGaugeVec::new(
+            Opts::new("rapig_http_requests_in_flight", "Requests in flight."),
+            &["endpoint"],
+        )?;
+        let upstream_errors = IntCounterVec::new(
+            Opts::new(
+                "rapig_upstream_errors_total",
+                "Upstream attempts that ended without a response.",
+            ),
+            &["endpoint", "error"],
+        )?;
         registry.register(Box::new(requests.clone()))?;
         registry.register(Box::new(duration.clone()))?;
+        registry.register(Box::new(in_flight.clone()))?;
+        registry.register(Box::new(upstream_errors.clone()))?;
         Ok(Self {
             registry,
             requests,
             duration,
+            in_flight,
+            upstream_errors,
         })
+    }
+
+    pub fn in_flight(&self, endpoint: &str) -> IntGauge {
+        self.in_flight.with_label_values(&[endpoint])
+    }
+
+    pub fn upstream_error(&self, endpoint: &str, error: &'static str) {
+        self.upstream_errors
+            .with_label_values(&[endpoint, error])
+            .inc();
     }
 
     pub fn observe(&self, endpoint: Option<&str>, status: StatusCode, elapsed: Duration) {
