@@ -77,23 +77,151 @@ struct Route {
 }
 
 struct TargetSet {
-    count: usize,
-    last: Mutex<Option<usize>>,
+    endpoint: String,
+    breaker: Option<(u64, Duration)>,
+    rotation: Mutex<Rotation>,
+}
+
+struct Rotation {
+    last: Option<usize>,
+    targets: Vec<Target>,
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    health: Health,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Health {
+    Closed(u64),
+    Open(Instant),
+    HalfOpen(Instant),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    Success,
+    Failure,
+    Nothing,
+}
+
+struct Ticket<'a> {
+    set: &'a TargetSet,
+    index: usize,
+    generation: u64,
+    settled: bool,
+}
+
+impl Ticket<'_> {
+    fn report(mut self, outcome: Outcome, now: Instant) {
+        self.settled = true;
+        self.set.settle(self.index, self.generation, outcome, now);
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.set.settle(
+                self.index,
+                self.generation,
+                Outcome::Nothing,
+                Instant::now(),
+            );
+        }
+    }
 }
 
 impl TargetSet {
-    fn new(count: usize) -> Self {
+    fn new(endpoint: &parser::Endpoint) -> Self {
+        let closed = Target {
+            health: Health::Closed(0),
+            generation: 0,
+        };
         Self {
-            count,
-            last: Mutex::new(None),
+            endpoint: endpoint.path.clone(),
+            breaker: endpoint
+                .circuit_breaker
+                .as_ref()
+                .map(|breaker| (breaker.failures, Duration::from_millis(breaker.open_ms))),
+            rotation: Mutex::new(Rotation {
+                last: None,
+                targets: vec![closed; endpoint.targets().len()],
+            }),
         }
     }
 
-    fn pick(&self) -> usize {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let next = last.map_or(0, |last| (last + 1) % self.count);
-        *last = Some(next);
-        next
+    fn lock(&self) -> std::sync::MutexGuard<'_, Rotation> {
+        self.rotation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pick(&self, now: Instant) -> Option<Ticket<'_>> {
+        let mut rotation = self.lock();
+        let count = rotation.targets.len();
+        let start = rotation.last.map_or(0, |last| last + 1);
+        let index = (start..start + count)
+            .map(|position| position % count)
+            .find(|&index| match rotation.targets[index].health {
+                Health::Closed(_) => true,
+                Health::Open(until) => now >= until,
+                Health::HalfOpen(_) => false,
+            })?;
+        rotation.last = Some(index);
+        let target = &mut rotation.targets[index];
+        if let Health::Open(until) = target.health {
+            target.health = Health::HalfOpen(until);
+            target.generation += 1;
+        }
+        Some(Ticket {
+            set: self,
+            index,
+            generation: target.generation,
+            settled: false,
+        })
+    }
+
+    fn settle(&self, index: usize, generation: u64, outcome: Outcome, now: Instant) {
+        let Some((failures, open)) = self.breaker else {
+            return;
+        };
+        let (before, after) = {
+            let mut rotation = self.lock();
+            let target = &mut rotation.targets[index];
+            if target.generation != generation {
+                return;
+            }
+            let before = target.health;
+            target.health = match (before, outcome) {
+                (Health::Closed(count), Outcome::Failure) if count + 1 < failures => {
+                    Health::Closed(count + 1)
+                }
+                (Health::Closed(_) | Health::HalfOpen(_), Outcome::Failure) => {
+                    Health::Open(now.checked_add(open).unwrap_or(now))
+                }
+                (Health::Closed(_) | Health::HalfOpen(_), Outcome::Success) => Health::Closed(0),
+                (Health::HalfOpen(until), Outcome::Nothing) => Health::Open(until),
+                (health, _) => health,
+            };
+            if std::mem::discriminant(&before) != std::mem::discriminant(&target.health) {
+                target.generation += 1;
+            }
+            (before, target.health)
+        };
+        match (before, after, outcome) {
+            (_, Health::Open(_), Outcome::Failure) => tracing::warn!(
+                "gateway.endpoint" = %self.endpoint,
+                "gateway.target" = index,
+                "Circuit breaker opened"
+            ),
+            (Health::HalfOpen(_), Health::Closed(_), _) => tracing::info!(
+                "gateway.endpoint" = %self.endpoint,
+                "gateway.target" = index,
+                "Circuit breaker closed"
+            ),
+            _ => {}
+        }
     }
 }
 
@@ -456,7 +584,7 @@ fn app_router(config: Config) -> Result<Router, String> {
             client,
             limit,
             limiter,
-            targets: TargetSet::new(endpoint.targets().len()),
+            targets: TargetSet::new(endpoint),
         });
     }
     let global_limit = config
@@ -719,8 +847,8 @@ async fn proxy_handler(
         return Err(reject_too_large());
     }
 
-    let target = &endpoint.targets()[route.targets.pick()];
-    let downstream_url = upstream_url(target, endpoint, &path, &query);
+    let arrived_empty = axum::body::HttpBody::is_end_stream(req.body());
+    let declared_length = axum::body::HttpBody::size_hint(req.body()).exact();
 
     let request_id = req.headers().get(&REQUEST_ID).cloned();
     let forwarded_host = req.headers().get(header::HOST).cloned().or_else(|| {
@@ -739,13 +867,50 @@ async fn proxy_handler(
 
     let too_large = Arc::new(AtomicBool::new(false));
     let too_large_flag = too_large.clone();
-    let limited = Limited::new(req.into_body(), max_body_bytes).map_err(move |e| {
-        if e.is::<LengthLimitError>() {
-            too_large_flag.store(true, Ordering::Relaxed);
-        }
-        e
-    });
+    let body_read = Arc::new(AtomicBool::new(arrived_empty));
+    let (body_read_flag, length_read_flag) = (body_read.clone(), body_read.clone());
+    let mut bytes_read = 0;
+    let limited = Limited::new(req.into_body(), max_body_bytes)
+        .map_err(move |e| {
+            if e.is::<LengthLimitError>() {
+                too_large_flag.store(true, Ordering::Relaxed);
+            }
+            e
+        })
+        .map_frame(move |frame| {
+            if let Some(data) = frame.data_ref() {
+                bytes_read += data.len() as u64;
+                if declared_length == Some(bytes_read) {
+                    length_read_flag.store(true, Ordering::Relaxed);
+                }
+            }
+            frame
+        })
+        .with_trailers(async move {
+            body_read_flag.store(true, Ordering::Relaxed);
+            None
+        });
     let body = reqwest::Body::wrap_stream(Body::new(limited).into_data_stream());
+
+    let Some(ticket) = route.targets.pick(Instant::now()) else {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "gateway.breaker" = "open",
+            "http.status_code" = 503,
+            "No target of the endpoint admits a request"
+        );
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let downstream_url = upstream_url(&endpoint.targets()[ticket.index], endpoint, &path, &query);
+    let if_body_read = || {
+        if body_read.load(Ordering::Relaxed) {
+            Outcome::Failure
+        } else {
+            Outcome::Nothing
+        }
+    };
 
     let timed_out = |cause: &str| {
         tracing::error!(
@@ -772,12 +937,29 @@ async fn proxy_handler(
     let res = match tokio::time::timeout(Duration::from_millis(timeouts.response_ms), upstream_call)
         .await
     {
-        Err(_) => return Err(timed_out("response")),
-        Ok(Err(_)) if too_large.load(Ordering::Relaxed) => return Err(reject_too_large()),
+        Err(_) => {
+            ticket.report(if_body_read(), Instant::now());
+            return Err(timed_out("response"));
+        }
+        Ok(Err(_)) if too_large.load(Ordering::Relaxed) => {
+            ticket.report(Outcome::Nothing, Instant::now());
+            return Err(reject_too_large());
+        }
+        Ok(Err(e)) if e.is_timeout() && e.is_connect() => {
+            ticket.report(Outcome::Failure, Instant::now());
+            return Err(timed_out("connect"));
+        }
         Ok(Err(e)) if e.is_timeout() => {
-            return Err(timed_out(if e.is_connect() { "connect" } else { "total" }));
+            ticket.report(if_body_read(), Instant::now());
+            return Err(timed_out("total"));
         }
         Ok(Err(e)) => {
+            let outcome = if e.is_connect() {
+                Outcome::Failure
+            } else {
+                if_body_read()
+            };
+            ticket.report(outcome, Instant::now());
             tracing::error!(
                 "trace_id" = %trace_id,
                 "http.path" = %path,
@@ -788,7 +970,10 @@ async fn proxy_handler(
             );
             return Err(StatusCode::BAD_GATEWAY);
         }
-        Ok(Ok(res)) => res,
+        Ok(Ok(res)) => {
+            ticket.report(Outcome::Success, Instant::now());
+            res
+        }
     };
 
     let request_time = start.elapsed();
@@ -844,6 +1029,18 @@ mod tests {
             String::from_utf8_lossy(&self.0.lock().unwrap())
                 .lines()
                 .filter(|line| line.contains(&trace_id))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl LogBuffer {
+        fn breaker_lines(&self, endpoint: &str, message: &str) -> Vec<String> {
+            let endpoint = format!(r#""gateway.endpoint":"{endpoint}""#);
+            let message = format!(r#""message":"{message}""#);
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|line| line.contains(&endpoint) && line.contains(&message))
                 .map(str::to_string)
                 .collect()
         }
@@ -2627,6 +2824,7 @@ mod tests {
     struct Mock {
         addr: SocketAddr,
         hits: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
         mode: Arc<std::sync::atomic::AtomicU8>,
     }
 
@@ -2637,6 +2835,10 @@ mod tests {
 
         fn hits(&self) -> usize {
             self.hits.load(Ordering::SeqCst)
+        }
+
+        fn switch(&self, mode: u8) {
+            self.mode.store(mode, Ordering::SeqCst);
         }
     }
 
@@ -2651,18 +2853,20 @@ mod tests {
         let mock = Mock {
             addr: listener.local_addr().unwrap(),
             hits: Arc::default(),
+            closed: Arc::default(),
             mode: Arc::new(std::sync::atomic::AtomicU8::new(mode)),
         };
-        let (hits, mode) = (mock.hits.clone(), mock.mode.clone());
+        let (hits, closed, mode) = (mock.hits.clone(), mock.closed.clone(), mock.mode.clone());
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let (hits, mode) = (hits.clone(), mode.clone());
+                let (hits, closed, mode) = (hits.clone(), closed.clone(), mode.clone());
                 tokio::spawn(async move {
                     let mut chunk = [0u8; 1024];
                     if mode.load(Ordering::SeqCst) == SILENT {
                         hits.fetch_add(1, Ordering::SeqCst);
                         while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+                        closed.fetch_add(1, Ordering::SeqCst);
                         return;
                     }
                     let mut seen = Vec::new();
@@ -2800,6 +3004,560 @@ mod tests {
             ]
         );
         assert_eq!((a.hits(), b.hits()), (2, 2));
+    }
+
+    fn unit_set(targets: usize, breaker: &str) -> TargetSet {
+        let list: Vec<String> = (0..targets).map(|i| format!(r#""http://t{i}""#)).collect();
+        let raw = format!(
+            r#"{{ "endpoints": [{{ "path": "/unit", "targets": [{}],
+                 "circuit_breaker": {breaker} }}] }}"#,
+            list.join(", ")
+        );
+        TargetSet::new(&parse_config_from_str(&raw).unwrap().endpoints[0])
+    }
+
+    fn health(set: &TargetSet, index: usize) -> Health {
+        set.lock().targets[index].health
+    }
+
+    fn attempt(set: &TargetSet, now: Instant, outcome: Outcome) -> usize {
+        let ticket = set.pick(now).expect("a target must admit the request");
+        let index = ticket.index;
+        ticket.report(outcome, now);
+        index
+    }
+
+    #[test]
+    fn test_failures_in_a_row_open_a_target() {
+        let set = unit_set(1, r#"{ "failures": 3, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        for outcome in [
+            Outcome::Failure,
+            Outcome::Failure,
+            Outcome::Success,
+            Outcome::Failure,
+            Outcome::Failure,
+        ] {
+            attempt(&set, t, outcome);
+        }
+        assert_eq!(health(&set, 0), Health::Closed(2));
+        attempt(&set, t, Outcome::Failure);
+        assert!(matches!(health(&set, 0), Health::Open(_)));
+        assert!(set.pick(t).is_none());
+
+        let set = unit_set(2, r#"{ "failures": 2, "open_ms": 1000 }"#);
+        assert_eq!(attempt(&set, t, Outcome::Failure), 0);
+        assert_eq!(attempt(&set, t, Outcome::Failure), 1);
+        assert_eq!(health(&set, 0), Health::Closed(1));
+        assert_eq!(health(&set, 1), Health::Closed(1));
+    }
+
+    #[test]
+    fn test_an_open_target_takes_one_trial_after_open_ms() {
+        let set = unit_set(1, r#"{ "failures": 2, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        attempt(&set, t, Outcome::Failure);
+        attempt(&set, t, Outcome::Failure);
+
+        assert!(set.pick(after(t, 999)).is_none());
+        let trial = set.pick(after(t, 1000)).expect("the trial");
+        assert!(set.pick(after(t, 1000)).is_none());
+        assert!(set.pick(after(t, 5000)).is_none());
+        trial.report(Outcome::Success, after(t, 1001));
+        assert_eq!(health(&set, 0), Health::Closed(0));
+        attempt(&set, after(t, 1002), Outcome::Failure);
+        assert_eq!(health(&set, 0), Health::Closed(1));
+        assert!(set.pick(after(t, 1003)).is_some());
+    }
+
+    #[test]
+    fn test_a_failed_trial_opens_the_target_again() {
+        let set = unit_set(1, r#"{ "failures": 2, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        attempt(&set, t, Outcome::Failure);
+        attempt(&set, t, Outcome::Failure);
+
+        let u = after(t, 1500);
+        attempt(&set, u, Outcome::Failure);
+        assert!(set.pick(after(u, 999)).is_none());
+        assert!(set.pick(after(u, 1000)).is_some());
+    }
+
+    #[test]
+    fn test_a_trial_without_a_verdict_frees_the_next_trial() {
+        let set = unit_set(1, r#"{ "failures": 1, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        attempt(&set, t, Outcome::Failure);
+
+        drop(set.pick(after(t, 1000)).expect("the first trial"));
+        assert!(set.pick(after(t, 1000)).is_some());
+
+        let set = unit_set(1, r#"{ "failures": 1, "open_ms": 1000 }"#);
+        attempt(&set, t, Outcome::Failure);
+        attempt(&set, after(t, 1000), Outcome::Nothing);
+        assert!(set.pick(after(t, 1000)).is_some());
+    }
+
+    #[test]
+    fn test_a_late_answer_does_not_close_an_open_target() {
+        let set = unit_set(1, r#"{ "failures": 1, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        let early = set.pick(t).unwrap();
+        let failing = set.pick(t).unwrap();
+        failing.report(Outcome::Failure, t);
+        early.report(Outcome::Success, after(t, 1));
+
+        assert!(matches!(health(&set, 0), Health::Open(_)));
+        assert!(set.pick(after(t, 2)).is_none());
+    }
+
+    async fn statuses(app: &Router, uri: &str, count: usize) -> Vec<u16> {
+        let mut statuses = Vec::new();
+        for _ in 0..count {
+            statuses.push(send(app.clone(), with_method("GET", uri)).await.0.as_u16());
+        }
+        statuses
+    }
+
+    #[tokio::test]
+    async fn test_breaker_opens_and_logs_the_target() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/open-log", "base": "{}",
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            a.url()
+        ));
+
+        assert_eq!(statuses(&app, "/open-log", 2).await, [502, 502]);
+
+        let opened = captured_logs().breaker_lines("/open-log", "Circuit breaker opened");
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].contains(r#""level":"WARN""#), "{opened:?}");
+        assert!(opened[0].contains(r#""gateway.target":0"#), "{opened:?}");
+    }
+
+    #[tokio::test]
+    async fn test_an_upstream_status_never_opens_a_target() {
+        let answers = [
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ];
+        for (answer, status) in answers.into_iter().zip([500, 503]) {
+            let a = spawn_mock_answering(ANSWERING, answer).await;
+            let app = gateway_with(&format!(
+                r#"{{ "path": "/status", "base": "{}",
+                      "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+                a.url()
+            ));
+
+            assert_eq!(statuses(&app, "/status", 3).await, [status; 3]);
+            assert_eq!(a.hits(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_no_connection_and_no_headers_open_a_target() {
+        let silent = spawn_mock(SILENT).await;
+        let breaker = r#""circuit_breaker": { "failures": 2, "open_ms": 60000 }"#;
+        let cases = [
+            (
+                "http://127.0.0.1:1".to_string(),
+                r#"{ "response_ms": 5000 }"#,
+                502,
+            ),
+            (silent.url(), r#"{ "response_ms": 300 }"#, 504),
+            (
+                silent.url(),
+                r#"{ "response_ms": 5000, "total_ms": 300 }"#,
+                504,
+            ),
+        ];
+        for (base, timeouts, status) in cases {
+            let app = gateway_with(&format!(
+                r#"{{ "path": "/fail", "base": "{base}", "timeouts": {timeouts}, {breaker} }}"#
+            ));
+            assert_eq!(
+                statuses(&app, "/fail", 3).await,
+                [status, status, 503],
+                "{base} {timeouts}"
+            );
+        }
+        assert_eq!(silent.hits(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_requests_to_a_slow_route_open_the_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let slow = Router::new()
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    "slow"
+                }),
+            )
+            .route("/ok", get(|| async { "ok" }));
+        tokio::spawn(async move { axum::serve(listener, slow).await.unwrap() });
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/", "base": "http://{upstream}", "timeouts": {{ "response_ms": 300 }},
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#
+        ));
+
+        assert_eq!(statuses(&app, "/slow", 2).await, [504, 504]);
+        assert_eq!(statuses(&app, "/ok", 1).await, [503]);
+    }
+
+    #[tokio::test]
+    async fn test_a_body_read_in_full_does_not_hide_a_failure() {
+        let silent = spawn_mock(SILENT).await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "path": "/upload", "base": "{}", "timeouts": {{ "response_ms": 300 }},
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            silent.url()
+        )))
+        .await;
+        let post = "POST /upload HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\
+                    Content-Length: 5\r\n\r\nhello";
+
+        for _ in 0..2 {
+            let response = raw_request_within(gateway, post, Duration::from_secs(2)).await;
+            assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        }
+        let response = raw_request_within(gateway, post, Duration::from_secs(2)).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert_eq!(silent.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_what_a_client_does_on_its_connection_never_opens_a_target() {
+        let silent = spawn_mock(SILENT).await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "path": "/partial", "base": "{}", "timeouts": {{ "response_ms": 300 }},
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            silent.url()
+        )))
+        .await;
+
+        for _ in 0..3 {
+            let response = raw_request_within(
+                gateway,
+                "POST /partial HTTP/1.1\r\nHost: gateway\r\nContent-Length: 10\r\n\r\na",
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        }
+        assert!(
+            captured_logs()
+                .breaker_lines("/partial", "Circuit breaker opened")
+                .is_empty()
+        );
+        let response = raw_request_within(
+            gateway,
+            "GET /partial HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        assert_eq!(silent.hits(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_a_rejected_body_or_a_dropped_client_never_opens_a_target() {
+        use tokio::io::AsyncWriteExt;
+
+        let silent = spawn_mock(SILENT).await;
+        let raw_config = format!(
+            r#"{{ "max_body_bytes": 8, "endpoints": [
+                {{ "path": "/drop", "base": "{}", "timeouts": {{ "response_ms": 5000 }},
+                   "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}
+            ] }}"#,
+            silent.url()
+        );
+        let gateway =
+            serve_gateway(app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()).await;
+
+        let response = raw_request_within(
+            gateway,
+            "POST /drop HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\
+             Transfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+
+        let mut client = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        client
+            .write_all(b"GET /drop HTTP/1.1\r\nHost: gateway\r\n\r\n")
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while silent.hits() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the request never reached the upstream"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(client);
+        while silent.closed.load(Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the dropped request kept its upstream call"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let probe = tokio::spawn(raw_request(
+            gateway,
+            "GET /drop HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n",
+        ));
+        while silent.hits() < 3 {
+            assert!(Instant::now() < deadline, "the target was opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        probe.abort();
+    }
+
+    #[tokio::test]
+    async fn test_an_open_target_is_skipped_in_the_rotation() {
+        let (a, b, c) = (
+            spawn_mock(CLOSING).await,
+            spawn_mock(ANSWERING).await,
+            spawn_mock(ANSWERING).await,
+        );
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/skip", "targets": ["{}", "{}", "{}"],
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            a.url(),
+            b.url(),
+            c.url()
+        ));
+
+        let mut order = Vec::new();
+        for _ in 0..8 {
+            let before = [a.hits(), b.hits(), c.hits()];
+            let (status, _, _) = send(app.clone(), with_method("GET", "/skip")).await;
+            let after = [a.hits(), b.hits(), c.hits()];
+            let target = (0..3).find(|&i| after[i] > before[i]).unwrap();
+            order.push((["A", "B", "C"][target], status.as_u16()));
+        }
+
+        assert_eq!(
+            order,
+            [
+                ("A", 502),
+                ("B", 200),
+                ("C", 200),
+                ("A", 502),
+                ("B", 200),
+                ("C", 200),
+                ("B", 200),
+                ("C", 200)
+            ]
+        );
+        assert_eq!(a.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_no_target_left_answers_503_without_an_upstream_call() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/gone", "base": "{}",
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/gone", 2).await, [502, 502]);
+
+        let (status, headers, body) = send(app, get_with_id("/gone", "breaker-open")).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers), ["breaker-open"]);
+        assert!(!headers.contains_key(header::RETRY_AFTER));
+        assert_eq!(a.hits(), 2);
+        let lines = captured_logs().lines_for("breaker-open");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+        assert!(lines[0].contains(r#""http.status_code":503"#), "{lines:?}");
+        assert!(
+            lines[0].contains(r#""gateway.breaker":"open""#),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_earlier_checks_win_over_an_open_target() {
+        let a = spawn_mock(CLOSING).await;
+        let raw_config = format!(
+            r#"{{ "max_body_bytes": 8, "endpoints": [
+                {{ "path": "/guarded", "base": "{}", "max_concurrent_requests": 1,
+                   "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                   "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}
+            ] }}"#,
+            a.url()
+        );
+        let app = app_router(parse_config_from_str(&raw_config).unwrap()).unwrap();
+        let authorized = |body: &'static str, request_id: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/guarded")
+                .header("x-key", "open")
+                .header("x-request-id", request_id)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        assert_eq!(send(app.clone(), authorized("", "guard-0")).await.0, 502);
+
+        assert_eq!(
+            send(app.clone(), with_method("GET", "/guarded")).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(app.clone(), authorized("123456789", "guard-1"))
+                .await
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for round in 0..10 {
+            let request_id = format!("guard-shed-{round}");
+            let (status, _, _) = send(app.clone(), authorized("", &request_id)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let lines = captured_logs().lines_for(&request_id);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains(r#""gateway.breaker":"open""#),
+                "{lines:?}"
+            );
+            assert!(!lines[0].contains("gateway.limit"), "{lines:?}");
+        }
+        assert_eq!(a.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_breaker_state_is_per_endpoint() {
+        let a = spawn_mock(CLOSING).await;
+        let breaker = r#""circuit_breaker": { "failures": 1, "open_ms": 60000 }"#;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/a", "base": "{url}", {breaker} }},
+               {{ "path": "/b", "base": "{url}", {breaker} }}"#,
+            url = a.url()
+        ));
+
+        assert_eq!(statuses(&app, "/a", 2).await, [502, 503]);
+        assert_eq!(statuses(&app, "/b", 1).await, [502]);
+        assert_eq!(a.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_a_trial_closes_or_opens_the_target_again() {
+        let breaker = r#""circuit_breaker": { "failures": 2, "open_ms": 300 }"#;
+
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/trial-ok", "base": "{}", {breaker} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/trial-ok", 3).await, [502, 502, 503]);
+        a.switch(ANSWERING);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(statuses(&app, "/trial-ok", 2).await, [200, 200]);
+        let logs = captured_logs();
+        assert_eq!(
+            logs.breaker_lines("/trial-ok", "Circuit breaker opened")
+                .len(),
+            1
+        );
+        let closed = logs.breaker_lines("/trial-ok", "Circuit breaker closed");
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert!(closed[0].contains(r#""level":"INFO""#), "{closed:?}");
+        assert!(closed[0].contains(r#""gateway.target":0"#), "{closed:?}");
+
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/trial-fails", "base": "{}", {breaker} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/trial-fails", 3).await, [502, 502, 503]);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(statuses(&app, "/trial-fails", 2).await, [502, 503]);
+        assert_eq!(
+            logs.breaker_lines("/trial-fails", "Circuit breaker opened")
+                .len(),
+            2
+        );
+        assert_eq!(a.hits(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_a_target_comes_back_in_its_turn() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/turn-back", "targets": ["{}", "{}"],
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 300 }} }}"#,
+            a.url(),
+            b.url()
+        ));
+
+        assert_eq!(statuses(&app, "/turn-back", 3).await, [502, 200, 200]);
+        assert_eq!((a.hits(), b.hits()), (1, 2));
+        a.switch(ANSWERING);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(statuses(&app, "/turn-back", 1).await, [200]);
+        assert_eq!((a.hits(), b.hits()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn test_health_routes_ignore_target_state() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/", "base": "{}",
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/x", 2).await, [502, 503]);
+
+        assert_eq!(statuses(&app, "/readyz", 1).await, [200]);
+        assert_eq!(statuses(&app, "/healthz", 1).await, [200]);
+    }
+
+    #[tokio::test]
+    async fn test_without_a_breaker_no_target_is_opened() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/no-breaker", "base": "{}" }}"#,
+            a.url()
+        ));
+
+        for round in 0..20 {
+            let request_id = format!("no-breaker-{round}");
+            let (status, _, _) = send(app.clone(), get_with_id("/no-breaker", &request_id)).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            let lines = captured_logs().lines_for(&request_id);
+            assert!(
+                lines.iter().all(|line| !line.contains("gateway.breaker")),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(a.hits(), 20);
+        assert!(
+            captured_logs()
+                .breaker_lines("/no-breaker", "Circuit breaker opened")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_the_longest_open_ms_answers_503_without_a_panic() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/longest", "base": "{}",
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 86400000 }} }}"#,
+            a.url()
+        ));
+
+        assert_eq!(statuses(&app, "/longest", 2).await, [502, 503]);
     }
 
     #[tokio::test]

@@ -27,6 +27,15 @@ pub struct Endpoint {
     pub max_concurrent_requests: Option<usize>,
 
     pub rate_limit: Option<RateLimit>,
+
+    pub circuit_breaker: Option<CircuitBreaker>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreaker {
+    pub failures: u64,
+    pub open_ms: u64,
 }
 
 impl Endpoint {
@@ -83,6 +92,8 @@ const GATEWAY_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 const MAX_CONCURRENT_REQUESTS: usize = 1_000_000;
 const MAX_RATE_LIMIT_REQUESTS: u64 = 1_000_000;
 const MAX_RATE_LIMIT_PER_SECONDS: u64 = 86_400;
+const MAX_BREAKER_FAILURES: u64 = 1000;
+const MAX_BREAKER_OPEN_MS: u64 = 86_400_000;
 
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
     limit
@@ -200,6 +211,18 @@ fn validate(config: &Config) -> Result<(), String> {
                 if !(1..=max).contains(&value) {
                     problems.push(format!(
                         "endpoints[{index}].rate_limit.{field} must be from 1 to {max}"
+                    ));
+                }
+            }
+        }
+        if let Some(breaker) = &endpoint.circuit_breaker {
+            for (field, value, max) in [
+                ("failures", breaker.failures, MAX_BREAKER_FAILURES),
+                ("open_ms", breaker.open_ms, MAX_BREAKER_OPEN_MS),
+            ] {
+                if !(1..=max).contains(&value) {
+                    problems.push(format!(
+                        "endpoints[{index}].circuit_breaker.{field} must be from 1 to {max}"
                     ));
                 }
             }
@@ -572,6 +595,9 @@ mod tests {
             "rate_limit",
             "requests",
             "per_seconds",
+            "circuit_breaker",
+            "failures",
+            "open_ms",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
@@ -582,6 +608,13 @@ mod tests {
         assert_eq!(
             config.endpoints[1].targets(),
             ["https://jsonplaceholder.typicode.com/users"]
+        );
+        assert_eq!(
+            config.endpoints[0].circuit_breaker,
+            Some(CircuitBreaker {
+                failures: 5,
+                open_ms: 30000
+            })
         );
         assert_eq!(config.max_body_bytes, 1048576);
         assert_eq!(config.max_concurrent_requests, Some(1000));
@@ -803,6 +836,7 @@ mod tests {
             ("auth", "401"),
             ("concurrency limits", "503"),
             ("body size", "413"),
+            ("target selection", "503"),
             ("upstream", "502"),
             ("upstream", "504"),
         ];
@@ -877,6 +911,66 @@ mod tests {
         let config = parse_config_from_str(raw).unwrap();
         assert_eq!(config.endpoints[0].targets(), ["http://a", "http://a/"]);
         assert_eq!(config.endpoints[1].targets(), ["http://b"]);
+    }
+
+    #[test]
+    fn test_circuit_breaker_must_be_in_range() {
+        let cases = [
+            (
+                r#""failures": 0, "open_ms": 1"#,
+                "circuit_breaker.failures must be from 1 to 1000",
+            ),
+            (
+                r#""failures": 1001, "open_ms": 1"#,
+                "circuit_breaker.failures must be from 1 to 1000",
+            ),
+            (
+                r#""failures": 1, "open_ms": 0"#,
+                "circuit_breaker.open_ms must be from 1 to 86400000",
+            ),
+            (
+                r#""failures": 1, "open_ms": 86400001"#,
+                "circuit_breaker.open_ms must be from 1 to 86400000",
+            ),
+        ];
+        for (breaker, problem) in cases {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }}, {{ "base": "http://a", "path": "/b" }},
+                   {{ "base": "http://a", "path": "/c", "circuit_breaker": {{ {breaker} }} }}"#
+            ));
+            assert_eq!(problems, format!("endpoints[2].{problem}"));
+        }
+
+        for (failures, open_ms) in [(1, 1), (1000, 86400000)] {
+            let raw = format!(
+                r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                     "circuit_breaker": {{ "failures": {failures}, "open_ms": {open_ms} }} }}] }}"#
+            );
+            let config = parse_config_from_str(&raw).unwrap();
+            assert_eq!(
+                config.endpoints[0].circuit_breaker,
+                Some(CircuitBreaker { failures, open_ms })
+            );
+        }
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a" }] }"#;
+        assert_eq!(
+            parse_config_from_str(raw).unwrap().endpoints[0].circuit_breaker,
+            None
+        );
+    }
+
+    #[test]
+    fn test_circuit_breaker_needs_both_fields_and_no_other() {
+        let raw = "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\",\n\"circuit_breaker\": { \"failures\": 5 } }\n] }";
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("missing field `open_ms`"), "{error}");
+        assert!(error.contains("line 3 column"), "{error}");
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a",
+            "circuit_breaker": { "failures": 5, "open_ms": 1, "half_open": 2 } }] }"#;
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("unknown field `half_open`"), "{error}");
     }
 
     #[test]
