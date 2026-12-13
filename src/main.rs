@@ -7,8 +7,15 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use parser::Config;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use tower_http::trace::TraceLayer;
 
 struct AppState {
@@ -130,12 +137,37 @@ async fn proxy_handler(
         }
     }
 
+    let max_body_bytes = state.config.max_body_bytes;
+    let reject_too_large = || {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "gateway.max_body_bytes" = max_body_bytes,
+            "http.status_code" = 413,
+            "Request body exceeds the configured limit"
+        );
+        StatusCode::PAYLOAD_TOO_LARGE
+    };
+
+    if axum::body::HttpBody::size_hint(req.body()).lower() > max_body_bytes as u64 {
+        return Err(reject_too_large());
+    }
+
     let downstream_url = upstream_url(endpoint, &path, &query);
 
     let mut headers = req.headers().clone();
     headers.remove(axum::http::header::HOST);
 
-    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
+    let too_large = Arc::new(AtomicBool::new(false));
+    let too_large_flag = too_large.clone();
+    let limited = Limited::new(req.into_body(), max_body_bytes).map_err(move |e| {
+        if e.is::<LengthLimitError>() {
+            too_large_flag.store(true, Ordering::Relaxed);
+        }
+        e
+    });
+    let body = reqwest::Body::wrap_stream(Body::new(limited).into_data_stream());
 
     let start = Instant::now();
 
@@ -147,6 +179,9 @@ async fn proxy_handler(
         .send()
         .await
         .map_err(|e| {
+            if too_large.load(Ordering::Relaxed) {
+                return reject_too_large();
+            }
             tracing::error!(
                 "trace_id" = %trace_id,
                 "http.path" = %path,
@@ -244,5 +279,59 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn post_chunked(max_body_bytes: usize, body_len: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_app = Router::new().fallback(|_: axum::body::Bytes| async { "ok" });
+        tokio::spawn(async move { axum::serve(upstream, upstream_app).await.unwrap() });
+
+        let raw_config = format!(
+            r#"{{ "max_body_bytes": {max_body_bytes}, "endpoints": [
+                {{ "base": "http://{upstream_addr}", "path": "/up", "port": 80 }}
+            ] }}"#
+        );
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap();
+        let gateway_app = app_router(parse_config_from_str(&raw_config).unwrap());
+        tokio::spawn(async move { axum::serve(gateway, gateway_app).await.unwrap() });
+
+        let mut client = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
+        let request = format!(
+            "POST /up HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body_len,
+            "a".repeat(body_len)
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn test_body_over_limit_is_rejected() {
+        let raw_config = r#"{ "max_body_bytes": 8, "endpoints": [
+            { "base": "http://127.0.0.1:1", "path": "/up", "port": 80 }
+        ] }"#;
+        let app = app_router(parse_config_from_str(raw_config).unwrap());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/up")
+            .body(Body::from("123456789"))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_chunked_body_is_limited() {
+        assert!(post_chunked(8, 8).await.starts_with("HTTP/1.1 200"));
+        assert!(post_chunked(8, 9).await.starts_with("HTTP/1.1 413"));
     }
 }

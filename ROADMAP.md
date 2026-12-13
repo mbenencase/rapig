@@ -24,7 +24,7 @@ Defects in the existing code. These come first because every later feature build
 - [ ] Apply `strip_prefix`. The field is parsed but never read, so the `/secure-users` example in `config.json` is forwarded to `/users/secure-users`. (#2)
 - [ ] Use or remove `port`. The field is required in the config but never read.
 - [ ] Match routes on path segments and pick the longest prefix. Today `/todos` also matches `/todos-anything`, and the first match in file order wins. (#3)
-- [ ] Limit the request body size. The body is buffered with a limit of `usize::MAX`, so one large upload can exhaust memory. (#4)
+- [x] Limit the request body size with `max_body_bytes`, returning `413` when a body is larger. (#4, #11)
 - [ ] Stream request and response bodies instead of buffering them fully in memory.
 - [ ] Remove hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Keep-Alive`, `Upgrade` and others) in both directions.
 - [ ] Add `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` to upstream requests.
