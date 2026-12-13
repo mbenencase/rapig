@@ -1537,6 +1537,52 @@ mod tests {
     }
 
     #[test]
+    fn test_roadmap_decisions_and_manifest_name_the_operations_work() {
+        let roadmap = include_str!("../ROADMAP.md");
+        let (current, milestones) = roadmap.split_once("## Milestone 0").unwrap();
+        for part in [
+            "SIGHUP",
+            "Dockerfile",
+            "cargo audit",
+            "release",
+            "pushes to `development`",
+        ] {
+            assert!(
+                current.contains(part),
+                "{part} is missing in the current state"
+            );
+        }
+        assert!(!current.contains("read once at startup"));
+        let (_, operations) = milestones.split_once("## Milestone 5").unwrap();
+        let (operations, _) = operations.split_once("## Milestone 6").unwrap();
+        assert!(!operations.contains("- [ ]"), "{operations}");
+        assert_eq!(operations.matches("- [x]").count(), 5, "{operations}");
+
+        let state = include_str!("../.specs/STATE.md");
+        let row = |id: &str| {
+            state
+                .lines()
+                .find(|line| line.starts_with(&format!("| {id} |")))
+                .unwrap_or_else(|| panic!("{id} is missing"))
+        };
+        assert!(row("AD-013").contains("| superseded by AD-027 |"));
+        for id in ["AD-023", "AD-024", "AD-025", "AD-026", "AD-027"] {
+            assert!(row(id).ends_with("| active | 2026-12-13 |"), "{id}");
+        }
+        assert!(row("AD-027").contains("both are read at startup and at every reload"));
+
+        let manifest = include_str!("../Cargo.toml");
+        let (_, development) = manifest.split_once("[dev-dependencies]\n").unwrap();
+        assert_eq!(
+            development,
+            "yaml-rust2 = { version = \"0.13.2\", default-features = false }\n"
+        );
+        for name in ["notify", "arc-swap"] {
+            assert!(!manifest.contains(name), "{name}");
+        }
+    }
+
+    #[test]
     fn test_readme_lists_every_gateway_answer_in_check_order() {
         let readme = include_str!("../README.md");
         let (_, answers) = readme
