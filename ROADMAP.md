@@ -28,6 +28,9 @@ What works today:
 - Concurrency limits: a global and a per-endpoint `max_concurrent_requests`; a request over a full limit gets `503` at once.
 - Rate limiter: a token bucket per client and per endpoint with `rate_limit`; a client over the limit gets `429` with `Retry-After`.
 - Health routes: `/healthz` (liveness) and `/readyz` (readiness) answer `200` from the gateway itself.
+- Targets: an endpoint may list several upstream URLs in `targets` instead of one `base`, and sends its requests to them in turn, round robin per endpoint.
+- Circuit breaker: an endpoint with `circuit_breaker` stops calling a target after `failures` failed attempts in a row, lets one trial request through after `open_ms`, and answers `503` at once when no target is left. The same per-target state is the passive health check.
+- Retries: an endpoint with `retries` repeats a `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT` or `DELETE` request without a body when an attempt ends without a response, on a target not yet tried, inside one `total_ms` and inside a per-endpoint retry budget refilled by `budget_percent`.
 - Emits JSON logs with the request ID as `trace_id`, method, path, status code, latency and upstream URL.
 - Reports a startup failure in one error log line and exits with code `1`.
 - CI runs formatter, linter and tests on pull requests to `development`.
@@ -63,9 +66,9 @@ Defects in the existing code. These come first because every later feature build
 - [x] Load shedding and backpressure: global and per-endpoint concurrency limits, returning `503` when full.
 - [x] Rate limiter: per client and per endpoint, returning `429` with `Retry-After`.
 - [x] Health check: liveness and readiness endpoints for the gateway itself.
-- [ ] Retries for idempotent requests with a retry budget.
-- [ ] Circuit breaker per upstream.
-- [ ] Multiple upstream targets per endpoint with load balancing and passive health checks.
+- [x] Retries for idempotent requests with a retry budget.
+- [x] Circuit breaker per upstream.
+- [x] Multiple upstream targets per endpoint with load balancing and passive health checks.
 
 ## Milestone 3: Security
 
