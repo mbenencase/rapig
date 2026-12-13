@@ -29,6 +29,7 @@ static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_TARGET_BYTES: usize = 8192;
 const MAX_HEADER_BYTES: usize = 16384;
+const JWT_LEEWAY_SECONDS: u64 = 60;
 const DEFAULT_CONFIG_PATH: &str = "./config.json";
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_LOG_LEVEL: &str = "info";
@@ -100,8 +101,91 @@ fn header_auth_passes(auth: &HeaderAuth, headers: &HeaderMap) -> bool {
     })
 }
 
+struct JwtAuth {
+    key: jsonwebtoken::DecodingKey,
+    validation: jsonwebtoken::Validation,
+}
+
+enum Auth {
+    Header(HeaderAuth),
+    Jwt(Box<JwtAuth>),
+}
+
+enum JwtRefusal {
+    Missing,
+    Invalid(&'static str),
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+fn jwt_auth_check(auth: &JwtAuth, headers: &HeaderMap) -> Result<(), JwtRefusal> {
+    use jsonwebtoken::errors::ErrorKind;
+
+    let token = bearer_token(headers).ok_or(JwtRefusal::Missing)?;
+    jsonwebtoken::decode::<serde_json::Value>(token, &auth.key, &auth.validation)
+        .map(|_| ())
+        .map_err(|e| {
+            JwtRefusal::Invalid(match e.kind() {
+                ErrorKind::InvalidAlgorithm => "algorithm",
+                ErrorKind::InvalidSignature
+                | ErrorKind::InvalidEcdsaKey
+                | ErrorKind::InvalidRsaKey(_) => "signature",
+                ErrorKind::ExpiredSignature => "expired",
+                ErrorKind::ImmatureSignature => "not_yet_valid",
+                ErrorKind::InvalidIssuer => "issuer",
+                ErrorKind::InvalidAudience => "audience",
+                ErrorKind::MissingRequiredClaim(_) | ErrorKind::InvalidClaimFormat(_) => "claims",
+                _ => "malformed",
+            })
+        })
+}
+
+fn jwt_auth(index: usize, jwt: &parser::JwtConfig) -> Result<JwtAuth, String> {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+
+    let unusable = |_| format!("endpoints[{index}].auth.jwt key is not usable");
+    let Some(key) = &jwt.key else {
+        return Err(format!("endpoints[{index}].auth.jwt holds no usable key"));
+    };
+    let (algorithm, key) = match jwt.algorithm {
+        parser::JwtAlgorithm::Hs256 => (
+            Algorithm::HS256,
+            DecodingKey::from_secret(key.expose()).map_err(unusable)?,
+        ),
+        parser::JwtAlgorithm::Rs256 => (
+            Algorithm::RS256,
+            DecodingKey::from_rsa_pem(key.expose()).map_err(unusable)?,
+        ),
+        parser::JwtAlgorithm::Es256 => (
+            Algorithm::ES256,
+            DecodingKey::from_ec_pem(key.expose()).map_err(unusable)?,
+        ),
+    };
+    let mut validation = Validation::new(algorithm);
+    validation.leeway = JWT_LEEWAY_SECONDS;
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.validate_aud = true;
+    if let Some(issuer) = &jwt.issuer {
+        validation.set_issuer(&[issuer]);
+        validation.required_spec_claims.insert("iss".to_string());
+    }
+    if let Some(audience) = &jwt.audience {
+        validation.set_audience(&[audience]);
+        validation.required_spec_claims.insert("aud".to_string());
+    }
+    Ok(JwtAuth { key, validation })
+}
+
 struct Route {
-    auth: Option<HeaderAuth>,
+    auth: Option<Auth>,
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
     limiter: Option<RateLimiter>,
@@ -736,16 +820,19 @@ fn app_router(config: Config) -> Result<Router, String> {
             .map(|rate_limit| RateLimiter::new(rate_limit, MAX_TRACKED_CLIENTS));
         let auth = match &endpoint.auth {
             None => None,
+            Some(parser::AuthConfig { jwt: Some(jwt), .. }) => {
+                Some(Auth::Jwt(Box::new(jwt_auth(index, jwt)?)))
+            }
             Some(auth) => {
                 let (Some(name), Some(secret)) = (&auth.header_name, &auth.secret) else {
                     return Err(format!("endpoints[{index}].auth holds no usable secret"));
                 };
                 let name = HeaderName::from_bytes(name.as_bytes())
                     .map_err(|_| format!("endpoints[{index}].auth.header_name is not usable"))?;
-                Some(HeaderAuth {
+                Some(Auth::Header(HeaderAuth {
                     name,
                     digest: sha256(secret.expose()),
-                })
+                }))
             }
         };
         routes.push(Route {
@@ -1042,18 +1129,42 @@ async fn proxy_handler(
         return Ok(response);
     }
 
-    if let Some(auth) = &route.auth
-        && !header_auth_passes(auth, req.headers())
-    {
-        tracing::warn!(
-            "trace_id" = %trace_id,
-            "http.path" = %path,
-            "gateway.auth_status" = "failed",
-            "gateway.auth_header" = %auth.name,
-            "http.status_code" = 401,
-            "Unauthorized access attempt"
-        );
-        return Err(StatusCode::UNAUTHORIZED);
+    match &route.auth {
+        Some(Auth::Header(auth)) if !header_auth_passes(auth, req.headers()) => {
+            tracing::warn!(
+                "trace_id" = %trace_id,
+                "http.path" = %path,
+                "gateway.auth_status" = "failed",
+                "gateway.auth_header" = %auth.name,
+                "http.status_code" = 401,
+                "Unauthorized access attempt"
+            );
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Some(Auth::Jwt(auth)) => {
+            if let Err(refusal) = jwt_auth_check(auth, req.headers()) {
+                let (failure, challenge) = match refusal {
+                    JwtRefusal::Missing => ("missing", "Bearer"),
+                    JwtRefusal::Invalid(failure) => (failure, "Bearer error=\"invalid_token\""),
+                };
+                tracing::warn!(
+                    "trace_id" = %trace_id,
+                    "http.path" = %path,
+                    "gateway.auth_status" = "failed",
+                    "gateway.auth_failure" = failure,
+                    "http.status_code" = 401,
+                    "Unauthorized access attempt"
+                );
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static(challenge),
+                );
+                return Ok(response);
+            }
+        }
+        _ => {}
     }
 
     let shed = |limit: &str| {
@@ -5316,6 +5427,510 @@ mod tests {
             }
         }
         assert_eq!(mock.hits(), 2);
+    }
+
+    const TEST_HS_KEY: &[u8; 32] = b"test-only-hs256-key-of-32-bytes!";
+
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn unix_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    fn sign(algorithm: jsonwebtoken::Algorithm, claims: serde_json::Value) -> String {
+        use jsonwebtoken::{Algorithm, EncodingKey};
+
+        let key = match algorithm {
+            Algorithm::HS256 => EncodingKey::from_secret(TEST_HS_KEY).unwrap(),
+            Algorithm::ES256 => {
+                EncodingKey::from_ec_pem(&std::fs::read(fixture("jwt-es256-private.pem")).unwrap())
+                    .unwrap()
+            }
+            _ => {
+                EncodingKey::from_rsa_pem(&std::fs::read(fixture("jwt-rs256-private.pem")).unwrap())
+                    .unwrap()
+            }
+        };
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(algorithm), &claims, &key).unwrap()
+    }
+
+    fn valid_claims() -> serde_json::Value {
+        serde_json::json!({ "exp": unix_now() + 600, "sub": "someone" })
+    }
+
+    fn base64url(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut text = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
+            for i in 0..=chunk.len() {
+                text.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            }
+        }
+        text
+    }
+
+    fn jwt_gateway(upstream: SocketAddr, fields: &str) -> Router {
+        let endpoints = format!(
+            r#"{{ "base": "http://{upstream}", "path": "/hs",
+                  "auth": {{ "jwt": {{ "algorithm": "HS256", "key_env": "RAPIG_HS" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/rs",
+                  "auth": {{ "jwt": {{ "algorithm": "RS256", "key_file": "{rs}" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/es",
+                  "auth": {{ "jwt": {{ "algorithm": "ES256", "key_file": "{es}" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/rs-env",
+                  "auth": {{ "jwt": {{ "algorithm": "RS256", "key_env": "RAPIG_RS" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/hs-pem",
+                  "auth": {{ "jwt": {{ "algorithm": "HS256", "key_env": "RAPIG_RS" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/limited",
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }},
+                  "auth": {{ "jwt": {{ "algorithm": "HS256", "key_env": "RAPIG_HS" }} }} }}"#,
+            rs = fixture("jwt-rs256-public.pem"),
+            es = fixture("jwt-es256-public.pem"),
+        );
+        let rs_public = std::fs::read_to_string(fixture("jwt-rs256-public.pem")).unwrap();
+        let config = parser::parse_config(
+            &format!(r#"{{ "endpoints": [{endpoints}] }}"#),
+            &parser::Sources {
+                var: &|name| match name {
+                    "RAPIG_HS" => Some(std::str::from_utf8(TEST_HS_KEY).unwrap().into()),
+                    "RAPIG_RS" => Some(rs_public.clone().into()),
+                    _ => None,
+                },
+                file: &|path| std::fs::read(path),
+            },
+        )
+        .unwrap();
+        app_router(config).unwrap()
+    }
+
+    fn with_authorization(uri: &str, values: &[&str], request_id: &str) -> Request<Body> {
+        let mut request = get_with_id(uri, request_id);
+        for value in values {
+            request
+                .headers_mut()
+                .append(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        request
+    }
+
+    async fn bearer_status(app: &Router, uri: &str, token: &str) -> StatusCode {
+        let request = with_authorization(uri, &[&format!("Bearer {token}")], "jwt-status");
+        send(app.clone(), request).await.0
+    }
+
+    #[tokio::test]
+    async fn test_jwt_endpoint_passes_a_valid_token_of_its_algorithm() {
+        use jsonwebtoken::Algorithm;
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        let cases = [
+            ("/hs", Algorithm::HS256),
+            ("/rs", Algorithm::RS256),
+            ("/es", Algorithm::ES256),
+            ("/rs-env", Algorithm::RS256),
+        ];
+        for (uri, algorithm) in cases {
+            let token = sign(algorithm, valid_claims());
+            for scheme in ["Bearer", "bearer", "BEARER"] {
+                let value = format!("{scheme} {token}");
+                let request = with_authorization(uri, &[&value], "jwt-valid");
+                let (status, _, upstream_saw) = send(app.clone(), request).await;
+                assert_eq!(status, StatusCode::OK, "{uri} {scheme}");
+                assert!(
+                    upstream_saw.contains(&format!("authorization: {value}\n")),
+                    "{upstream_saw}"
+                );
+            }
+        }
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(send(app.clone(), with_method("GET", "/limited")).await.0);
+        }
+        assert_eq!(
+            statuses,
+            [StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_jwt_algorithm_confusion_and_none_are_refused() {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        let rs_public = std::fs::read(fixture("jwt-rs256-public.pem")).unwrap();
+        let confused = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &valid_claims(),
+            &EncodingKey::from_secret(&rs_public).unwrap(),
+        )
+        .unwrap();
+        for (uri, token) in [
+            ("/rs", confused.clone()),
+            ("/rs", sign(Algorithm::PS256, valid_claims())),
+            ("/rs", sign(Algorithm::ES256, valid_claims())),
+            ("/es", sign(Algorithm::RS256, valid_claims())),
+            ("/hs", sign(Algorithm::RS256, valid_claims())),
+            ("/hs-pem", sign(Algorithm::RS256, valid_claims())),
+        ] {
+            assert_eq!(
+                bearer_status(&app, uri, &token).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            bearer_status(&app, "/hs-pem", &confused).await,
+            StatusCode::OK
+        );
+
+        let valid = sign(Algorithm::RS256, valid_claims());
+        let payload = valid.split('.').nth(1).unwrap();
+        let mut headers: Vec<String> = ["none", "None", "NONE", "nOnE"]
+            .iter()
+            .map(|alg| format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#))
+            .collect();
+        headers.push(r#"{"typ":"JWT"}"#.to_string());
+        for header in headers {
+            let token = format!("{}.{payload}.", base64url(header.as_bytes()));
+            for uri in ["/rs", "/hs", "/es"] {
+                assert_eq!(
+                    bearer_status(&app, uri, &token).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{header} {uri}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_time_claims_have_60_seconds_of_leeway() {
+        use jsonwebtoken::Algorithm;
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        let now = unix_now();
+        let cases = [
+            (serde_json::json!({ "exp": now + 600 }), StatusCode::OK),
+            (serde_json::json!({ "exp": now - 30 }), StatusCode::OK),
+            (
+                serde_json::json!({ "exp": now - 120 }),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "sub": "someone" }),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": "tomorrow" }),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": now + 600, "nbf": now + 30 }),
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": now + 600, "nbf": now + 120 }),
+                StatusCode::UNAUTHORIZED,
+            ),
+        ];
+        for (claims, expected) in cases {
+            for (uri, algorithm) in [("/hs", Algorithm::HS256), ("/es", Algorithm::ES256)] {
+                let token = sign(algorithm, claims.clone());
+                assert_eq!(
+                    bearer_status(&app, uri, &token).await,
+                    expected,
+                    "{uri} {claims}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_issuer_is_checked_only_when_configured() {
+        use jsonwebtoken::Algorithm;
+
+        let upstream = spawn_echo_upstream().await;
+        let with_issuer = jwt_gateway(upstream, r#", "issuer": "https://issuer.example""#);
+        let without_issuer = jwt_gateway(upstream, "");
+        let exp = unix_now() + 600;
+        let cases = [
+            (
+                serde_json::json!({ "exp": exp, "iss": "https://issuer.example" }),
+                StatusCode::OK,
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "iss": "https://issuer.example/" }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "iss": "https://other.example" }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": exp }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+        ];
+        for (claims, checked, unchecked) in cases {
+            let token = sign(Algorithm::RS256, claims.clone());
+            assert_eq!(
+                bearer_status(&with_issuer, "/rs", &token).await,
+                checked,
+                "{claims}"
+            );
+            assert_eq!(
+                bearer_status(&without_issuer, "/rs", &token).await,
+                unchecked,
+                "{claims}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_audience_must_be_configured_to_be_accepted() {
+        use jsonwebtoken::Algorithm;
+
+        let upstream = spawn_echo_upstream().await;
+        let with_audience = jwt_gateway(upstream, r#", "audience": "users-api""#);
+        let without_audience = jwt_gateway(upstream, "");
+        let exp = unix_now() + 600;
+        let cases = [
+            (
+                serde_json::json!({ "exp": exp, "aud": "users-api" }),
+                StatusCode::OK,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "aud": ["other", "users-api"] }),
+                StatusCode::OK,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "aud": "other" }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": exp }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+        ];
+        for (claims, checked, unchecked) in cases {
+            let token = sign(Algorithm::ES256, claims.clone());
+            assert_eq!(
+                bearer_status(&with_audience, "/es", &token).await,
+                checked,
+                "{claims}"
+            );
+            assert_eq!(
+                bearer_status(&without_audience, "/es", &token).await,
+                unchecked,
+                "{claims}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_signature_must_verify_with_the_endpoint_key() {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        for (uri, algorithm) in [
+            ("/hs", Algorithm::HS256),
+            ("/rs", Algorithm::RS256),
+            ("/es", Algorithm::ES256),
+        ] {
+            let valid = sign(algorithm, valid_claims());
+            let parts: Vec<&str> = valid.split('.').collect();
+            let swapped = format!(
+                "{}.{}.{}",
+                parts[0],
+                base64url(br#"{"exp":9999999999,"admin":true}"#),
+                parts[2]
+            );
+            let cut = format!("{}.{}.", parts[0], parts[1]);
+            for token in [swapped, cut] {
+                assert_eq!(
+                    bearer_status(&app, uri, &token).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{uri} {token}"
+                );
+            }
+        }
+        let other_key = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &valid_claims(),
+            &EncodingKey::from_secret(b"another-test-only-key-of-32-byte").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bearer_status(&app, "/hs", &other_key).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn test_jwt_refusal_names_its_reason_only_in_the_log() {
+        use jsonwebtoken::Algorithm;
+
+        captured_logs();
+        let app = jwt_gateway(
+            spawn_echo_upstream().await,
+            r#", "issuer": "https://issuer.example""#,
+        );
+        let audience_app = jwt_gateway(spawn_echo_upstream().await, r#", "audience": "users-api""#);
+        let now = unix_now();
+        let claims = |extra: serde_json::Value| {
+            let mut claims =
+                serde_json::json!({ "exp": now + 600, "iss": "https://issuer.example" });
+            claims
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            claims
+        };
+        let valid = sign(Algorithm::RS256, claims(serde_json::json!({})));
+        let payload = valid.split('.').nth(1).unwrap().to_string();
+        let none = format!("{}.{payload}.", base64url(br#"{"alg":"none","typ":"JWT"}"#));
+        let bearer = |token: &str| format!("Bearer {token}");
+        let cases: Vec<(&Router, Vec<String>, &str, &str)> = vec![
+            (&app, vec![], "Bearer", "missing"),
+            (&app, vec!["Basic abc".into()], "Bearer", "missing"),
+            (&app, vec!["Bearer".into()], "Bearer", "missing"),
+            (&app, vec!["Bearer ".into()], "Bearer", "missing"),
+            (
+                &app,
+                vec![bearer(&valid), bearer(&valid)],
+                "Bearer",
+                "missing",
+            ),
+            (
+                &app,
+                vec!["Bearer abc".into()],
+                "Bearer error=\"invalid_token\"",
+                "malformed",
+            ),
+            (
+                &app,
+                vec![bearer(&none)],
+                "Bearer error=\"invalid_token\"",
+                "malformed",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    claims(serde_json::json!({ "exp": now - 120 })),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "expired",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    claims(serde_json::json!({ "nbf": now + 120 })),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "not_yet_valid",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    claims(serde_json::json!({ "iss": "https://other.example" })),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "issuer",
+            ),
+            (
+                &audience_app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    serde_json::json!({ "exp": now + 600, "aud": "other" }),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "audience",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    serde_json::json!({ "iss": "https://issuer.example" }),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "claims",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::HS256,
+                    claims(serde_json::json!({})),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "algorithm",
+            ),
+            (
+                &app,
+                vec![format!(
+                    "Bearer {}.{payload}.{}",
+                    valid.split('.').next().unwrap(),
+                    base64url(b"forged")
+                )],
+                "Bearer error=\"invalid_token\"",
+                "signature",
+            ),
+        ];
+        for (index, (app, values, challenge, failure)) in cases.into_iter().enumerate() {
+            let request_id = format!("jwt-refused-{index}");
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            let request = with_authorization("/rs", &values, &request_id);
+            let (status, headers, body) = send(app.clone(), request).await;
+
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{failure}");
+            assert!(body.is_empty(), "{failure}");
+            assert_eq!(request_ids(&headers), [request_id.as_str()]);
+            assert_eq!(headers.get_all(header::WWW_AUTHENTICATE).iter().count(), 1);
+            assert_eq!(
+                headers.get(header::WWW_AUTHENTICATE).unwrap(),
+                challenge,
+                "{failure}"
+            );
+            assert_one_warning(
+                &request_id,
+                &[
+                    r#""http.status_code":401"#,
+                    r#""gateway.auth_status":"failed""#,
+                    &format!(r#""gateway.auth_failure":"{failure}""#),
+                ],
+            );
+            let line = &captured_logs().lines_for(&request_id)[0];
+            for value in values {
+                for part in value
+                    .split(['.', ' '])
+                    .filter(|part| part.len() > "Bearer".len())
+                {
+                    assert!(!line.contains(part), "{part} is in {line}");
+                }
+                assert!(!line.contains("abc"), "{line}");
+            }
+            assert!(!line.contains("eyJ"), "{line}");
+        }
     }
 
     #[tokio::test]

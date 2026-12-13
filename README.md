@@ -90,6 +90,18 @@ The config file is a JSON document. This example uses every field:
                 "requests": 100,
                 "per_seconds": 60
             }
+        },
+        {
+            "base": "http://orders:8000",
+            "path": "/orders",
+            "auth": {
+                "jwt": {
+                    "algorithm": "RS256",
+                    "key_file": "/etc/rapig/issuer-public.pem",
+                    "issuer": "https://issuer.example",
+                    "audience": "orders-api"
+                }
+            }
         }
     ]
 }
@@ -112,11 +124,17 @@ Endpoint fields:
 | `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, must be in canonical form, two endpoints cannot hold the same `path`, and it cannot be `/healthz` or `/readyz`, which the gateway keeps for itself. |
 | `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base` or to the target. A request whose path matches the endpoint only in its canonical form, such as `/api/%61dmin/x` for `/api/admin`, gets `400`. |
 | `methods` | list of strings | no | every method is forwarded | The HTTP methods this endpoint accepts. Each value is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` or `CONNECT` in upper case, the list cannot be empty and no value may appear twice. A request with any other method gets `405` with an `Allow` header and does not reach the upstream. The method is checked before `auth`. |
-| `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. It holds `header_name` and exactly one of `expected_value`, `expected_value_env` and `expected_value_file`: see [Secrets](#secrets). |
+| `auth` | object | no | no authentication | Requires a credential on every request to this endpoint, in one of two forms. The header form holds `header_name` and exactly one of `expected_value`, `expected_value_env` and `expected_value_file`: see [Secrets](#secrets). The JWT form holds only `jwt`: see [JWT](#jwt). A request without a valid credential gets `401`. |
 | `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. It must be a valid HTTP header name. |
 | `auth.expected_value` | string | one of the three | none | The secret in plain text, the value the header must hold. It still works, but it puts the secret in the config file: prefer `expected_value_env` or `expected_value_file`. |
 | `auth.expected_value_env` | string | one of the three | none | The name of an environment variable that holds the secret. The variable must be set and not empty when the gateway starts. |
 | `auth.expected_value_file` | string | one of the three | none | The path of a file that holds the secret, such as a Docker or Kubernetes secret. A relative path is read from the working directory, as `--config` is. |
+| `auth.jwt` | object | no | no JWT check | Requires a signed JWT in `Authorization: Bearer <token>`. An `auth` with `jwt` holds no field of the header form. |
+| `auth.jwt.algorithm` | `HS256`, `RS256` or `ES256` | yes, inside `jwt` | none | The one algorithm a token of this endpoint must be signed with. |
+| `auth.jwt.key_env` | string | one of `key_env` and `key_file` | none | The name of an environment variable that holds the key. |
+| `auth.jwt.key_file` | string | one of `key_env` and `key_file` | none | The path of a file that holds the key, read as `expected_value_file` is. |
+| `auth.jwt.issuer` | string, not empty | no | `iss` is not checked | The value the `iss` claim of a token must hold. |
+| `auth.jwt.audience` | string, not empty | no | a token with `aud` is refused | The value the `aud` claim of a token must hold or list. |
 | `timeouts` | object | no | every field at its default | How long the gateway waits on the upstream. Each timeout is counted from the start of the upstream call, and a field left out takes its default. With `retries`, `connect_ms` and `response_ms` apply to each attempt and `total_ms` to all attempts of a request together. |
 | `timeouts.connect_ms` | integer, at least `1` | no | `5000` | Milliseconds to open the connection to the upstream. |
 | `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
@@ -204,6 +222,19 @@ The rate limit is checked before `auth`, so a request with a wrong secret takes 
 
 The client is the peer address of the connection. An IPv4-mapped IPv6 address counts as its IPv4 address, and an IPv6 address counts by its first 64 bits. The gateway does not read `X-Forwarded-For`, `Forwarded` or `X-Real-IP` for this, so every client behind one proxy, load balancer or NAT address shares one bucket. Each endpoint tracks at most 100000 clients; when that many are tracked, the buckets that are full again are dropped, and a new client that still does not fit is forwarded without being counted.
 
+### JWT
+
+An endpoint whose `auth` holds `jwt` passes a request only when it holds exactly one `Authorization` header of the form `Bearer <token>`, the scheme in any letter case, and the token is a JWT that meets every rule below. The check runs at the place of `auth`, after the rate limit. The token is forwarded to the upstream unchanged, in the same `Authorization` header.
+
+- Algorithm: the endpoint names exactly one of `HS256`, `RS256` and `ES256`, and a token whose header names any other algorithm, `none` included, or none at all, is refused. A key is never used for another algorithm, so an `HS256` token signed with an RSA public key is refused by an `RS256` endpoint.
+- Key: it comes from `key_env` or `key_file`, read once at startup by the rules of [Secrets](#secrets), and the same text works from either. For `HS256` it is the shared secret and must hold at least 32 bytes. For `RS256` it is a PEM RSA public key, and for `ES256` a PEM P-256 public key, as `-----BEGIN PUBLIC KEY-----`; a PEM that holds a private key does not load. Keys are not fetched from a JWKS URL, and a new key needs a restart.
+- Signature: it must verify with the key before any claim is read.
+- Time: the claim `exp` is required and must be a number, and a token whose `exp` is more than 60 seconds in the past is refused. A token with `nbf` more than 60 seconds ahead is refused.
+- Issuer: with `issuer`, the `iss` claim must be present and equal to it. Without `issuer`, `iss` is not checked.
+- Audience: with `audience`, the `aud` claim must be present and be that string or a list that holds it. Without `audience`, a token that carries `aud` is refused, because it was meant for someone.
+
+A refused request gets `401` with an empty body and `WWW-Authenticate: Bearer` when it holds no `Authorization` header, more than one, another scheme or an empty token, and `WWW-Authenticate: Bearer error="invalid_token"` otherwise. The client learns nothing more. The `WARN` log line names the reason in `gateway.auth_failure`, one of `missing`, `malformed`, `algorithm`, `signature`, `expired`, `not_yet_valid`, `issuer`, `audience` and `claims`, and never holds the token or a claim.
+
 ### Request limits
 
 The gateway refuses a request that could confuse it or the upstream about where the request goes or where it ends, before it matches an endpoint and before any upstream is called. Each refusal has an empty body, carries `x-request-id` and writes one `WARN` log line.
@@ -233,7 +264,7 @@ The gateway writes its logs as JSON lines, and no line, at any log level and fro
 - the value of a request header, other than `x-request-id`, which is written as `trace_id`; the `401` line names the header that carries the secret as `gateway.auth_header`, never its value;
 - a query string;
 - a secret, nor the content of a variable or of a file a secret comes from;
-- a bearer token, or a cookie.
+- a bearer token, a JWT claim, or a cookie.
 
 The field `gateway.upstream_url` holds the scheme, the host, the port and the path of the URL the gateway called, without user information such as `user:password@` and without the query string: a call to `http://user:pass@users:8000/api/users/1?token=abc` is written as `http://users:8000/api/users/1`. The `Upstream request failed` line writes the error without its URL, such as `error sending request`.
 
@@ -273,7 +304,7 @@ The gateway checks each proxied request in this order, and the first check that 
 | 6 | path prefix | `400` | The endpoint has `strip_prefix` and the request path matches it only in canonical form. |
 | 7 | method | `405` | The endpoint has `methods` and the request method is not in it. The answer carries `Allow`. |
 | 8 | rate limit | `429` | The client's bucket for the endpoint is empty. The answer carries `Retry-After`. |
-| 9 | auth | `401` | The endpoint has `auth` and the request lacks the header or holds a wrong value. |
+| 9 | auth | `401` | The endpoint has `auth`, and the request lacks the header or holds a wrong value in the header form, or lacks a valid bearer token in the JWT form. The JWT form answers with `WWW-Authenticate`. |
 | 10 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
 | 11 | body size | `413` | The request body is larger than `max_body_bytes`. |
 | 12 | target selection | `503` | The endpoint has `circuit_breaker` and every one of its targets is open. No upstream is called. |

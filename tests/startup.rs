@@ -1207,6 +1207,34 @@ fn output_of(mut child: Gateway) -> String {
     text
 }
 
+const JWT_MARKER_KEY: &str = "mkjwtkey81-test-only-0123456789x";
+
+fn marker_token(key: &[u8]) -> String {
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &serde_json::json!({ "exp": exp, "sub": "mkclaim82" }),
+        &jsonwebtoken::EncodingKey::from_secret(key).unwrap(),
+    )
+    .unwrap()
+}
+
+fn token_markers() -> Vec<String> {
+    let mut markers = vec![JWT_MARKER_KEY.to_string(), "mkclaim82".to_string()];
+    for token in [
+        marker_token(JWT_MARKER_KEY.as_bytes()),
+        marker_token(b"another-test-only-key-of-32-byte"),
+    ] {
+        markers.extend(token.split('.').skip(1).map(str::to_string));
+        markers.push(token);
+    }
+    markers
+}
+
 const MARKERS: [&str; 9] = [
     "mkvariable71",
     "mkfile72",
@@ -1231,7 +1259,9 @@ fn marker_config(dir: &Path, upstream: &str) {
                    "auth": {{ "header_name": "x-key", "expected_value_file": "key.txt" }} }},
                 {{ "base": "http://{upstream}", "path": "/plain",
                    "auth": {{ "header_name": "x-key", "expected_value": "{}" }} }},
-                {{ "base": "http://user:{}@127.0.0.1:1", "path": "/dead" }}
+                {{ "base": "http://user:{}@127.0.0.1:1", "path": "/dead" }},
+                {{ "base": "http://{upstream}", "path": "/jwt",
+                   "auth": {{ "jwt": {{ "algorithm": "HS256", "key_env": "RAPIG_MARKER_JWT" }} }} }}
             ] }}"#,
             MARKERS[2], MARKERS[7]
         ),
@@ -1264,11 +1294,24 @@ fn send_marker_requests(addr: &str) {
         "200",
     );
     expect(get(addr, &format!("/dead?q={}", MARKERS[8]), &[]), "502");
+    let valid = marker_token(JWT_MARKER_KEY.as_bytes());
+    let refused = marker_token(b"another-test-only-key-of-32-byte");
+    expect(
+        get(addr, "/jwt", &[&format!("Authorization: Bearer {valid}")]),
+        "200",
+    );
+    expect(
+        get(addr, "/jwt", &[&format!("Authorization: Bearer {refused}")]),
+        "401",
+    );
 }
 
 fn assert_no_marker(output: &str) {
     for marker in MARKERS {
         assert!(!output.contains(marker), "{marker} is in {output}");
+    }
+    for marker in token_markers() {
+        assert!(!output.contains(&marker), "{marker} is in {output}");
     }
 }
 
@@ -1281,7 +1324,10 @@ fn test_trace_logs_hold_no_secret_header_value_or_query() {
     let child = serving_gateway(
         &dir,
         &["--listen-addr", &addr, "--log-level", "trace"],
-        &[("RAPIG_MARKER_KEY", MARKERS[0])],
+        &[
+            ("RAPIG_MARKER_KEY", MARKERS[0]),
+            ("RAPIG_MARKER_JWT", JWT_MARKER_KEY),
+        ],
         &addr,
     );
 
@@ -1293,15 +1339,19 @@ fn test_trace_logs_hold_no_secret_header_value_or_query() {
         .lines()
         .filter(|line| line.contains(r#""http.status_code":401"#))
         .collect();
-    assert_eq!(unauthorized.len(), 1, "{output}");
+    assert_eq!(unauthorized.len(), 2, "{output}");
     assert!(
         unauthorized[0].contains(r#""gateway.auth_header":"x-key""#),
+        "{output}"
+    );
+    assert!(
+        unauthorized[1].contains(r#""gateway.auth_failure":"signature""#),
         "{output}"
     );
     assert!(output.contains(r#""http.status_code":502"#), "{output}");
     assert_eq!(
         output.matches(r#""http.status_code":200"#).count(),
-        4,
+        5,
         "{output}"
     );
     assert!(output.contains(r#""level":"TRACE""#), "{output}");

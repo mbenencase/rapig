@@ -30,8 +30,31 @@ pub struct AuthConfig {
     pub expected_value: Option<Secret>,
     pub expected_value_env: Option<String>,
     pub expected_value_file: Option<String>,
+    pub jwt: Option<JwtConfig>,
     #[serde(skip)]
     pub secret: Option<Secret>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+pub enum JwtAlgorithm {
+    #[serde(rename = "HS256")]
+    Hs256,
+    #[serde(rename = "RS256")]
+    Rs256,
+    #[serde(rename = "ES256")]
+    Es256,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtConfig {
+    pub algorithm: JwtAlgorithm,
+    pub key_env: Option<String>,
+    pub key_file: Option<String>,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    #[serde(skip)]
+    pub key: Option<Secret>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +156,7 @@ const MAX_BREAKER_OPEN_MS: u64 = 86_400_000;
 const MAX_RETRIES_PER_REQUEST: u64 = 10;
 const MAX_RETRY_BUDGET_PERCENT: u64 = 100;
 const MAX_SECRET_FILE_BYTES: usize = 65536;
+const MIN_HS256_KEY_BYTES: usize = 32;
 
 pub struct Sources<'a> {
     pub var: &'a dyn Fn(&str) -> Option<OsString>,
@@ -195,8 +219,70 @@ fn header_secret_problem(secret: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn jwt_key_problem(algorithm: JwtAlgorithm, key: &[u8]) -> Option<&'static str> {
+    let is_private = key.windows(11).any(|window| window == b"PRIVATE KEY");
+    match algorithm {
+        JwtAlgorithm::Hs256 if key.len() < MIN_HS256_KEY_BYTES => {
+            Some("must hold a key of at least 32 bytes")
+        }
+        JwtAlgorithm::Hs256 => None,
+        _ if is_private => Some("holds a private key, but the gateway needs the public key"),
+        JwtAlgorithm::Rs256 => jsonwebtoken::DecodingKey::from_rsa_pem(key)
+            .err()
+            .map(|_| "is not a PEM RSA public key"),
+        JwtAlgorithm::Es256 => jsonwebtoken::DecodingKey::from_ec_pem(key)
+            .err()
+            .map(|_| "is not a PEM EC public key"),
+    }
+}
+
+fn jwt_problems(at: &str, jwt: &mut JwtConfig, sources: &Sources) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (field, value) in [("issuer", &jwt.issuer), ("audience", &jwt.audience)] {
+        if value.as_deref() == Some("") {
+            problems.push(format!("{at}.jwt.{field} must not be empty"));
+        }
+    }
+    let resolved = match (&jwt.key_env, &jwt.key_file) {
+        (Some(variable), None) => (
+            "key_env",
+            secret_from_variable(&format!("{at}.jwt.key_env"), variable, sources),
+        ),
+        (None, Some(path)) => (
+            "key_file",
+            secret_from_file(&format!("{at}.jwt.key_file"), path, sources),
+        ),
+        _ => {
+            problems.push(format!(
+                "{at}.jwt must hold exactly one of key_env and key_file"
+            ));
+            return problems;
+        }
+    };
+    match resolved {
+        (field, Ok(key)) => match jwt_key_problem(jwt.algorithm, key.expose()) {
+            Some(cause) => problems.push(format!("{at}.jwt.{field} {cause}")),
+            None => jwt.key = Some(key),
+        },
+        (_, Err(problem)) => problems.push(problem),
+    }
+    problems
+}
+
 fn auth_problems(index: usize, auth: &mut AuthConfig, sources: &Sources) -> Vec<String> {
     let at = format!("endpoints[{index}].auth");
+    let header_form = auth.header_name.is_some()
+        || auth.expected_value.is_some()
+        || auth.expected_value_env.is_some()
+        || auth.expected_value_file.is_some();
+    if let Some(jwt) = &mut auth.jwt {
+        if header_form {
+            return vec![format!(
+                "{at} must hold exactly one of the header form and jwt"
+            )];
+        }
+        return jwt_problems(&at, jwt, sources);
+    }
     let mut problems = Vec::new();
     match &auth.header_name {
         None => problems.push(format!("{at}.header_name is required")),
@@ -791,7 +877,7 @@ mod tests {
             example,
             &Sources {
                 var: &|_| Some("let-me-in-123".into()),
-                file: &|_| Ok(b"let-me-in-123\n".to_vec()),
+                file: &|_| Ok(include_bytes!("../tests/fixtures/jwt-rs256-public.pem").to_vec()),
             },
         )
         .expect("the README example must load");
@@ -822,6 +908,11 @@ mod tests {
             "retries",
             "per_request",
             "budget_percent",
+            "jwt",
+            "algorithm",
+            "key_file",
+            "issuer",
+            "audience",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
@@ -863,6 +954,15 @@ mod tests {
         );
         assert!(config.endpoints[1].strip_prefix);
         assert!(config.endpoints[1].auth.is_some());
+        let jwt = config.endpoints[2]
+            .auth
+            .as_ref()
+            .unwrap()
+            .jwt
+            .as_ref()
+            .unwrap();
+        assert_eq!(jwt.algorithm, JwtAlgorithm::Rs256);
+        assert_eq!(jwt.audience.as_deref(), Some("orders-api"));
         assert_eq!(
             config.endpoints[1].timeouts,
             Timeouts {
@@ -1656,6 +1756,166 @@ mod tests {
             let raw = format!(r#"{{ "endpoints": [{{ "base": "http://a", "path": "{path}" }}] }}"#);
             assert!(parse_config_from_str(&raw).is_ok(), "{path}");
         }
+    }
+
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn jwt_endpoint(jwt: &str) -> String {
+        format!(r#"{{ "base": "http://a", "path": "/a", "auth": {{ "jwt": {{ {jwt} }} }} }}"#)
+    }
+
+    const HS_KEY_32: &str = "test-only-hs256-key-of-32-bytes!";
+
+    #[test]
+    fn test_jwt_config_loads_for_each_algorithm_and_key_source() {
+        let cases = [
+            r#""algorithm": "HS256", "key_env": "RAPIG_HS""#.to_string(),
+            r#""algorithm": "HS256", "key_file": "hs.txt""#.to_string(),
+            format!(
+                r#""algorithm": "RS256", "key_file": "{}", "issuer": "https://issuer.example", "audience": "users-api""#,
+                fixture("jwt-rs256-public.pem")
+            ),
+            format!(
+                r#""algorithm": "ES256", "key_file": "{}""#,
+                fixture("jwt-es256-public.pem")
+            ),
+            r#""algorithm": "RS256", "key_env": "RAPIG_RS""#.to_string(),
+        ];
+        let rs_public = std::fs::read_to_string(fixture("jwt-rs256-public.pem")).unwrap();
+        for jwt in cases {
+            let config = parse_with(
+                &jwt_endpoint(&jwt),
+                &[
+                    ("RAPIG_HS", HS_KEY_32.into()),
+                    ("RAPIG_RS", rs_public.clone().into()),
+                ],
+                &[("hs.txt", format!("{HS_KEY_32}\n").as_bytes())],
+            )
+            .unwrap_or_else(|e| panic!("{jwt}: {e}"));
+            let auth = config.endpoints[0].auth.as_ref().unwrap();
+            let key = auth.jwt.as_ref().unwrap().key.as_ref().unwrap();
+            if jwt.contains("HS256") {
+                assert_eq!(key.expose(), HS_KEY_32.as_bytes(), "{jwt}");
+            }
+            assert!(!format!("{config:?}").contains("BEGIN PUBLIC KEY"));
+            assert!(!format!("{config:?}").contains(HS_KEY_32));
+        }
+    }
+
+    #[test]
+    fn test_jwt_config_problems_are_named_without_the_key() {
+        let rs_private = fixture("jwt-rs256-private.pem");
+        let rs_public = fixture("jwt-rs256-public.pem");
+        let es_public = fixture("jwt-es256-public.pem");
+        let short_key = &HS_KEY_32[..31];
+        let cases = [
+            (
+                r#""algorithm": "HS256""#.to_string(),
+                "endpoints[0].auth.jwt must hold exactly one of key_env and key_file",
+            ),
+            (
+                r#""algorithm": "HS256", "key_env": "RAPIG_HS", "key_file": "hs.txt""#.to_string(),
+                "endpoints[0].auth.jwt must hold exactly one of key_env and key_file",
+            ),
+            (
+                r#""algorithm": "HS256", "key_env": "RAPIG_SHORT""#.to_string(),
+                "endpoints[0].auth.jwt.key_env must hold a key of at least 32 bytes",
+            ),
+            (
+                r#""algorithm": "HS256", "key_env": "RAPIG_UNSET""#.to_string(),
+                "endpoints[0].auth.jwt.key_env names the variable `RAPIG_UNSET`, which is not set",
+            ),
+            (
+                format!(r#""algorithm": "RS256", "key_file": "{es_public}""#),
+                "endpoints[0].auth.jwt.key_file is not a PEM RSA public key",
+            ),
+            (
+                format!(r#""algorithm": "ES256", "key_file": "{rs_public}""#),
+                "endpoints[0].auth.jwt.key_file is not a PEM EC public key",
+            ),
+            (
+                format!(r#""algorithm": "RS256", "key_file": "{rs_private}""#),
+                "endpoints[0].auth.jwt.key_file holds a private key",
+            ),
+            (
+                r#""algorithm": "RS256", "key_file": "hello.txt""#.to_string(),
+                "endpoints[0].auth.jwt.key_file is not a PEM RSA public key",
+            ),
+            (
+                format!(r#""algorithm": "ES256", "key_file": "{es_public}", "issuer": """#),
+                "endpoints[0].auth.jwt.issuer must not be empty",
+            ),
+            (
+                format!(r#""algorithm": "ES256", "key_file": "{es_public}", "audience": """#),
+                "endpoints[0].auth.jwt.audience must not be empty",
+            ),
+        ];
+        for (jwt, expected) in cases {
+            let problems = parse_with(
+                &jwt_endpoint(&jwt),
+                &[
+                    ("RAPIG_HS", HS_KEY_32.into()),
+                    ("RAPIG_SHORT", short_key.into()),
+                ],
+                &[("hello.txt", b"hello"), ("hs.txt", HS_KEY_32.as_bytes())],
+            )
+            .expect_err(&jwt);
+            assert!(problems.starts_with(expected), "{jwt}: {problems}");
+            assert!(!problems.contains("test-only"), "{problems}");
+            assert!(!problems.contains("MII"), "{problems}");
+        }
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x", "expected_value": "y",
+                 "jwt": { "algorithm": "HS256", "key_env": "RAPIG_HS" } } }"#,
+        );
+        assert_eq!(
+            problems,
+            "endpoints[0].auth must hold exactly one of the header form and jwt"
+        );
+
+        for algorithm in ["none", "HS384", "RS512", "hs256"] {
+            let error = parse_config_from_str(&format!(
+                r#"{{ "endpoints": [{}] }}"#,
+                jwt_endpoint(&format!(r#""algorithm": "{algorithm}", "key_env": "X""#))
+            ))
+            .expect_err(algorithm);
+            assert!(error.contains("unknown variant"), "{algorithm}: {error}");
+        }
+        let error = parse_config_from_str(&format!(
+            r#"{{ "endpoints": [{}] }}"#,
+            jwt_endpoint(r#""algorithm": "HS256", "key": "abc""#)
+        ))
+        .expect_err("key is not a field");
+        assert!(error.contains("unknown field `key`"), "{error}");
+    }
+
+    #[test]
+    fn test_hs256_key_of_32_bytes_loads_without_its_line_ending() {
+        let config = parse_with(
+            &jwt_endpoint(r#""algorithm": "HS256", "key_file": "hs.txt""#),
+            &[],
+            &[("hs.txt", format!("{HS_KEY_32}\r\n").as_bytes())],
+        )
+        .unwrap();
+        let jwt = config.endpoints[0]
+            .auth
+            .as_ref()
+            .unwrap()
+            .jwt
+            .as_ref()
+            .unwrap();
+        assert_eq!(jwt.key.as_ref().unwrap().expose().len(), 32);
+
+        let problems = parse_with(
+            &jwt_endpoint(r#""algorithm": "HS256", "key_file": "hs.txt""#),
+            &[],
+            &[("hs.txt", format!("{}\n", &HS_KEY_32[..31]).as_bytes())],
+        )
+        .expect_err("31 bytes must not load");
+        assert!(problems.contains("at least 32 bytes"), "{problems}");
     }
 
     #[test]
