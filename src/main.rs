@@ -79,7 +79,27 @@ struct AppState {
     routes: Vec<Route>,
 }
 
+struct HeaderAuth {
+    name: HeaderName,
+    digest: aws_lc_rs::digest::Digest,
+}
+
+fn sha256(bytes: &[u8]) -> aws_lc_rs::digest::Digest {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+}
+
+fn header_auth_passes(auth: &HeaderAuth, headers: &HeaderMap) -> bool {
+    headers.get(&auth.name).is_some_and(|value| {
+        aws_lc_rs::constant_time::verify_slices_are_equal(
+            sha256(value.as_bytes()).as_ref(),
+            auth.digest.as_ref(),
+        )
+        .is_ok()
+    })
+}
+
 struct Route {
+    auth: Option<HeaderAuth>,
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
     limiter: Option<RateLimiter>,
@@ -712,7 +732,22 @@ fn app_router(config: Config) -> Result<Router, String> {
             .rate_limit
             .as_ref()
             .map(|rate_limit| RateLimiter::new(rate_limit, MAX_TRACKED_CLIENTS));
+        let auth = match &endpoint.auth {
+            None => None,
+            Some(auth) => {
+                let (Some(name), Some(secret)) = (&auth.header_name, &auth.secret) else {
+                    return Err(format!("endpoints[{index}].auth holds no usable secret"));
+                };
+                let name = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| format!("endpoints[{index}].auth.header_name is not usable"))?;
+                Some(HeaderAuth {
+                    name,
+                    digest: sha256(secret.expose()),
+                })
+            }
+        };
         routes.push(Route {
+            auth,
             client,
             limit,
             limiter,
@@ -928,24 +963,18 @@ async fn proxy_handler(
         return Ok(response);
     }
 
-    if let Some(auth) = &endpoint.auth {
-        let header_value = req.headers().get(&auth.header_name);
-        let is_authorized = match header_value {
-            Some(val) => val.to_str().unwrap_or("") == auth.expected_value,
-            None => false,
-        };
-
-        if !is_authorized {
-            tracing::warn!(
-                "trace_id" = %trace_id,
-                "http.path" = %path,
-                "gateway.auth_status" = "failed",
-                "gateway.auth_header" = %auth.header_name,
-                "http.status_code" = 401,
-                "Unauthorized access attempt"
-            );
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+    if let Some(auth) = &route.auth
+        && !header_auth_passes(auth, req.headers())
+    {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "gateway.auth_status" = "failed",
+            "gateway.auth_header" = %auth.name,
+            "http.status_code" = 401,
+            "Unauthorized access attempt"
+        );
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let shed = |limit: &str| {
@@ -4504,6 +4533,110 @@ mod tests {
                 .contains("transfer-encoding: chunked\r\n"),
             "{heads:?}"
         );
+    }
+
+    fn gateway_from(endpoints: &str, file: &[u8]) -> Router {
+        let file = file.to_vec();
+        let config = parser::parse_config(
+            &format!(r#"{{ "endpoints": [{endpoints}] }}"#),
+            &parser::Sources {
+                var: &|_| None,
+                file: &|_| Ok(file.clone()),
+            },
+        )
+        .unwrap();
+        app_router(config).unwrap()
+    }
+
+    fn with_key(uri: &str, values: &[&[u8]]) -> Request<Body> {
+        let mut request = with_method("GET", uri);
+        for value in values {
+            request
+                .headers_mut()
+                .append("x-key", HeaderValue::from_bytes(value).unwrap());
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn test_header_secret_passes_only_the_exact_bytes() {
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/locked",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open-sesame" }} }}"#
+        ));
+
+        let (status, _, _) = send(app.clone(), with_key("/locked", &[b"open-sesame"])).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let refused: [&[&[u8]]; 8] = [
+            &[],
+            &[b"open-sesam"],
+            &[b"open-sesame1"],
+            &[b"Open-sesame"],
+            &[b""],
+            &[b"open-sesame\xff"],
+            &[b"\xff"],
+            &[b"wrong", b"open-sesame"],
+        ];
+        for values in refused {
+            let (status, _, body) = send(app.clone(), with_key("/locked", values)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{values:?}");
+            assert!(body.is_empty(), "{values:?}");
+        }
+
+        let (status, _, _) = send(
+            app.clone(),
+            with_key("/locked", &[b"open-sesame", b"wrong"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_header_secret_from_a_file_passes_its_bytes() {
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_from(
+            &format!(
+                r#"{{ "base": "http://{upstream}", "path": "/locked",
+                      "auth": {{ "header_name": "x-key", "expected_value_file": "key.txt" }} }}"#
+            ),
+            b"p\xc3\xa4ss\n",
+        );
+
+        let (status, _, upstream_saw) =
+            send(app.clone(), with_key("/locked", &[b"p\xc3\xa4ss"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            upstream_saw.contains("x-key: p\u{e4}ss\n"),
+            "{upstream_saw}"
+        );
+
+        for value in [&b"p\xc3\xa4ss "[..], b"pass", b"p\xe4ss"] {
+            let (status, _, _) = send(app.clone(), with_key("/locked", &[value])).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_secret_is_compared_in_one_place_by_digest() {
+        let compare = concat!("verify_slices", "_are_equal");
+        let forbidden = [
+            concat!("expected_value ", "=="),
+            concat!("expected_value", "=="),
+            concat!("== ", "auth."),
+            concat!("==", "auth."),
+            concat!("== ", "secret"),
+            concat!("==", "secret"),
+        ];
+        for source in [include_str!("main.rs"), include_str!("parser.rs")] {
+            for pattern in forbidden {
+                assert!(!source.contains(pattern), "{pattern}");
+            }
+        }
+        assert_eq!(include_str!("main.rs").matches(compare).count(), 1);
+        assert!(!include_str!("parser.rs").contains(compare));
+        assert_eq!(sha256(b"open-sesame").as_ref().len(), 32);
     }
 
     #[tokio::test]

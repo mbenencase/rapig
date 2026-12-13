@@ -1038,3 +1038,163 @@ fn test_health_routes_belong_to_the_gateway() {
     assert_eq!(code, Some(1), "{output}");
     assert_one_error_line(&output, &["endpoints[0].path", "kept for the gateway"]);
 }
+
+fn exchange(addr: &str, request: &[u8]) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request).unwrap();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn get(addr: &str, path: &str, headers: &[&str]) -> String {
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n");
+    for header in headers {
+        request.push_str(header);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    exchange(addr, request.as_bytes())
+}
+
+fn locked_config(dir: &Path, upstream: &str, auth: &str) {
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/up",
+                 "auth": {{ "header_name": "x-key", {auth} }} }}] }}"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_secret_from_a_variable_guards_the_endpoint() {
+    let dir = work_dir("secret-variable");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    locked_config(&dir, &upstream, r#""expected_value_env": "RAPIG_TEST_KEY""#);
+    let addr = free_addr();
+    let _child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr],
+        &[("RAPIG_TEST_KEY", "open-sesame")],
+        &addr,
+    );
+
+    let response = get(&addr, "/up", &["x-key: open-sesame"]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("slow ok"), "{response}");
+    let response = get(&addr, "/up", &["x-key: RAPIG_TEST_KEY"]);
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+}
+
+#[test]
+fn test_secret_file_is_read_once_at_startup() {
+    let dir = work_dir("secret-file");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    locked_config(&dir, &upstream, r#""expected_value_file": "key.txt""#);
+    fs::write(dir.join("key.txt"), "open-sesame\n").unwrap();
+    let addr = free_addr();
+    let _child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    fs::write(dir.join("key.txt"), "other").unwrap();
+
+    let response = get(&addr, "/up", &["x-key: open-sesame"]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = get(&addr, "/up", &["x-key: other"]);
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+}
+
+#[test]
+fn test_unusable_secret_sources_exit_with_one_error_line_without_the_secret() {
+    let dir = work_dir("bad-secret-sources");
+    type Variables<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, Variables, &[&str]); 5] = [
+        (
+            r#""expected_value_env": "RAPIG_MISSING""#,
+            &[],
+            &[
+                "endpoints[0].auth.expected_value_env",
+                "RAPIG_MISSING",
+                "not set",
+            ],
+        ),
+        (
+            r#""expected_value_env": "RAPIG_MISSING""#,
+            &[("RAPIG_MISSING", "")],
+            &[
+                "endpoints[0].auth.expected_value_env",
+                "RAPIG_MISSING",
+                "empty",
+            ],
+        ),
+        (
+            r#""expected_value_env": "RAPIG_KEY""#,
+            &[("RAPIG_KEY", "hunter7 ")],
+            &[
+                "endpoints[0].auth.expected_value_env",
+                "must not start or end",
+            ],
+        ),
+        (
+            r#""expected_value_file": "missing.txt""#,
+            &[],
+            &[
+                "endpoints[0].auth.expected_value_file",
+                "missing.txt",
+                "No such file or directory",
+            ],
+        ),
+        (
+            r#""expected_value": "hunter7", "expected_value_env": "RAPIG_KEY""#,
+            &[("RAPIG_KEY", "hunter7")],
+            &["endpoints[0].auth must hold exactly one of"],
+        ),
+    ];
+
+    for (auth, variables, expected) in cases {
+        locked_config(&dir, "127.0.0.1:1", auth);
+
+        let (code, output) = run_gateway(&dir, &[], variables);
+
+        assert_eq!(code, Some(1), "{output}");
+        assert_one_error_line(&output, expected);
+        assert!(!output.contains("hunter7"), "{output}");
+    }
+
+    fs::write(
+        dir.join("config.json"),
+        r#"{ "endpoints": [{ "base": "http://127.0.0.1:1", "path": "/up",
+             "auth": { "expected_value": "hunter7" } }] }"#,
+    )
+    .unwrap();
+    let (code, output) = run_gateway(&dir, &[], &[]);
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &["endpoints[0].auth.header_name"]);
+    assert!(!output.contains("hunter7"), "{output}");
+}
+
+#[test]
+fn test_endless_secret_file_stops_the_start_at_once() {
+    let dir = work_dir("endless-secret-file");
+    locked_config(&dir, "127.0.0.1:1", r#""expected_value_file": "/dev/zero""#);
+
+    let started = Instant::now();
+    let (code, output) = run_gateway(&dir, &[], &[]);
+
+    assert!(started.elapsed() < Duration::from_secs(5), "{output}");
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &[
+            "endpoints[0].auth.expected_value_file",
+            "/dev/zero",
+            "larger than 65536 bytes",
+        ],
+    );
+}

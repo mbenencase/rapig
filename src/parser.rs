@@ -1,13 +1,40 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use std::ffi::OsString;
+use std::io::Read;
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct AuthConfig {
-    pub header_name: String,
-    pub expected_value: String,
+#[derive(Clone)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Secret(value.into_bytes()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    pub header_name: Option<String>,
+    pub expected_value: Option<Secret>,
+    pub expected_value_env: Option<String>,
+    pub expected_value_file: Option<String>,
+    #[serde(skip)]
+    pub secret: Option<Secret>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub base: Option<String>,
@@ -82,7 +109,7 @@ impl Default for Timeouts {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub endpoints: Vec<Endpoint>,
@@ -105,6 +132,109 @@ const MAX_BREAKER_FAILURES: u64 = 1000;
 const MAX_BREAKER_OPEN_MS: u64 = 86_400_000;
 const MAX_RETRIES_PER_REQUEST: u64 = 10;
 const MAX_RETRY_BUDGET_PERCENT: u64 = 100;
+const MAX_SECRET_FILE_BYTES: usize = 65536;
+
+pub struct Sources<'a> {
+    pub var: &'a dyn Fn(&str) -> Option<OsString>,
+    pub file: &'a dyn Fn(&str) -> std::io::Result<Vec<u8>>,
+}
+
+fn read_secret_file(path: &str) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_SECRET_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn secret_from_variable(field: &str, variable: &str, sources: &Sources) -> Result<Secret, String> {
+    let named = format!("{field} names the variable `{variable}`");
+    match (sources.var)(variable) {
+        None => Err(format!("{named}, which is not set")),
+        Some(value) if value.is_empty() => Err(format!("{named}, which is empty")),
+        Some(value) => value
+            .into_string()
+            .map(|value| Secret(value.into_bytes()))
+            .map_err(|_| format!("{named}, which is not UTF-8")),
+    }
+}
+
+fn secret_from_file(field: &str, path: &str, sources: &Sources) -> Result<Secret, String> {
+    let named = format!("{field} names the file `{path}`");
+    let mut bytes =
+        (sources.file)(path).map_err(|e| format!("{named}, which cannot be read: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{named}, which is empty"));
+    }
+    if bytes.len() > MAX_SECRET_FILE_BYTES {
+        return Err(format!(
+            "{named}, which is larger than {MAX_SECRET_FILE_BYTES} bytes"
+        ));
+    }
+    if bytes.ends_with(b"\r\n") {
+        bytes.truncate(bytes.len() - 2);
+    } else if bytes.ends_with(b"\n") {
+        bytes.pop();
+    }
+    Ok(Secret(bytes))
+}
+
+fn header_secret_problem(secret: &[u8]) -> Option<&'static str> {
+    if secret.is_empty() {
+        Some("must not be empty")
+    } else if [secret.first(), secret.last()]
+        .into_iter()
+        .flatten()
+        .any(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        Some("must not start or end with a space or a tab")
+    } else if reqwest::header::HeaderValue::from_bytes(secret).is_err() {
+        Some("holds a byte a header value cannot hold, such as a line feed")
+    } else {
+        None
+    }
+}
+
+fn auth_problems(index: usize, auth: &mut AuthConfig, sources: &Sources) -> Vec<String> {
+    let at = format!("endpoints[{index}].auth");
+    let mut problems = Vec::new();
+    match &auth.header_name {
+        None => problems.push(format!("{at}.header_name is required")),
+        Some(name) if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() => {
+            problems.push(format!("{at}.header_name is not a valid header name"))
+        }
+        Some(_) => {}
+    }
+    let resolved = match (
+        &auth.expected_value,
+        &auth.expected_value_env,
+        &auth.expected_value_file,
+    ) {
+        (Some(secret), None, None) => ("expected_value", Ok(secret.clone())),
+        (None, Some(variable), None) => (
+            "expected_value_env",
+            secret_from_variable(&format!("{at}.expected_value_env"), variable, sources),
+        ),
+        (None, None, Some(path)) => (
+            "expected_value_file",
+            secret_from_file(&format!("{at}.expected_value_file"), path, sources),
+        ),
+        _ => {
+            problems.push(format!(
+                "{at} must hold exactly one of `expected_value`, `expected_value_env` and `expected_value_file`"
+            ));
+            return problems;
+        }
+    };
+    match resolved {
+        (field, Ok(secret)) => match header_secret_problem(secret.expose()) {
+            Some(cause) => problems.push(format!("{at}.{field} {cause}")),
+            None => auth.secret = Some(secret),
+        },
+        (_, Err(problem)) => problems.push(problem),
+    }
+    problems
+}
 
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
     limit
@@ -177,7 +307,7 @@ fn methods_problem(methods: &[String]) -> Option<String> {
     }
 }
 
-fn validate(config: &Config) -> Result<(), String> {
+fn validate(config: &mut Config, sources: &Sources) -> Result<(), String> {
     let mut problems = Vec::new();
     if let Some(cause) = concurrency_problem(config.max_concurrent_requests) {
         problems.push(format!("max_concurrent_requests {cause}"));
@@ -275,6 +405,11 @@ fn validate(config: &Config) -> Result<(), String> {
             ));
         }
     }
+    for (index, endpoint) in config.endpoints.iter_mut().enumerate() {
+        if let Some(auth) = &mut endpoint.auth {
+            problems.extend(auth_problems(index, auth, sources));
+        }
+    }
 
     if problems.is_empty() {
         Ok(())
@@ -283,10 +418,18 @@ fn validate(config: &Config) -> Result<(), String> {
     }
 }
 
-pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
-    let config = serde_json::from_str(json_str).map_err(describe_parse_error)?;
-    validate(&config)?;
+pub fn parse_config(json_str: &str, sources: &Sources) -> Result<Config, String> {
+    let mut config = serde_json::from_str(json_str).map_err(describe_parse_error)?;
+    validate(&mut config, sources)?;
     Ok(config)
+}
+
+pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
+    let sources = Sources {
+        var: &|name| std::env::var_os(name),
+        file: &read_secret_file,
+    };
+    parse_config(json_str, &sources)
 }
 
 pub fn parse_config_from_file(file_path: &str) -> Result<Config, String> {
@@ -601,8 +744,16 @@ mod tests {
             .split_once("```")
             .expect("the json code block must be closed");
 
-        let config = parse_config_from_str(example).expect("the README example must load");
+        let config = parse_config(
+            example,
+            &Sources {
+                var: &|_| Some("let-me-in-123".into()),
+                file: &|_| Ok(b"let-me-in-123\n".to_vec()),
+            },
+        )
+        .expect("the README example must load");
 
+        assert!(readme.contains("nor the content of a variable or of a file a secret comes from"));
         for field in [
             "endpoints",
             "max_body_bytes",
@@ -613,7 +764,7 @@ mod tests {
             "methods",
             "auth",
             "header_name",
-            "expected_value",
+            "expected_value_env",
             "timeouts",
             "connect_ms",
             "response_ms",
@@ -1078,5 +1229,346 @@ mod tests {
         let config = parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap();
 
         assert!(config.endpoints.is_empty());
+    }
+
+    type Variables<'a> = &'a [(&'a str, OsString)];
+    type Files<'a> = &'a [(&'a str, &'a [u8])];
+
+    fn parse_with(endpoints: &str, variables: Variables, files: Files) -> Result<Config, String> {
+        let var = |name: &str| {
+            variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        };
+        let file = |path: &str| match files.iter().find(|(key, _)| *key == path) {
+            Some((_, bytes)) => Ok(bytes.to_vec()),
+            None => read_secret_file(path),
+        };
+        parse_config(
+            &format!(r#"{{ "endpoints": [{endpoints}] }}"#),
+            &Sources {
+                var: &var,
+                file: &file,
+            },
+        )
+    }
+
+    fn secret_of(config: &Config, index: usize) -> &[u8] {
+        config.endpoints[index]
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.secret.as_ref())
+            .expect("the endpoint must hold a resolved secret")
+            .expose()
+    }
+
+    fn locked(auth: &str) -> String {
+        format!(
+            r#"{{ "base": "http://a", "path": "/a", "auth": {{ "header_name": "x-key", {auth} }} }}"#
+        )
+    }
+
+    #[test]
+    fn test_secret_comes_from_the_variable_it_names() {
+        let config = parse_with(
+            &locked(r#""expected_value_env": "RAPIG_TEST_KEY""#),
+            &[("RAPIG_TEST_KEY", "open-sesame".into())],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(secret_of(&config, 0), b"open-sesame");
+    }
+
+    #[test]
+    fn test_secret_file_loses_one_trailing_line_ending() {
+        for content in [&b"open-sesame\n"[..], b"open-sesame\r\n", b"open-sesame"] {
+            let config = parse_with(
+                &locked(r#""expected_value_file": "key.txt""#),
+                &[],
+                &[("key.txt", content)],
+            )
+            .unwrap();
+
+            assert_eq!(secret_of(&config, 0), b"open-sesame", "{content:?}");
+        }
+
+        let config = parse_with(
+            &locked(r#""expected_value_file": "key.txt""#),
+            &[],
+            &[("key.txt", b"p\xc3\xa4ss\n")],
+        )
+        .unwrap();
+        assert_eq!(secret_of(&config, 0), b"p\xc3\xa4ss");
+    }
+
+    #[test]
+    fn test_plain_expected_value_is_still_the_secret() {
+        let config = parse_with(&locked(r#""expected_value": "open""#), &[], &[]).unwrap();
+
+        assert_eq!(secret_of(&config, 0), b"open");
+    }
+
+    #[test]
+    fn test_header_form_needs_one_secret_source_and_a_header_name() {
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x-key" } }"#,
+        );
+        assert_eq!(
+            problems,
+            "endpoints[0].auth must hold exactly one of `expected_value`, `expected_value_env` and `expected_value_file`"
+        );
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a" },
+               { "base": "http://a", "path": "/b", "auth": {
+                   "header_name": "x-key", "expected_value": "a", "expected_value_env": "B" } }"#,
+        );
+        assert!(
+            problems.starts_with("endpoints[1].auth must hold exactly one of"),
+            "{problems}"
+        );
+        assert!(!problems.contains("\"a\""), "{problems}");
+        assert!(!problems.contains("`B`"), "{problems}");
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": {
+                   "expected_value_env": "B", "expected_value_file": "c" } }"#,
+        );
+        assert!(
+            problems.contains("endpoints[0].auth.header_name"),
+            "{problems}"
+        );
+        assert!(problems.contains("exactly one of"), "{problems}");
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "expected_value": "hunter7" } }"#,
+        );
+        assert_eq!(problems, "endpoints[0].auth.header_name is required");
+        assert!(!problems.contains("hunter7"), "{problems}");
+    }
+
+    #[test]
+    fn test_secret_sources_that_cannot_be_used_are_named_without_the_secret() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let too_large = vec![b'k'; 65537];
+        let largest = vec![b'k'; 65536];
+        let cases: [(&str, Variables, Files, &[&str]); 6] = [
+            (
+                r#""expected_value_env": "RAPIG_MISSING""#,
+                &[],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_env",
+                    "`RAPIG_MISSING`",
+                    "not set",
+                ],
+            ),
+            (
+                r#""expected_value_env": "RAPIG_MISSING""#,
+                &[("RAPIG_MISSING", OsString::new())],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_env",
+                    "`RAPIG_MISSING`",
+                    "empty",
+                ],
+            ),
+            (
+                r#""expected_value_file": "missing.txt""#,
+                &[],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    "`missing.txt`",
+                    "cannot be read",
+                    "No such file or directory",
+                ],
+            ),
+            (
+                r#""expected_value_file": "empty.txt""#,
+                &[],
+                &[("empty.txt", b"")],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    "`empty.txt`",
+                    "is empty",
+                ],
+            ),
+            (
+                &format!(r#""expected_value_file": "{directory}""#),
+                &[],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    directory,
+                    "cannot be read",
+                    "directory",
+                ],
+            ),
+            (
+                r#""expected_value_file": "large.txt""#,
+                &[],
+                &[("large.txt", &too_large)],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    "`large.txt`",
+                    "larger than 65536 bytes",
+                ],
+            ),
+        ];
+        for (auth, variables, files, expected) in cases {
+            let endpoints = format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "auth": {{ "header_name": "x-key", {auth} }} }}"#
+            );
+            let problems = parse_with(&endpoints, variables, files).expect_err(auth);
+            for part in expected {
+                assert!(problems.contains(part), "{part} is missing in {problems}");
+            }
+            assert!(!problems.contains("kkkk"), "{problems}");
+            assert!(!problems.contains("endpoints[0]"), "{problems}");
+        }
+
+        let config = parse_with(
+            &locked(r#""expected_value_file": "large.txt""#),
+            &[],
+            &[("large.txt", &largest)],
+        )
+        .unwrap();
+        assert_eq!(secret_of(&config, 0).len(), 65536);
+
+        let problems = parse_with(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x", "expected_value_env": "RAPIG_A" } },
+               { "base": "http://a", "path": "/b", "auth": { "header_name": "x", "expected_value_env": "RAPIG_B" } },
+               { "base": "http://a", "path": "c" }"#,
+            &[],
+            &[],
+        )
+        .expect_err("the config must not load");
+        assert!(!problems.contains('\n'), "{problems}");
+        for part in [
+            "endpoints[0].auth.expected_value_env",
+            "`RAPIG_A`",
+            "endpoints[1].auth.expected_value_env",
+            "`RAPIG_B`",
+            "endpoints[2].path",
+        ] {
+            assert!(problems.contains(part), "{part} is missing in {problems}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_variable_that_is_not_utf8_is_named() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let problems = parse_with(
+            &locked(r#""expected_value_env": "RAPIG_BYTES""#),
+            &[("RAPIG_BYTES", OsString::from_vec(b"hunter\xff7".to_vec()))],
+            &[],
+        )
+        .expect_err("the config must not load");
+
+        assert!(
+            problems.contains("endpoints[0].auth.expected_value_env names the variable `RAPIG_BYTES`, which is not UTF-8"),
+            "{problems}"
+        );
+        assert!(!problems.contains("hunter"), "{problems}");
+    }
+
+    #[test]
+    fn test_unusable_header_names_and_secrets_are_named_without_the_secret() {
+        for name in ["x key", "", "x:key", "x\u{e9}"] {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a", "auth": {{ "header_name": "{name}", "expected_value": "hunter7" }} }}"#
+            ));
+            assert_eq!(
+                problems, "endpoints[0].auth.header_name is not a valid header name",
+                "{name}"
+            );
+        }
+
+        let problems = problems_of(&locked(r#""expected_value": """#));
+        assert_eq!(
+            problems,
+            "endpoints[0].auth.expected_value must not be empty"
+        );
+
+        let cases: [(&str, Variables, Files, &str); 6] = [
+            (
+                r#""expected_value": " hunter7""#,
+                &[],
+                &[],
+                "endpoints[0].auth.expected_value must not start or end",
+            ),
+            (
+                r#""expected_value": "hunter7\t""#,
+                &[],
+                &[],
+                "endpoints[0].auth.expected_value must not start or end",
+            ),
+            (
+                r#""expected_value": "hun\u0001ter7""#,
+                &[],
+                &[],
+                "endpoints[0].auth.expected_value holds a byte",
+            ),
+            (
+                r#""expected_value_file": "key.txt""#,
+                &[],
+                &[("key.txt", b"hunter7\n\n")],
+                "endpoints[0].auth.expected_value_file holds a byte a header value cannot hold, such as a line feed",
+            ),
+            (
+                r#""expected_value_file": "key.txt""#,
+                &[],
+                &[("key.txt", b"\n")],
+                "endpoints[0].auth.expected_value_file must not be empty",
+            ),
+            (
+                r#""expected_value_env": "RAPIG_KEY""#,
+                &[("RAPIG_KEY", " hunter7".into())],
+                &[],
+                "endpoints[0].auth.expected_value_env must not start or end with a space or a tab",
+            ),
+        ];
+        for (auth, variables, files, expected) in cases {
+            let problems = parse_with(&locked(auth), variables, files).expect_err(auth);
+            assert!(problems.starts_with(expected), "{auth}: {problems}");
+            assert!(!problems.contains("hunter"), "{problems}");
+            assert!(!problems.contains("ter7"), "{problems}");
+        }
+
+        let config = parse_with(&locked(r#""expected_value": "a bé""#), &[], &[]).unwrap();
+        assert_eq!(secret_of(&config, 0), "a b\u{e9}".as_bytes());
+    }
+
+    #[test]
+    fn test_debug_of_the_config_holds_no_secret() {
+        let config = parse_with(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x", "expected_value": "hunter7" } },
+               { "base": "http://a", "path": "/b", "auth": { "header_name": "x", "expected_value_env": "RAPIG_KEY" } },
+               { "base": "http://a", "path": "/c", "auth": { "header_name": "x", "expected_value_file": "key.txt" } }"#,
+            &[("RAPIG_KEY", "hunter8".into())],
+            &[("key.txt", b"hunter9\n")],
+        )
+        .unwrap();
+
+        let debug = format!("{config:?}");
+
+        for secret in ["hunter7", "hunter8", "hunter9"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert!(debug.contains("[redacted]"), "{debug}");
+        assert!(debug.contains("RAPIG_KEY"), "{debug}");
+    }
+
+    #[test]
+    fn test_a_secret_file_is_read_up_to_one_byte_over_the_limit() {
+        let bytes = read_secret_file("/dev/zero").unwrap();
+
+        assert_eq!(bytes.len(), 65537);
     }
 }

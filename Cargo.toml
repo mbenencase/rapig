@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aws-lc-rs = "1.17.1"
 axum = "0.8.9"
 http-body-util = "0.1.4"
 reqwest = { version = "0.13.4", features = ["stream"] }

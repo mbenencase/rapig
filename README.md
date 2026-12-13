@@ -78,7 +78,7 @@ The config file is a JSON document. This example uses every field:
             "strip_prefix": true,
             "auth": {
                 "header_name": "my-auth-header",
-                "expected_value": "let-me-in-123"
+                "expected_value_env": "RAPIG_USERS_KEY"
             },
             "timeouts": {
                 "connect_ms": 2000,
@@ -112,9 +112,11 @@ Endpoint fields:
 | `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, two endpoints cannot hold the same `path`, and it cannot be `/healthz` or `/readyz`, which the gateway keeps for itself. |
 | `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base` or to the target. |
 | `methods` | list of strings | no | every method is forwarded | The HTTP methods this endpoint accepts. Each value is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` or `CONNECT` in upper case, the list cannot be empty and no value may appear twice. A request with any other method gets `405` with an `Allow` header and does not reach the upstream. The method is checked before `auth`. |
-| `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. |
-| `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. |
-| `auth.expected_value` | string | yes, inside `auth` | none | The value the header must hold. |
+| `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. It holds `header_name` and exactly one of `expected_value`, `expected_value_env` and `expected_value_file`: see [Secrets](#secrets). |
+| `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. It must be a valid HTTP header name. |
+| `auth.expected_value` | string | one of the three | none | The secret in plain text, the value the header must hold. It still works, but it puts the secret in the config file: prefer `expected_value_env` or `expected_value_file`. |
+| `auth.expected_value_env` | string | one of the three | none | The name of an environment variable that holds the secret. The variable must be set and not empty when the gateway starts. |
+| `auth.expected_value_file` | string | one of the three | none | The path of a file that holds the secret, such as a Docker or Kubernetes secret. A relative path is read from the working directory, as `--config` is. |
 | `timeouts` | object | no | every field at its default | How long the gateway waits on the upstream. Each timeout is counted from the start of the upstream call, and a field left out takes its default. With `retries`, `connect_ms` and `response_ms` apply to each attempt and `total_ms` to all attempts of a request together. |
 | `timeouts.connect_ms` | integer, at least `1` | no | `5000` | Milliseconds to open the connection to the upstream. |
 | `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
@@ -130,7 +132,21 @@ Endpoint fields:
 | `retries.per_request` | integer from `1` to `10` | yes, inside `retries` | none | The most retries one request may make. |
 | `retries.budget_percent` | integer from `1` to `100` | yes, inside `retries` | none | How fast the endpoint's retry budget refills: each request adds this many hundredths of a retry. |
 
-The config is checked at startup. An unknown field, an endpoint without exactly one of `base` and `targets`, a `base` or a target that is not a usable URL, an empty `targets` list or one that holds a URL twice, a `path` without a leading `/`, a duplicate `path`, a `path` of `/healthz` or `/readyz`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests`, `rate_limit`, `circuit_breaker` or `retries` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base`, of a target or of `auth.expected_value`: a target is named by its position, such as `endpoints[0].targets[1]`.
+The config is checked at startup. An unknown field, an endpoint without exactly one of `base` and `targets`, a `base` or a target that is not a usable URL, an empty `targets` list or one that holds a URL twice, a `path` without a leading `/`, a duplicate `path`, a `path` of `/healthz` or `/readyz`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests`, `rate_limit`, `circuit_breaker` or `retries` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base`, of a target or of `auth.expected_value`, nor the content of a variable or of a file a secret comes from: a target is named by its position, such as `endpoints[0].targets[1]`, and a secret by the field, the variable name or the path it came from.
+
+### Secrets
+
+The secret of an endpoint comes from exactly one of three fields of `auth`:
+
+- `expected_value` holds the secret itself. It keeps working, but whoever can read the config file, its backups or its repository then holds the secret, so it is discouraged.
+- `expected_value_env` names an environment variable, such as `RAPIG_USERS_KEY`, whose value is the secret.
+- `expected_value_file` names a file whose content is the secret. The file is read up to 65536 bytes; a larger file, an empty file or a file that cannot be read stops the start. One trailing `\n` or `\r\n` is removed, so a file written by `echo` works.
+
+A variable or a file is read once, when the gateway starts. Changing it later has no effect until a restart.
+
+The secret must not be empty, must not start or end with a space or a tab, and must hold only bytes a header value can hold, so no line feed or other control character. A secret that breaks one of these rules, a variable that is not set, empty or not UTF-8, and a file that cannot be used stop the start with one error log line that names the field and the variable or the path, never the secret.
+
+The gateway compares the SHA-256 digest of the header value with the digest of the secret in constant time, so a wrong value takes the same time whatever it holds and however long it is. Only the first value of the header counts.
 
 ### Targets
 
@@ -199,6 +215,8 @@ The gateway now answers `/healthz` and `/readyz` itself. An upstream route at `/
 A config that uses none of `targets`, `circuit_breaker` and `retries` behaves as before: every endpoint calls its `base` once per request, and no target is ever left out. On an endpoint with `circuit_breaker`, a `503` can now also come from the circuit breaker, when every target of the endpoint is open, beside a full concurrency limit. The log line tells the two apart: `gateway.breaker` for the circuit breaker, `gateway.limit` for a concurrency limit.
 
 An endpoint may now name several upstream URLs with `targets` instead of `base`. An endpoint that holds neither is now reported as ``endpoints[<index>] must hold exactly one of `base` and `targets` `` instead of ``missing field `base` ``, and an endpoint that holds both no longer loads.
+
+A secret can now come from a variable or a file, and the header form of `auth` is stricter: a config with an empty `expected_value`, one that starts or ends with a space or a tab, or a `header_name` that is not a valid HTTP header name no longer loads. Such an endpoint could never be passed, or let a request with an empty header through.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
