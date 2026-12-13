@@ -1589,6 +1589,53 @@ mod tests {
     }
 
     #[test]
+    fn test_roadmap_and_decisions_name_the_battle_testing_work() {
+        let roadmap = include_str!("../ROADMAP.md");
+        let (current, milestones) = roadmap.split_once("## Milestone 0").unwrap();
+        for part in ["redirect", "docs/battle-testing.md", "`body`"] {
+            assert!(
+                current.contains(part),
+                "{part} is missing in the current state"
+            );
+        }
+        let (_, battle) = milestones.split_once("## Milestone 6").unwrap();
+        let (battle, _) = battle.split_once("\n## ").unwrap();
+        assert!(battle.contains("Required before `main` is created and `v0.0.1` is released."));
+        assert!(!battle.contains("There is one handler test today."));
+        assert!(battle.matches("- [x]").count() >= 2, "{battle}");
+        for item in [
+            "- [ ] Soak test to detect memory growth and connection leaks.",
+            "- [ ] Run the gateway in front of a real service for a sustained period.",
+        ] {
+            assert!(battle.contains(item), "{item}");
+        }
+        assert!(battle.contains("a run of at least 24 hours by the owner"));
+        assert!(battle.contains("a run of at least 7 days by the owner"));
+
+        let state = include_str!("../.specs/STATE.md");
+        for id in ["AD-028", "AD-029", "AD-030"] {
+            let row = state
+                .lines()
+                .find(|line| line.starts_with(&format!("| {id} |")))
+                .unwrap_or_else(|| panic!("{id} is missing"));
+            assert!(row.ends_with("| active | 2026-12-13 |"), "{id}");
+        }
+
+        let readme = include_str!("../README.md");
+        let (_, metrics) = readme.split_once("### Metrics").unwrap();
+        let (metrics, _) = metrics.split_once("### Tracing").unwrap();
+        assert!(metrics.contains("`error`: `body`"));
+        let (_, answers) = readme.split_once("## Gateway answers").unwrap();
+        let (answers, _) = answers.split_once("\n## ").unwrap();
+        assert!(answers.contains("Upstream response body ended early"));
+        assert!(answers.contains("never followed"));
+        let (_, upgrade) = readme.split_once("### Upgrade note").unwrap();
+        let (upgrade, _) = upgrade.split_once("\n## ").unwrap();
+        assert!(upgrade.contains("never followed"));
+        assert!(upgrade.contains("an API key among them"));
+    }
+
+    #[test]
     fn test_battle_testing_page_holds_its_sections_and_no_placeholder() {
         let page = include_str!("../docs/battle-testing.md");
         let mut at = 0;
