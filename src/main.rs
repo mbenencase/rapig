@@ -360,16 +360,18 @@ async fn proxy_handler(
 mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
     use tower::ServiceExt;
 
     #[derive(Clone, Default)]
     struct LogBuffer(Arc<Mutex<Vec<u8>>>);
 
     impl LogBuffer {
-        fn lines(&self) -> Vec<String> {
+        fn lines_for(&self, request_id: &str) -> Vec<String> {
+            let trace_id = format!(r#""trace_id":"{request_id}""#);
             String::from_utf8_lossy(&self.0.lock().unwrap())
                 .lines()
+                .filter(|line| line.contains(&trace_id))
                 .map(str::to_string)
                 .collect()
         }
@@ -386,16 +388,20 @@ mod tests {
         }
     }
 
-    fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
-        let buffer = LogBuffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        (buffer, tracing::subscriber::set_default(subscriber))
+    fn captured_logs() -> &'static LogBuffer {
+        static LOGS: OnceLock<LogBuffer> = OnceLock::new();
+        LOGS.get_or_init(|| {
+            let buffer = LogBuffer::default();
+            let writer = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .flatten_event(true)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+            buffer
+        })
     }
 
     fn is_uuid_v4(value: &str) -> bool {
@@ -564,9 +570,8 @@ mod tests {
             b"abc 123",
             b"abc\t123",
         ];
+        let logs = captured_logs();
         for value in invalid {
-            let (logs, _guard) = capture_logs();
-
             let (status, headers, upstream_saw) =
                 send(gateway_to(upstream), get_with_request_id("/up", value)).await;
 
@@ -575,10 +580,10 @@ mod tests {
             assert_eq!(ids.len(), 1);
             assert!(is_uuid_v4(&ids[0]), "{value:?} was kept as {}", ids[0]);
             assert!(upstream_saw.contains(&format!("x-request-id: {}\n", ids[0])));
-            let lines = logs.lines();
+            let lines = logs.lines_for(&ids[0]);
             assert_eq!(lines.len(), 1);
-            assert!(lines[0].contains(&format!(r#""trace_id":"{}""#, ids[0])));
-            assert!(!lines[0].contains("unknown"));
+            assert!(lines[0].contains(r#""http.status_code":200"#));
+            assert!(logs.lines_for("unknown").is_empty());
         }
     }
 
@@ -620,31 +625,30 @@ mod tests {
             (request("GET", "/dead", ""), StatusCode::BAD_GATEWAY),
         ];
 
+        let logs = captured_logs();
         for (request, expected) in cases {
-            let (logs, _guard) = capture_logs();
-
             let (status, headers, _) = send(gateway_to(upstream), request).await;
 
             assert_eq!(status, expected);
             let ids = request_ids(&headers);
             assert_eq!(ids.len(), 1);
             assert!(is_uuid_v4(&ids[0]));
-            let lines = logs.lines();
+            let lines = logs.lines_for(&ids[0]);
             assert_eq!(lines.len(), 1);
-            assert!(lines[0].contains(&format!(r#""trace_id":"{}""#, ids[0])));
             assert!(lines[0].contains(&format!(r#""http.status_code":{}"#, expected.as_u16())));
-            assert!(!lines[0].contains("unknown"));
+            assert!(logs.lines_for("unknown").is_empty());
         }
 
-        let (logs, _guard) = capture_logs();
         let (status, headers, _) = send(
             gateway_to(upstream),
-            get_with_request_id("/missing", b"abc-123"),
+            get_with_request_id("/missing", b"kept-on-404"),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(request_ids(&headers), ["abc-123"]);
-        assert!(logs.lines()[0].contains(r#""trace_id":"abc-123""#));
+        assert_eq!(request_ids(&headers), ["kept-on-404"]);
+        let lines = logs.lines_for("kept-on-404");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(r#""http.status_code":404"#));
     }
 
     #[tokio::test]
