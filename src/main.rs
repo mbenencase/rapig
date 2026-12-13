@@ -970,7 +970,9 @@ async fn run() -> ExitCode {
                 tokio::select! {
                     _ = task => {}
                     () = tokio::time::sleep_until(deadline) => {
-                        tracing::warn!("Trace flush did not finish");
+                        if exporter.unsent() > 0 {
+                            tracing::warn!("Trace flush did not finish");
+                        }
                     }
                     _ = signals.next() => {}
                 }

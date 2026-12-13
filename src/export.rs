@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -133,6 +133,7 @@ fn export_body(spans: &[Span]) -> Value {
 pub struct Exporter {
     queue: mpsc::Sender<Span>,
     dropped: Arc<AtomicU64>,
+    unsent: Arc<AtomicUsize>,
     flush: Arc<watch::Sender<bool>>,
 }
 
@@ -146,6 +147,7 @@ impl Exporter {
             .map_err(|e| format!("trace exporter client: {e}"))?;
         let (queue, waiting) = mpsc::channel(limits.queue);
         let dropped = Arc::new(AtomicU64::new(0));
+        let unsent = Arc::new(AtomicUsize::new(0));
         let (flush, flushing) = watch::channel(false);
         let task = tokio::spawn(export_loop(
             client,
@@ -153,11 +155,13 @@ impl Exporter {
             limits,
             waiting,
             dropped.clone(),
+            unsent.clone(),
             flushing,
         ));
         let exporter = Self {
             queue,
             dropped,
+            unsent,
             flush: Arc::new(flush),
         };
         Ok((exporter, task))
@@ -168,9 +172,17 @@ impl Exporter {
     }
 
     pub fn finish(&self, span: Span) {
-        if let Err(TrySendError::Full(_)) = self.queue.try_send(span) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.unsent.fetch_add(1, Ordering::SeqCst);
+        if let Err(refused) = self.queue.try_send(span) {
+            self.unsent.fetch_sub(1, Ordering::SeqCst);
+            if let TrySendError::Full(_) = refused {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
+    }
+
+    pub fn unsent(&self) -> usize {
+        self.unsent.load(Ordering::SeqCst)
     }
 }
 
@@ -180,6 +192,7 @@ async fn export_loop(
     limits: Limits,
     mut waiting: mpsc::Receiver<Span>,
     dropped: Arc<AtomicU64>,
+    unsent: Arc<AtomicUsize>,
     mut flush: watch::Receiver<bool>,
 ) {
     let mut flushing = false;
@@ -217,7 +230,9 @@ async fn export_loop(
             }
         }
         report_dropped(&dropped);
+        let count = batch.len();
         export(&client, &url, limits.call, batch).await;
+        unsent.fetch_sub(count, Ordering::SeqCst);
     }
     report_dropped(&dropped);
 }

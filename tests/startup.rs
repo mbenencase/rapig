@@ -2535,3 +2535,36 @@ fn test_traced_logs_spans_and_metrics_hold_no_marker() {
     }
     assert!(output.contains(r#""level":"TRACE""#), "{output}");
 }
+
+#[test]
+fn test_an_empty_exporter_never_warns_that_the_flush_did_not_finish() {
+    let dir = work_dir("flush-empty");
+    let collector = collector(COLLECTOR_OK);
+    let otlp = format!("http://{}", collector.addr);
+
+    let (silent, accepted) = upstream(None);
+    config_to(&dir, &silent);
+    let (child, addr) = traced_gateway(&dir, &otlp, "1");
+    let _client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    let drained = exited - signalled;
+    assert!(drained >= Duration::from_secs(1), "{drained:?} {output}");
+    assert!(drained < Duration::from_secs(4), "{drained:?} {output}");
+    assert!(output.contains("Shutdown timeout passed"), "{output}");
+    assert!(!output.contains("Trace flush did not finish"), "{output}");
+
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    for _ in 0..20 {
+        let (child, _) = traced_gateway(&dir, &otlp, "0");
+        send_signal(&child, "TERM");
+        let signalled = Instant::now();
+        let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+        assert_eq!(code, Some(0), "{output}");
+        assert!(exited - signalled < Duration::from_secs(1), "{output}");
+        assert!(!output.contains("Trace flush did not finish"), "{output}");
+    }
+    assert!(collector.bodies.try_recv().is_err());
+}
