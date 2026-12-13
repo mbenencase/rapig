@@ -673,6 +673,7 @@ pub fn parse_config(json_str: &str, sources: &Sources) -> Result<Config, String>
     Ok(config)
 }
 
+#[cfg(test)]
 pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
     let sources = Sources {
         var: &|name| std::env::var_os(name),
@@ -681,10 +682,29 @@ pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
     parse_config(json_str, &sources)
 }
 
+pub fn load_config_file(
+    file_path: &str,
+    seen: &mut dyn FnMut(&str, &std::io::Result<Vec<u8>>),
+) -> Result<Config, String> {
+    let raw = regular_file(file_path).and_then(|()| std::fs::read(file_path));
+    seen(file_path, &raw);
+    let raw = String::from_utf8(raw.map_err(|e| e.to_string())?)
+        .map_err(|_| "stream did not contain valid UTF-8".to_string())?;
+    let seen = std::cell::RefCell::new(seen);
+    let sources = Sources {
+        var: &|name| std::env::var_os(name),
+        file: &|path| {
+            let read = read_secret_file(path);
+            (seen.borrow_mut())(path, &read);
+            read
+        },
+    };
+    parse_config(&raw, &sources)
+}
+
+#[cfg(test)]
 pub fn parse_config_from_file(file_path: &str) -> Result<Config, String> {
-    regular_file(file_path).map_err(|e| e.to_string())?;
-    let raw = std::fs::read_to_string(file_path).map_err(|e| e.to_string())?;
-    parse_config_from_str(&raw)
+    load_config_file(file_path, &mut |_, _| {})
 }
 
 #[cfg(test)]
@@ -1376,11 +1396,14 @@ mod tests {
             ("metrics.rs", include_str!("metrics.rs")),
             ("trace.rs", include_str!("trace.rs")),
             ("export.rs", include_str!("export.rs")),
+            ("reload.rs", include_str!("reload.rs")),
             (
                 "tests/observability.rs",
                 include_str!("tests/observability.rs"),
             ),
+            ("tests/reload.rs", include_str!("tests/reload.rs")),
             ("startup.rs", include_str!("../tests/startup.rs")),
+            ("structure.rs", include_str!("../tests/structure.rs")),
         ] {
             assert!(
                 !source
@@ -1388,6 +1411,175 @@ mod tests {
                     .any(|line| line.trim_start().starts_with("//")),
                 "{name} holds a comment line"
             );
+        }
+    }
+
+    #[test]
+    fn test_readme_documents_the_reload() {
+        let readme = include_str!("../README.md");
+        let (_, reloading) = readme
+            .split_once("### Reloading the config")
+            .expect("the README must hold the section Reloading the config");
+        let (reloading, _) = reloading.split_once("\n### ").unwrap();
+        for part in [
+            "SIGHUP",
+            "Config reloaded",
+            "Config reload failed; the running config is kept",
+            "expected_value_file",
+            "key_file",
+            "TLS",
+            "Windows",
+            "writable by the operator only",
+            "before the `Gateway listening on` line never ends the gateway",
+            "runtime state",
+            "strip_prefix",
+            "old requests in flight plus its new limit",
+            "global `max_concurrent_requests`",
+            "metric series",
+            "file change",
+            "2 seconds",
+            "2 to 4 seconds",
+            "ConfigMap",
+            "not watched",
+            "always on",
+        ] {
+            assert!(reloading.contains(part), "{part} is missing in the section");
+        }
+        assert!(!readme.contains("read once, when the gateway starts"));
+        let (_, upgrade) = readme.split_once("### Upgrade note").unwrap();
+        assert!(upgrade.contains("`SIGHUP` no longer ends the gateway"));
+        assert!(upgrade.contains("must send `SIGTERM`"));
+    }
+
+    #[test]
+    fn test_readme_documents_the_container() {
+        let readme = include_str!("../README.md");
+        let (_, container) = readme
+            .split_once("## Running in a container")
+            .expect("the README must hold the section Running in a container");
+        let (container, _) = container.split_once("\n## ").unwrap();
+        for part in [
+            "docker build",
+            "/etc/rapig/config.json",
+            "65532",
+            "RAPIG_CONFIG",
+            "no shell",
+            "/healthz",
+            "/readyz",
+            "livenessProbe",
+            "--time 30",
+            "docker kill --signal HUP",
+            "--read-only",
+            "scripts/check-container.sh",
+        ] {
+            assert!(container.contains(part), "{part} is missing in the section");
+        }
+    }
+
+    #[test]
+    fn test_readme_documents_the_development_checks() {
+        let readme = include_str!("../README.md");
+        let (_, development) = readme
+            .split_once("## Development")
+            .expect("the README must hold the section Development");
+        let (development, _) = development.split_once("\n## ").unwrap();
+        for part in [
+            "cargo fmt --all -- --check",
+            "cargo clippy --all-targets --all-features -- -D warnings",
+            "cargo test",
+            "every push",
+            "cargo audit",
+            "RustSec",
+            "warnings",
+            "auto-merge",
+            "workflow_dispatch",
+            "branch protection",
+            "cargo update -p",
+            "`1.10.1`",
+            "scripts/check-workflows.sh",
+        ] {
+            assert!(
+                development.contains(part),
+                "{part} is missing in the section"
+            );
+        }
+    }
+
+    #[test]
+    fn test_readme_documents_the_releases() {
+        let readme = include_str!("../README.md");
+        let (_, releases) = readme
+            .split_once("## Releases")
+            .expect("the README must hold the section Releases");
+        let (releases, _) = releases.split_once("\n## ").unwrap();
+        for part in [
+            "No release exists yet",
+            "`v0.0.1`",
+            "Milestone 6",
+            "Cargo.toml",
+            "development",
+            "`main`",
+            "has a release already",
+            "cargo audit",
+            "x86_64-unknown-linux-gnu",
+            "glibc 2.34",
+            "SHA256SUMS",
+            "sha256sum -c SHA256SUMS",
+            "ghcr.io/mbenencase/rapig",
+            "linux/amd64",
+            "no `latest` image tag",
+            "has not run on GitHub yet",
+            "starts private",
+            "`denied`",
+            "never published twice",
+        ] {
+            assert!(releases.contains(part), "{part} is missing in the section");
+        }
+    }
+
+    #[test]
+    fn test_roadmap_decisions_and_manifest_name_the_operations_work() {
+        let roadmap = include_str!("../ROADMAP.md");
+        let (current, milestones) = roadmap.split_once("## Milestone 0").unwrap();
+        for part in [
+            "SIGHUP",
+            "Dockerfile",
+            "cargo audit",
+            "release",
+            "pushes to `development`",
+        ] {
+            assert!(
+                current.contains(part),
+                "{part} is missing in the current state"
+            );
+        }
+        assert!(!current.contains("read once at startup"));
+        let (_, operations) = milestones.split_once("## Milestone 5").unwrap();
+        let (operations, _) = operations.split_once("## Milestone 6").unwrap();
+        assert!(!operations.contains("- [ ]"), "{operations}");
+        assert_eq!(operations.matches("- [x]").count(), 5, "{operations}");
+
+        let state = include_str!("../.specs/STATE.md");
+        let row = |id: &str| {
+            state
+                .lines()
+                .find(|line| line.starts_with(&format!("| {id} |")))
+                .unwrap_or_else(|| panic!("{id} is missing"))
+        };
+        assert!(row("AD-013").contains("| superseded by AD-027 |"));
+        for id in ["AD-023", "AD-024", "AD-025", "AD-026", "AD-027"] {
+            assert!(row(id).ends_with("| active | 2026-12-13 |"), "{id}");
+        }
+        assert!(row("AD-027").contains("both are read at startup and at every reload"));
+
+        let manifest = include_str!("../Cargo.toml");
+        let (_, development) = manifest.split_once("[dev-dependencies]\n").unwrap();
+        assert_eq!(
+            development,
+            "yaml-rust2 = { version = \"0.13.2\", default-features = false }\n"
+        );
+        for name in ["notify", "arc-swap"] {
+            assert!(!manifest.contains(name), "{name}");
         }
     }
 

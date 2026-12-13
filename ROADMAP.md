@@ -20,7 +20,7 @@ What works today:
 - Rejects a request path that holds a `.` or `..` segment with `400`, also when written with `%2e`, `%2f` or `%5c` or followed by `;`, and a path with an invalid percent escape, so a request cannot leave the endpoint it matched.
 - Routes a request to the endpoint with the longest `path` that matches the canonical form of the request path on segment boundaries, and forwards the path as the client wrote it.
 - Optional per-endpoint authentication in one of two forms: one header compared with a secret, or a signed JWT in `Authorization: Bearer` checked with one of `HS256`, `RS256` and `ES256` and the `exp`, `nbf`, `iss` and `aud` claims.
-- Secrets from environment variables or files: a secret or a JWT key can be named by `_env` or `_file` instead of being written in `config.json`, and is read once at startup.
+- Secrets from environment variables or files: a secret or a JWT key can be named by `_env` or `_file` instead of being written in `config.json`, and is read at startup and at every reload.
 - The header secret is compared by SHA-256 digest in constant time, so a wrong value takes the same time whatever it holds.
 - CORS per endpoint: an endpoint with `cors` answers preflights itself and adds the CORS headers for the origins it lists.
 - Forwards method, headers, query string and body to the upstream and returns the upstream response, streaming both bodies.
@@ -40,7 +40,10 @@ What works today:
 - Retries: an endpoint with `retries` repeats a `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT` or `DELETE` request without a body when an attempt ends without a response, on a target not yet tried, inside one `total_ms` and inside a per-endpoint retry budget refilled by `budget_percent`.
 - Emits JSON logs with the request ID as `request_id`, and `trace_id`, which holds the W3C trace ID of the request while tracing is on and the request ID while it is off, beside method, path, status code, latency and upstream URL. No log line at any level holds a secret, a token, a request header value other than `x-request-id`, a query string or the user information of a URL.
 - Reports a startup failure in one error log line and exits with code `1`.
-- CI runs formatter, linter and tests on pull requests to `development`.
+- Config reload: `SIGHUP`, or a change to the bytes of the config file or of a secret or key file it names, found by a look every 2 seconds and loaded once two looks agree, makes the gateway load the config again without closing a connection. Requests in flight end on the config they started with, an endpoint whose upstream and limit settings did not change keeps its runtime state, and a file that does not load keeps the running config and writes one error line, once per content. Startup settings, the TLS files among them, still need a restart.
+- Container image: the `Dockerfile` builds the gateway in `rust:1.92.0-bookworm` and runs it on `gcr.io/distroless/cc-debian12:nonroot`, both pinned by digest, as user `65532:65532`, with no shell and `SIGTERM` as the stop signal.
+- Release workflow: a pushed tag `v<version>` that equals the crate version, on a commit of `development` or `main`, is tested and audited and then publishes a release with the `x86_64-unknown-linux-gnu` archive and its `SHA256SUMS`, and the image `ghcr.io/mbenencase/rapig:<version>`.
+- CI runs formatter, linter and tests on pull requests and pushes to `development`, and a `cargo audit` job fails on a dependency with a known vulnerability; the auto-merge of a pull request waits for both, and is followed by a run of the checks on `development`.
 
 ## Milestone 0: Correctness Fixes
 
@@ -96,11 +99,11 @@ Defects in the existing code. These come first because every later feature build
 
 ## Milestone 5: Operations
 
-- [ ] Container for production-ready deployment: multi-stage build, minimal base image, non-root user.
-- [ ] Hot reload: reload the config on `SIGHUP` or file change without dropping connections, keeping the old config if the new one is invalid.
-- [ ] Release workflow: build tagged binaries and container images.
-- [ ] Run CI on pushes to `development`, not only on pull requests.
-- [ ] Add `cargo audit` or `cargo deny` to CI.
+- [x] Container for production-ready deployment: multi-stage build, minimal base image, non-root user.
+- [x] Hot reload: reload the config on `SIGHUP` or file change without dropping connections, keeping the old config if the new one is invalid.
+- [x] Release workflow: build tagged binaries and container images.
+- [x] Run CI on pushes to `development`, not only on pull requests.
+- [x] Add `cargo audit` or `cargo deny` to CI.
 
 ## Milestone 6: Battle Testing
 

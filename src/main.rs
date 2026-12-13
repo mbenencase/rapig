@@ -1,6 +1,7 @@
 mod export;
 mod metrics;
 mod parser;
+mod reload;
 mod tls;
 mod trace;
 
@@ -238,12 +239,26 @@ fn jwt_auth(index: usize, jwt: &parser::JwtConfig) -> Result<JwtAuth, String> {
 struct Route {
     auth: Option<Auth>,
     cors: Option<CorsLayer>,
+    runtime: Arc<Runtime>,
+    in_flight: prometheus::IntGauge,
+}
+
+struct Runtime {
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
     limiter: Option<RateLimiter>,
     targets: TargetSet,
     budget: Option<RetryBudget>,
-    in_flight: prometheus::IntGauge,
+}
+
+fn same_runtime(old: &parser::Endpoint, new: &parser::Endpoint) -> bool {
+    old.path == new.path
+        && old.targets() == new.targets()
+        && old.timeouts == new.timeouts
+        && old.max_concurrent_requests == new.max_concurrent_requests
+        && old.rate_limit == new.rate_limit
+        && old.circuit_breaker == new.circuit_breaker
+        && old.retries == new.retries
 }
 
 struct RetryBudget {
@@ -400,6 +415,7 @@ impl PendingTrial {
         let mut claim = lock_claim(&self.claim);
         if *claim == Claim::Waiting {
             *claim = self.state.routes[self.route]
+                .runtime
                 .targets
                 .claim(self.target, self.generation)
                 .map_or(Claim::Refused, Claim::Taken);
@@ -819,6 +835,7 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> ExitCode {
+    let hangup = reload::Hangup::install();
     let settings = match resolve_settings() {
         Ok(Startup::Run(settings)) => settings,
         Ok(Startup::Print(text)) => {
@@ -833,7 +850,8 @@ async fn run() -> ExitCode {
     };
     init_logging(settings.log_level);
 
-    let config = match parser::parse_config_from_file(&settings.config_path) {
+    let reload::Reading { config, digest } = reload::read(&settings.config_path);
+    let config = match config {
         Ok(config) => config,
         Err(e) => {
             tracing::error!(
@@ -857,7 +875,7 @@ async fn run() -> ExitCode {
     };
 
     let exporter = export.as_ref().map(|(exporter, _)| exporter.clone());
-    let (app, metrics_app) = match gateway_routers(config, exporter) {
+    let (app, metrics_app, reloader) = match gateway(config, exporter) {
         Ok(routers) => routers,
         Err(e) => {
             tracing::error!("error" = %e, "Failed to build the upstream clients");
@@ -869,6 +887,13 @@ async fn run() -> ExitCode {
         Ok(signals) => signals,
         Err(e) => {
             tracing::error!("error" = %e, "Failed to install the shutdown signal handlers");
+            return ExitCode::FAILURE;
+        }
+    };
+    let hangup = match hangup {
+        Ok(hangup) => hangup,
+        Err(e) => {
+            tracing::error!("error" = %e, "Failed to install the reload signal handler");
             return ExitCode::FAILURE;
         }
     };
@@ -934,6 +959,13 @@ async fn run() -> ExitCode {
 
     let metrics_server = metrics_listener
         .map(|listener| tokio::spawn(axum::serve(listener, metrics_app).into_future()));
+    let watcher = tokio::spawn(reload::watch(
+        reloader.clone(),
+        settings.config_path.clone(),
+        hangup,
+        reload::Poll::new(digest),
+        reload::POLL_INTERVAL,
+    ));
 
     let (drain, draining) = tokio::sync::oneshot::channel::<()>();
     let mut server = match acceptor {
@@ -948,6 +980,8 @@ async fn run() -> ExitCode {
     let served = tokio::select! {
         served = &mut server => served,
         signal = signals.next() => {
+            reloader.stop();
+            watcher.abort();
             tracing::info!("gateway.signal" = signal, "Shutdown signal received");
             if let Some(metrics_server) = &metrics_server {
                 metrics_server.abort();
@@ -1028,71 +1062,142 @@ fn app_router(config: Config) -> Result<Router, String> {
     gateway_routers(config, None).map(|(app, _)| app)
 }
 
+#[cfg(test)]
 fn gateway_routers(
     config: Config,
     exporter: Option<export::Exporter>,
 ) -> Result<(Router, Router), String> {
-    let metrics = metrics::Metrics::new().map_err(|e| format!("metrics: {e}"))?;
-    let mut routes = Vec::with_capacity(config.endpoints.len());
-    for (index, endpoint) in config.endpoints.iter().enumerate() {
-        let client = upstream_client(endpoint.timeouts.connect_ms)
-            .build()
-            .map_err(|e| format!("endpoints[{index}] upstream client: {e}"))?;
-        let limit = endpoint
-            .max_concurrent_requests
-            .map(|limit| Arc::new(Semaphore::new(limit)));
-        let limiter = endpoint
-            .rate_limit
-            .as_ref()
-            .map(|rate_limit| RateLimiter::new(rate_limit, MAX_TRACKED_CLIENTS));
-        let auth = match &endpoint.auth {
-            None => None,
-            Some(parser::AuthConfig { jwt: Some(jwt), .. }) => {
-                Some(Auth::Jwt(Box::new(jwt_auth(index, jwt)?)))
-            }
-            Some(auth) => {
-                let (Some(name), Some(secret)) = (&auth.header_name, &auth.secret) else {
-                    return Err(format!("endpoints[{index}].auth holds no usable secret"));
-                };
-                let name = HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|_| format!("endpoints[{index}].auth.header_name is not usable"))?;
-                Some(Auth::Header(HeaderAuth {
-                    name,
-                    digest: sha256(secret.expose()),
-                }))
-            }
-        };
-        routes.push(Route {
-            auth,
-            cors: endpoint.cors.as_ref().map(cors_layer),
-            client,
-            limit,
-            limiter,
-            targets: TargetSet::new(endpoint),
-            budget: endpoint
-                .retries
-                .as_ref()
-                .map(|retries| RetryBudget::new(retries.budget_percent)),
-            in_flight: metrics.in_flight(&endpoint.path),
-        });
+    gateway(config, exporter).map(|(app, metrics, _)| (app, metrics))
+}
+
+struct Current(std::sync::RwLock<Arc<AppState>>);
+
+impl Current {
+    fn load(&self) -> Arc<AppState> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    let global_limit = config
-        .max_concurrent_requests
-        .map(|limit| Arc::new(Semaphore::new(limit)));
-    let state = Arc::new(AppState {
-        config,
-        global_limit,
-        routes,
-        metrics: metrics.clone(),
+
+    fn store(&self, state: Arc<AppState>) -> Arc<AppState> {
+        std::mem::replace(
+            &mut *self.0.write().unwrap_or_else(|e| e.into_inner()),
+            state,
+        )
+    }
+}
+
+fn gateway(
+    config: Config,
+    exporter: Option<export::Exporter>,
+) -> Result<(Router, Router, Arc<reload::Reloader>), String> {
+    let metrics = metrics::Metrics::new().map_err(|e| format!("metrics: {e}"))?;
+    let state = build_state(config, None, &metrics, exporter.clone())?;
+    metrics.configure(state.config.endpoints.iter().map(|e| e.path.as_str()));
+    let current = Arc::new(Current(std::sync::RwLock::new(Arc::new(state))));
+    let reloader = Arc::new(reload::Reloader::new(
+        current.clone(),
+        metrics.clone(),
         exporter,
-    });
+    ));
 
     let app = Router::new()
         .route("/healthz", get(health_handler))
         .route("/readyz", get(health_handler))
         .fallback(proxy_handler)
-        .with_state(state);
-    Ok((with_request_id(app), with_request_id(metrics.router())))
+        .with_state(current);
+    Ok((
+        with_request_id(app),
+        with_request_id(metrics.router()),
+        reloader,
+    ))
+}
+
+fn build_runtime(index: usize, endpoint: &parser::Endpoint) -> Result<Runtime, String> {
+    Ok(Runtime {
+        client: upstream_client(endpoint.timeouts.connect_ms)
+            .build()
+            .map_err(|e| format!("endpoints[{index}] upstream client: {e}"))?,
+        limit: endpoint
+            .max_concurrent_requests
+            .map(|limit| Arc::new(Semaphore::new(limit))),
+        limiter: endpoint
+            .rate_limit
+            .as_ref()
+            .map(|rate_limit| RateLimiter::new(rate_limit, MAX_TRACKED_CLIENTS)),
+        targets: TargetSet::new(endpoint),
+        budget: endpoint
+            .retries
+            .as_ref()
+            .map(|retries| RetryBudget::new(retries.budget_percent)),
+    })
+}
+
+fn build_auth(index: usize, endpoint: &parser::Endpoint) -> Result<Option<Auth>, String> {
+    Ok(match &endpoint.auth {
+        None => None,
+        Some(parser::AuthConfig { jwt: Some(jwt), .. }) => {
+            Some(Auth::Jwt(Box::new(jwt_auth(index, jwt)?)))
+        }
+        Some(auth) => {
+            let (Some(name), Some(secret)) = (&auth.header_name, &auth.secret) else {
+                return Err(format!("endpoints[{index}].auth holds no usable secret"));
+            };
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("endpoints[{index}].auth.header_name is not usable"))?;
+            Some(Auth::Header(HeaderAuth {
+                name,
+                digest: sha256(secret.expose()),
+            }))
+        }
+    })
+}
+
+fn build_state(
+    config: Config,
+    old: Option<&AppState>,
+    metrics: &metrics::Metrics,
+    exporter: Option<export::Exporter>,
+) -> Result<AppState, String> {
+    let mut parts = Vec::with_capacity(config.endpoints.len());
+    for (index, endpoint) in config.endpoints.iter().enumerate() {
+        let kept = old.and_then(|old| {
+            old.config
+                .endpoints
+                .iter()
+                .zip(&old.routes)
+                .find(|(old_endpoint, _)| same_runtime(old_endpoint, endpoint))
+                .map(|(_, route)| route.runtime.clone())
+        });
+        let runtime = match kept {
+            Some(runtime) => runtime,
+            None => Arc::new(build_runtime(index, endpoint)?),
+        };
+        parts.push((build_auth(index, endpoint)?, runtime));
+    }
+    let routes = parts
+        .into_iter()
+        .zip(&config.endpoints)
+        .map(|((auth, runtime), endpoint)| Route {
+            auth,
+            cors: endpoint.cors.as_ref().map(cors_layer),
+            runtime,
+            in_flight: metrics.in_flight(&endpoint.path),
+        })
+        .collect();
+    let global_limit = match old {
+        Some(old) if old.config.max_concurrent_requests == config.max_concurrent_requests => {
+            old.global_limit.clone()
+        }
+        _ => config
+            .max_concurrent_requests
+            .map(|limit| Arc::new(Semaphore::new(limit))),
+    };
+    Ok(AppState {
+        config,
+        global_limit,
+        routes,
+        metrics: metrics.clone(),
+        exporter,
+    })
 }
 
 async fn health_handler() -> &'static str {
@@ -1253,7 +1358,8 @@ fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
         || headers.get_all(header::HOST).iter().count() > 1
 }
 
-async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response<Body> {
+async fn proxy_handler(State(current): State<Arc<Current>>, req: Request<Body>) -> Response<Body> {
+    let state = current.load();
     let started = Instant::now();
     let start_time = std::time::SystemTime::now();
     let method = req.method().clone();
@@ -1445,7 +1551,7 @@ async fn endpoint_handler(
         "http"
     };
 
-    if let Some(limiter) = &route.limiter
+    if let Some(limiter) = &route.runtime.limiter
         && let Err(retry_after) = limiter.take(rate_limit_client(client_ip), Instant::now())
     {
         tracing::warn!(
@@ -1521,8 +1627,8 @@ async fn endpoint_handler(
         limit.clone().map(Semaphore::try_acquire_owned).transpose()
     };
     let global_slot = take_slot(&state.global_limit).map_err(|_| shed("global"))?;
-    let endpoint_slot = take_slot(&route.limit).map_err(|_| shed("endpoint"))?;
-    let slots = (global_slot, endpoint_slot, in_flight);
+    let endpoint_slot = take_slot(&route.runtime.limit).map_err(|_| shed("endpoint"))?;
+    let slots = (global_slot, endpoint_slot, in_flight, state.clone());
 
     let max_body_bytes = state.config.max_body_bytes;
     let reject_too_large = || {
@@ -1586,11 +1692,15 @@ async fn endpoint_handler(
         );
         StatusCode::SERVICE_UNAVAILABLE
     };
-    if let Some(budget) = &route.budget {
+    if let Some(budget) = &route.runtime.budget {
         budget.deposit();
     }
     let mut tried = Vec::new();
-    let Some(mut ticket) = route.targets.pick(Instant::now(), &tried, arrived_empty) else {
+    let Some(mut ticket) = route
+        .runtime
+        .targets
+        .pick(Instant::now(), &tried, arrived_empty)
+    else {
         return Err(no_target());
     };
     let trial = ticket.claim.clone().map(|claim| PendingTrial {
@@ -1676,6 +1786,7 @@ async fn endpoint_handler(
             return Err(StatusCode::BAD_REQUEST);
         };
         let mut upstream_call = route
+            .runtime
             .client
             .request(method.clone(), &downstream_url)
             .headers(headers.clone())
@@ -1722,9 +1833,13 @@ async fn endpoint_handler(
             if start.elapsed() >= total {
                 return Err(timed_out("total", &downstream_url));
             }
-            let budget = route.budget.as_ref().filter(|budget| budget.withdraw());
+            let budget = route
+                .runtime
+                .budget
+                .as_ref()
+                .filter(|budget| budget.withdraw());
             let next = budget.and_then(|budget| {
-                let next = route.targets.pick(Instant::now(), &tried, true);
+                let next = route.runtime.targets.pick(Instant::now(), &tried, true);
                 if next.is_none() {
                     budget.refund();
                 }
@@ -1815,6 +1930,7 @@ async fn endpoint_handler(
 #[cfg(test)]
 mod tests {
     mod observability;
+    mod reload;
 
     use super::*;
     use crate::parser::parse_config_from_str;

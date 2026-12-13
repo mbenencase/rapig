@@ -62,6 +62,43 @@ With tracing on, the gateway then sends the spans that wait for the collector, u
 
 The health probes are refused while the gateway drains, because the listener is already closed. Set the shutdown timeout below the grace period of your orchestrator, so the gateway ends the drain itself before it is killed.
 
+### Reloading the config
+
+`SIGHUP` makes the gateway load its config again without a restart:
+
+```sh
+kill -HUP <pid>
+```
+
+Each `SIGHUP` makes one reload attempt. An attempt reads the config file at the config path again, and every `expected_value_file` and JWT `key_file` it names; reads every `expected_value_env` and `key_env` variable again from the environment of the gateway, which a running process cannot change; validates the result exactly as at startup; and builds the complete new state of the gateway. Only then does it take the new config in use, in one step. Requests that arrive from then on use the new config. A request that started before keeps the config it started with until its response body ends: its upstream, its limits and its timeouts stay those of the old config. No listener and no connection is closed, and the next request on an open connection is answered by the new config.
+
+A file that does not load changes nothing: the gateway keeps the running config, unchanged in every part, writes one error log line and goes on serving. It loads the next file that is valid. An attempt writes exactly one of these log lines:
+
+| Line | Level | Fields |
+| --- | --- | --- |
+| `Config reloaded` | `INFO` | `gateway.config_path`, `gateway.reload_trigger` (`SIGHUP` or `file change`), `gateway.endpoints` (the number of endpoints now in use) |
+| `Config reload failed; the running config is kept` | `ERROR` | `gateway.config_path`, `gateway.reload_trigger`, `error` (the text a startup with the same file would write) |
+
+Neither line ever holds a secret, a token, a key or the user information of a URL.
+
+The gateway also reloads by itself when the bytes of the config file, or of an `expected_value_file` or `key_file` the config file on disk names, change. It looks every 2 seconds, and loads a change once two looks in a row read the same bytes, so a change is live 2 to 4 seconds after the last write, with `"gateway.reload_trigger":"file change"`. It compares the bytes and not the modification time, so a file replaced by a rename, a Kubernetes ConfigMap or Secret update that swaps the `..data` link, and an edit in place all work, and a new modification time alone is not a change. A file that does not load is reported once, and not tried again until its bytes change or `SIGHUP` arrives. `SIGHUP` loads at once, without waiting for a second look, so do not send it while a file is still being written. The TLS files and the variables are not watched. The watch is always on and has no setting: when a half-made edit that happens to be valid must not go live, edit a copy of the config and move it into place.
+
+A reload keeps what did not change. The runtime state of an endpoint is one unit: its upstream client with its open connections, its concurrency slots, its rate limit buckets, the circuit breaker state of each target, its rotation position and its retry budget. One rule decides it: when the old config holds an endpoint with the same `path` whose target list (`base` or `targets`, the same URLs in the same order), `timeouts`, `max_concurrent_requests`, `rate_limit`, `circuit_breaker` and `retries` are all equal, the endpoint keeps that runtime state. Otherwise it starts fresh, with full rate limit buckets, every target closed, the rotation at the first target, a full retry budget, every slot free and a new upstream client. A change to `strip_prefix`, `methods`, `auth` or `cors`, to another endpoint, to the order of the endpoints or to `max_body_bytes` never resets it, and `"base": "<url>"` counts as equal to `"targets": ["<url>"]`. So a reload does not hand a client a full rate limit, close a tripped circuit breaker or empty a full concurrency limit.
+
+The global concurrency slots in use are kept when the global `max_concurrent_requests` is equal in both configs, and all of them start free when it changed, was added or was removed.
+
+Requests in flight on replaced runtime state end on it and are not counted against the new limit, so for as long as they run, an endpoint whose limit changed can hold its old requests in flight plus its new limit. The same holds for the global limit.
+
+The metric series of an endpoint whose `path` a reload removes disappear at that reload, in every family, and a request still running for it is not counted when it ends. The series of every path that stays keep their values, a new path gets `rapig_http_requests_in_flight` with `0` at once, and a path that comes back later starts its counters from zero. Nothing of a replaced config stays in memory once the last request that started on it has ended, and its idle upstream connections are closed then.
+
+The attempts run one at a time. Signals that arrive while an attempt runs lead to one more attempt at most, which reads the files as they are after the last signal.
+
+The listen address, the TLS certificate and key files, the metrics address, the OTLP endpoint, the log level, the shutdown timeout and the config path are startup settings. A reload never reads or changes them, so a change to one of them, a new TLS certificate included, needs a restart.
+
+The gateway takes `SIGHUP` from the moment it starts. A `SIGHUP` that arrives before the `Gateway listening on` line never ends the gateway: it leads to one reload attempt right after that line, however many arrived. From the `Shutdown signal received` line on, `SIGHUP` does nothing: no attempt is made, and it never counts as the second signal that ends the drain. Windows has no `SIGHUP`.
+
+Whoever can write the config file or a secret file changes the routing and the secrets of the running gateway, so both must be writable by the operator only.
+
 ### Health probes
 
 The gateway answers two paths itself, on its listen address:
@@ -161,6 +198,51 @@ Each proxied request of a sampled trace makes one span, sent to the collector:
 - A collector that answers `200` but reports rejected spans in `partialSuccess.rejectedSpans` is reported with one `Trace export was partly rejected` warning, with the number as `gateway.spans_rejected`. Those spans are not sent again.
 - Tracing never delays or fails a request: a span is handed to the queue without waiting, and a request is answered the same whether the collector is up, slow or down.
 - On `SIGTERM` or `SIGINT`, once the drain has ended, the gateway sends every waiting span to the collector before it exits. This ends at the shutdown timeout, counted from the signal, with the `Trace flush did not finish` warning, or at once on a second signal. The exit code is `0` either way. A shutdown timeout of `0` sends nothing, and the span of a request cut by the shutdown timeout is lost.
+
+## Running in a container
+
+Build the image from the repository:
+
+```sh
+docker build --tag rapig .
+```
+
+Run it with the directory that holds `config.json` mounted read-only at `/etc/rapig`, so the gateway reads `/etc/rapig/config.json`, and port `3000` published:
+
+```sh
+docker run --rm --name rapig \
+  --volume "$PWD/config:/etc/rapig:ro" \
+  --publish 3000:3000 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  rapig --log-level warn
+```
+
+- The image holds the gateway, the C libraries it links and the CA certificates its HTTPS upstream calls need, on the distroless `gcr.io/distroless/cc-debian12:nonroot` base, and no shell or package manager. Both base images are pinned by digest in the `Dockerfile`.
+- The gateway runs as UID and GID `65532`, not as root. The config, the secret and key files and the TLS files must be readable by that user, and the gateway cannot bind a port below `1024`.
+- `RAPIG_CONFIG` is set to `/etc/rapig/config.json`. Every other setting is a flag after the image name, as `--log-level warn` above, or a variable given with `--env`.
+- Mount the directory that holds the config, not the single file, when the file will be replaced: a file mount keeps pointing at the old file after a rename or a ConfigMap update, so a reload would not see the new one.
+- The image has no health check command, because it holds no program that could make the request. The orchestrator probes `/healthz` and `/readyz` over HTTP instead, for example in Kubernetes:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 3000
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3000
+```
+
+- `docker stop` sends `SIGTERM` and waits 10 seconds by default before it kills the gateway, which is shorter than the default shutdown timeout of 25 seconds. Give `docker stop --time 30`, or lower `--shutdown-timeout`, so the drain can end by itself. The exit code is `0`.
+- `docker kill --signal HUP rapig` reloads the config, see [Reloading the config](#reloading-the-config).
+- The image also runs with a read-only root file system, without capabilities and with `no-new-privileges`, as in the run command above; the gateway writes nothing to disk.
+
+`scripts/check-container.sh` builds the image and checks it on a machine with Docker and `curl`: the image user, the version it prints, that it holds no shell, that it answers `/healthz` with the flags above, that it runs as UID `65532`, that `SIGHUP` reloads, and that `docker stop` ends it with code `0` within 5 seconds. It prints `container check passed`, and it removes its container, its image tag and its temporary directory when it ends.
+
+```sh
+./scripts/check-container.sh
+```
 
 ## Configuration
 
@@ -287,7 +369,7 @@ The secret of an endpoint comes from exactly one of three fields of `auth`:
 - `expected_value_env` names an environment variable, such as `RAPIG_USERS_KEY`, whose value is the secret.
 - `expected_value_file` names a file whose content is the secret. The file is read up to 65536 bytes; a larger file, an empty file, a path that is not a regular file, such as a directory, a named pipe or a device, or a file that cannot be read stops the start. The same rule holds for a JWT `key_file`, the TLS files and the config file. One trailing `\n` or `\r\n` is removed, so a file written by `echo` works.
 
-A variable or a file is read once, when the gateway starts. Changing it later has no effect until a restart.
+A variable or a file is read at startup and at each reload, see [Reloading the config](#reloading-the-config). A changed file is used from the reload on; a variable cannot change while the gateway runs.
 
 The secret must not be empty, must not start or end with a space or a tab, and must hold only bytes a header value can hold, so no line feed or other control character. A secret that breaks one of these rules, a variable that is not set, empty or not UTF-8, and a file that cannot be used stop the start with one error log line that names the field and the variable or the path, never the secret.
 
@@ -354,7 +436,7 @@ The client is the peer address of the connection. An IPv4-mapped IPv6 address co
 An endpoint whose `auth` holds `jwt` passes a request only when it holds exactly one `Authorization` header of the form `Bearer <token>`, the scheme in any letter case, and the token is a JWT that meets every rule below. The check runs at the place of `auth`, after the rate limit. The token is forwarded to the upstream unchanged, in the same `Authorization` header.
 
 - Algorithm: the endpoint names exactly one of `HS256`, `RS256` and `ES256`, and a token whose header names any other algorithm, `none` included, or none at all, is refused. A key is never used for another algorithm, so an `HS256` token signed with an RSA public key is refused by an `RS256` endpoint.
-- Key: it comes from `key_env` or `key_file`, read once at startup by the rules of [Secrets](#secrets), and the same text works from either. For `HS256` it is the shared secret and must hold at least 32 bytes. For `RS256` it is a PEM RSA public key, and for `ES256` a PEM P-256 public key, as `-----BEGIN PUBLIC KEY-----`; a PEM that holds a private key does not load. Keys are not fetched from a JWKS URL, and a new key needs a restart.
+- Key: it comes from `key_env` or `key_file`, read at startup and at each reload by the rules of [Secrets](#secrets), and the same text works from either. For `HS256` it is the shared secret and must hold at least 32 bytes. For `RS256` it is a PEM RSA public key, and for `ES256` a PEM P-256 public key, as `-----BEGIN PUBLIC KEY-----`; a PEM that holds a private key does not load. Keys are not fetched from a JWKS URL, and a new key in `key_file` needs a reload.
 - Signature: it must verify with the key before any claim is read.
 - Time: the claim `exp` is required and must be a number, and a token whose `exp` is more than 60 seconds in the past is refused. A token with `nbf` more than 60 seconds ahead is refused.
 - Issuer: with `issuer`, the `iss` claim must be present and equal to it. Without `issuer`, `iss` is not checked.
@@ -431,6 +513,8 @@ The log field `gateway.upstream_url` no longer holds the query string or the use
 
 Every request log line now carries `request_id`, which holds the value of `x-request-id`. A log query for a request ID should read `request_id` from now on: `trace_id` still holds the request ID while tracing is off, but changes to the W3C trace ID once tracing is turned on with `--otlp-endpoint`. With tracing on, a client's `traceparent` is replaced on the way to the upstream by the gateway's own, and its `tracestate` is dropped when its `traceparent` is missing or not valid.
 
+`SIGHUP` no longer ends the gateway: it reloads the config. A supervisor that sent `SIGHUP` to stop the gateway must send `SIGTERM` instead, and a gateway started from a terminal keeps running when the terminal closes.
+
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
 ## Gateway answers
@@ -457,6 +541,45 @@ The gateway checks each proxied request in this order, and the first check that 
 | 15 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
 
 A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
+
+## Development
+
+Three commands check the code, and CI runs them for every pull request to `development` and every push to it:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+```
+
+The `audit` job of CI runs `cargo audit`, which checks `Cargo.lock` against the RustSec advisory database. It fails when the lock file holds a crate with a known vulnerability, and only prints warnings, such as a yanked or unmaintained crate. A new advisory therefore fails the job on every pull request and every push from the day it is published, whatever they change, and no pull request is merged by itself until the crate is updated on `development`. There is no ignore list.
+
+A pull request to `development` is merged by the `auto-merge` job once `ci` and `audit` pass. GitHub starts no workflow for a merge made with the token of a workflow, so the same job then starts a `workflow_dispatch` run of CI on `development`, which runs the same checks on the branch as merged. A failure of that run shows as a failed CI run on `development`; it reverts nothing and blocks nothing. When a branch protection rule makes the merge wait, the pull request is not merged yet when the job looks, no run is started, and the later merge is not checked again.
+
+Update dependencies one crate at a time with `cargo update -p <crate>`, and run the tests after each. Never run a plain `cargo update`: it moves `hyper` to 1.13, which lets a request with both `Content-Length` and `Transfer-Encoding` through instead of refusing it with `400`, so `hyper` is held at `1.10.1` until that check is rebuilt for a newer version.
+
+`scripts/check-workflows.sh` runs `actionlint` on the workflow files, from the path or from the image `rhysd/actionlint:1.7.12`, and exits with its code. Run it after a change to `.github/workflows/`.
+
+## Releases
+
+No release exists yet. The first one, `v0.0.1`, comes after Milestone 6 of the roadmap.
+
+A release is made from a tag:
+
+1. Set `version` in `Cargo.toml`, such as `0.0.1`, and merge the change to `development`.
+2. Tag that commit `v<version>`, such as `v0.0.1`, and push the tag: `git tag v0.0.1 && git push origin v0.0.1`.
+
+The `Release` workflow runs only for a pushed tag that starts with `v`. Its `verify` job refuses, before anything is built, a tag that differs from `v` followed by the `version` of `Cargo.toml`, a commit that is on neither `development` nor `main`, a tag that has a release already, failing tests and a failing `cargo audit`. Its `publish` job then builds the image from the `Dockerfile` and takes the binary out of it, and publishes:
+
+- `rapig-v<version>-x86_64-unknown-linux-gnu.tar.gz`, which holds the directory `rapig-v<version>-x86_64-unknown-linux-gnu` with `rapig` and `README.md`. The binary is the same as in the image, and needs Linux on `x86_64` with glibc 2.34 or newer.
+- `SHA256SUMS`, which holds the SHA-256 digest of the archive. Check a download with `sha256sum -c SHA256SUMS`.
+- The image `ghcr.io/mbenencase/rapig:<version>` for `linux/amd64`, such as `ghcr.io/mbenencase/rapig:0.0.1`.
+
+There is no `latest` image tag and no other platform yet.
+
+The workflow has not run on GitHub yet, so the first release is the first real test of the push to the registry. A new package in the registry starts private. Before it pushes, the workflow asks the registry whether the tag exists and stops unless the answer is that it does not; a first release that stops there with `denied` needs the package created or linked to the repository by hand.
+
+A tag is never published twice: the workflow stops when the release or the image tag exists already. A release that failed half way is repeated under a new version, not under the same tag.
 
 ## Roadmap
 

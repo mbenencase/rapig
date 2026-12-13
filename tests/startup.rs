@@ -2568,3 +2568,1026 @@ fn test_an_empty_exporter_never_warns_that_the_flush_did_not_finish() {
     }
     assert!(collector.bodies.try_recv().is_err());
 }
+
+const RELOADED: &str = r#""message":"Config reloaded""#;
+const RELOAD_FAILED: &str = r#""message":"Config reload failed; the running config is kept""#;
+const RELOAD_LINE: &str = r#""message":"Config reload"#;
+
+fn wait_for_line(child: &Gateway, part: &str, limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.lines.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) if line.contains(part) => return line,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the gateway exited"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no line with {part} in {limit:?}"
+        );
+    }
+}
+
+fn signal_reload(child: &Gateway) -> String {
+    send_signal(child, "HUP");
+    wait_for_line(child, RELOAD_LINE, Duration::from_secs(5))
+}
+
+fn count_lines(output: &str, part: &str) -> usize {
+    output.lines().filter(|line| line.contains(part)).count()
+}
+
+fn routes_to(dir: &Path, upstream: &str, paths: &[&str]) {
+    let endpoints: Vec<String> = paths
+        .iter()
+        .map(|path| format!(r#"{{ "base": "http://{upstream}", "path": "{path}" }}"#))
+        .collect();
+    fs::write(
+        dir.join("config.json"),
+        format!(r#"{{ "endpoints": [{}] }}"#, endpoints.join(", ")),
+    )
+    .unwrap();
+}
+
+fn assert_answers(addr: &str, path: &str, headers: &[&str], status: u16) {
+    let response = get(addr, path, headers);
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status}")),
+        "{path} {headers:?}: {response}"
+    );
+}
+
+fn error_field(line: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(line).unwrap();
+    value["error"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn test_sighup_loads_the_new_config_for_new_requests() {
+    let dir = work_dir("reload-sighup");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let mut child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/a", &[], 200);
+    assert_answers(&addr, "/b", &[], 404);
+
+    routes_to(&dir, &upstream, &["/b"]);
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOADED), "{line}");
+    assert!(line.contains(r#""level":"INFO""#), "{line}");
+    assert!(
+        line.contains(r#""gateway.config_path":"./config.json""#),
+        "{line}"
+    );
+    assert!(
+        line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+        "{line}"
+    );
+    assert!(line.contains(r#""gateway.endpoints":1"#), "{line}");
+    assert_answers(&addr, "/b", &[], 200);
+    assert_answers(&addr, "/a", &[], 404);
+    sleep(Duration::from_secs(1));
+    assert!(!child.exited(), "the gateway exited after SIGHUP");
+
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOADED), "{line}");
+    assert_answers(&addr, "/b", &[], 200);
+    assert_answers(&addr, "/a", &[], 404);
+    assert_answers(&addr, "/healthz", &[], 200);
+    sleep(Duration::from_secs(1));
+    assert!(!child.exited(), "the gateway exited after SIGHUP");
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(5));
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(count_lines(&output, RELOADED), 2, "{output}");
+    assert_eq!(count_lines(&output, RELOAD_LINE), 2, "{output}");
+}
+
+#[test]
+fn test_request_in_flight_ends_on_the_config_it_started_with() {
+    let dir = work_dir("reload-in-flight");
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    config_to(&dir, &slow);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let client = request_in_flight(&addr, &accepted);
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOADED), "{line}");
+    assert_answers(&addr, "/up", &[], 404);
+
+    let response = client.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("slow ok"), "{response}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_reloads_close_no_connection_and_refuse_none() {
+    let dir = work_dir("reload-connections");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let mut child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &metrics_addr],
+        &[],
+        &addr,
+    );
+    let sockets = socket_count(&child);
+    assert_eq!(sockets, 2);
+
+    let pid = child.child.id().to_string();
+    let signals = thread::spawn(move || {
+        for _ in 0..20 {
+            let _forking = forking();
+            let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+            assert!(status.success());
+            drop(_forking);
+            sleep(Duration::from_millis(100));
+        }
+    });
+    let mut answered = 0;
+    for _ in 0..100 {
+        let response = get(&addr, "/healthz", &[]);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        answered += 1;
+        sleep(Duration::from_millis(15));
+    }
+    signals.join().unwrap();
+    assert_eq!(answered, 100);
+    wait_for_line(&child, RELOADED, Duration::from_secs(5));
+    sleep(Duration::from_millis(500));
+    assert_eq!(socket_count(&child), sockets);
+    let response = get(&metrics_addr, "/metrics", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(!child.exited());
+}
+
+#[test]
+fn test_config_that_does_not_load_keeps_the_running_one() {
+    let dir = work_dir("reload-failures");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let config = dir.join("config.json");
+    let with = |extra: &str| {
+        format!(r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/a" }}{extra}] }}"#)
+    };
+    let auth = |auth: &str| {
+        with(&format!(
+            r#", {{ "base": "http://{upstream}", "path": "/new", "auth": {{ {auth} }} }}"#
+        ))
+    };
+    fs::write(&config, with("")).unwrap();
+    fs::write(dir.join("empty.txt"), "").unwrap();
+    fs::write(dir.join("large.txt"), vec![b'k'; 65537]).unwrap();
+    fs::copy(fixture("jwt-es256-private.pem"), dir.join("private.pem")).unwrap();
+    let addr = free_addr();
+    let mut child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let cases: Vec<(&str, Option<String>, Vec<&str>)> = vec![
+        ("removed", None, vec!["No such file or directory"]),
+        ("directory", None, vec!["not a regular file"]),
+        ("not json", Some("not json".into()), vec!["line 1 column"]),
+        (
+            "port",
+            Some(with(r#", { "base": "http://h", "path": "/p", "port": 1 }"#)),
+            vec!["unknown field `port`"],
+        ),
+        (
+            "relative path",
+            Some(with(r#", { "base": "http://h", "path": "a" }"#)),
+            vec!["endpoints[1].path must start with `/`"],
+        ),
+        (
+            "same path",
+            Some(with(r#", { "base": "http://h", "path": "/a" }"#)),
+            vec!["endpoints[0].path and endpoints[1].path are the same"],
+        ),
+        (
+            "unset variable",
+            Some(auth(
+                r#""header_name": "x-key", "expected_value_env": "RAPIG_RELOAD_UNSET""#,
+            )),
+            vec![
+                "endpoints[1].auth.expected_value_env",
+                "RAPIG_RELOAD_UNSET",
+                "not set",
+            ],
+        ),
+        (
+            "missing file",
+            Some(auth(
+                r#""header_name": "x-key", "expected_value_file": "missing.txt""#,
+            )),
+            vec![
+                "endpoints[1].auth.expected_value_file",
+                "missing.txt",
+                "cannot be read",
+            ],
+        ),
+        (
+            "empty file",
+            Some(auth(
+                r#""header_name": "x-key", "expected_value_file": "empty.txt""#,
+            )),
+            vec![
+                "endpoints[1].auth.expected_value_file",
+                "empty.txt",
+                "is empty",
+            ],
+        ),
+        (
+            "large file",
+            Some(auth(
+                r#""header_name": "x-key", "expected_value_file": "large.txt""#,
+            )),
+            vec!["large.txt", "larger than 65536 bytes"],
+        ),
+        (
+            "private key",
+            Some(auth(
+                r#""jwt": { "algorithm": "ES256", "key_file": "private.pem" }"#,
+            )),
+            vec!["endpoints[1].auth.jwt.key_file holds a private key"],
+        ),
+        (
+            "two problems",
+            Some(with(
+                r#", { "base": "http://h", "path": "b", "methods": [] }"#,
+            )),
+            vec![
+                "endpoints[1].path must start with `/`",
+                "endpoints[1].methods must not be empty",
+            ],
+        ),
+        (
+            "first valid",
+            Some(with(&format!(
+                r#", {{ "base": "http://{upstream}", "path": "/new" }}, {{ "base": "http://h", "path": "z" }}"#
+            ))),
+            vec!["endpoints[2].path must start with `/`"],
+        ),
+    ];
+
+    for (index, (name, text, parts)) in cases.iter().enumerate() {
+        match (name, text) {
+            (&"removed", _) => fs::remove_file(&config).unwrap(),
+            (&"directory", _) => {
+                fs::remove_file(&config).unwrap();
+                fs::create_dir(&config).unwrap();
+            }
+            (_, Some(text)) => fs::write(&config, text).unwrap(),
+            (_, None) => unreachable!(),
+        }
+
+        let line = signal_reload(&child);
+        assert!(line.contains(RELOAD_FAILED), "{name}: {line}");
+        assert!(line.contains(r#""level":"ERROR""#), "{name}: {line}");
+        assert!(
+            line.contains(r#""gateway.config_path":"./config.json""#),
+            "{name}: {line}"
+        );
+        assert!(
+            line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+            "{name}: {line}"
+        );
+        for part in parts {
+            assert!(line.contains(part), "{name}: {part} is missing in {line}");
+        }
+        let (code, startup) = run_gateway(&dir, &["--listen-addr", &free_addr()], &[]);
+        assert_eq!(code, Some(1), "{name}: {startup}");
+        assert_eq!(error_field(&line), error_field(startup.trim()), "{name}");
+        assert_answers(&addr, "/a", &[], 200);
+        assert_answers(&addr, "/new", &[], 404);
+        assert!(!child.exited(), "{name}: the gateway exited");
+
+        if config.is_dir() {
+            fs::remove_dir(&config).unwrap();
+        }
+        let added = format!("/n{index}");
+        routes_to(&dir, &upstream, &["/a", &added]);
+        let line = signal_reload(&child);
+        assert!(line.contains(RELOADED), "{name}: {line}");
+        assert_answers(&addr, &added, &[], 200);
+    }
+
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOAD_FAILED), cases.len(), "{output}");
+    assert_eq!(count_lines(&output, RELOADED), cases.len(), "{output}");
+    assert!(!output.contains("panicked"), "{output}");
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = chunk.iter().enumerate().fold(0u32, |value, (at, byte)| {
+            value | u32::from(*byte) << (16 - 8 * at)
+        });
+        for at in 0..4 {
+            if at <= chunk.len() {
+                text.push(ALPHABET[(value >> (18 - 6 * at) & 63) as usize] as char);
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
+fn generated_es256_key() -> (String, jsonwebtoken::EncodingKey) {
+    use aws_lc_rs::encoding::AsDer;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+
+    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let public = base64(pair.public_key().as_der().unwrap().as_ref());
+    let lines: Vec<&str> = public
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    let pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        lines.join("\n")
+    );
+    let private = pair.to_pkcs8v1().unwrap();
+    (
+        pem,
+        jsonwebtoken::EncodingKey::from_ec_der(private.as_ref()),
+    )
+}
+
+fn es256_bearer(key: &jsonwebtoken::EncodingKey) -> String {
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256),
+        &serde_json::json!({ "exp": exp }),
+        key,
+    )
+    .unwrap();
+    format!("authorization: Bearer {token}")
+}
+
+fn fixture_es256_key() -> jsonwebtoken::EncodingKey {
+    jsonwebtoken::EncodingKey::from_ec_pem(&fs::read(fixture("jwt-es256-private.pem")).unwrap())
+        .unwrap()
+}
+
+fn secret_routes(dir: &Path, upstream: &str) {
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/file",
+                   "auth": {{ "header_name": "x-key", "expected_value_file": "key.txt" }} }},
+                {{ "base": "http://{upstream}", "path": "/env",
+                   "auth": {{ "header_name": "x-key", "expected_value_env": "RAPIG_RELOAD_KEY" }} }},
+                {{ "base": "http://{upstream}", "path": "/jwt",
+                   "auth": {{ "jwt": {{ "algorithm": "ES256", "key_file": "jwt.pem" }} }} }}
+            ] }}"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_reload_reads_the_secret_and_key_files_again() {
+    let dir = work_dir("reload-secrets");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    secret_routes(&dir, &upstream);
+    let (first_pem, first_key) = generated_es256_key();
+    fs::write(dir.join("key.txt"), "first\n").unwrap();
+    fs::write(dir.join("jwt.pem"), &first_pem).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr],
+        &[("RAPIG_RELOAD_KEY", "from-env")],
+        &addr,
+    );
+    let (first_token, fixture_token) =
+        (es256_bearer(&first_key), es256_bearer(&fixture_es256_key()));
+    assert_answers(&addr, "/file", &["x-key: first"], 200);
+    assert_answers(&addr, "/env", &["x-key: from-env"], 200);
+    assert_answers(&addr, "/jwt", &[&first_token], 200);
+    assert_answers(&addr, "/jwt", &[&fixture_token], 401);
+
+    fs::write(dir.join("key.txt"), "second\n").unwrap();
+    fs::copy(fixture("jwt-es256-public.pem"), dir.join("jwt.pem")).unwrap();
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOADED), "{line}");
+    assert_answers(&addr, "/file", &["x-key: second"], 200);
+    assert_answers(&addr, "/file", &["x-key: first"], 401);
+    assert_answers(&addr, "/env", &["x-key: from-env"], 200);
+    assert_answers(&addr, "/jwt", &[&first_token], 401);
+    assert_answers(&addr, "/jwt", &[&fixture_token], 200);
+
+    fs::remove_file(dir.join("key.txt")).unwrap();
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert!(
+        line.contains("endpoints[0].auth.expected_value_file names the file `key.txt`"),
+        "{line}"
+    );
+    assert_answers(&addr, "/file", &["x-key: second"], 200);
+    let output = output_of(child);
+    assert!(!output.contains("second\\n"), "{output}");
+}
+
+#[test]
+fn test_reload_lines_hold_no_secret() {
+    let dir = work_dir("reload-markers");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    marker_config(&dir, &upstream);
+    let config = fs::read_to_string(dir.join("config.json")).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--log-level", "trace"],
+        &[
+            ("RAPIG_MARKER_KEY", MARKERS[0]),
+            ("RAPIG_MARKER_JWT", JWT_MARKER_KEY),
+        ],
+        &addr,
+    );
+    send_marker_requests(&addr);
+
+    assert!(signal_reload(&child).contains(RELOADED));
+    let doubled = config.replacen(
+        r#""path": "/dead" }"#,
+        r#""path": "/dead" }, { "base": "http://127.0.0.1:1", "path": "/dead" }"#,
+        1,
+    );
+    assert_ne!(doubled, config);
+    fs::write(dir.join("config.json"), doubled).unwrap();
+    assert!(signal_reload(&child).contains(RELOAD_FAILED));
+    fs::write(dir.join("config.json"), &config).unwrap();
+    fs::write(dir.join("key.txt"), "hunter7\nsecond line").unwrap();
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert!(
+        line.contains("endpoints[1].auth.expected_value_file"),
+        "{line}"
+    );
+    send_marker_requests(&addr);
+
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOAD_LINE), 3, "{output}");
+    assert_no_marker(&output);
+    assert!(!output.contains("hunter7"), "{output}");
+}
+
+#[test]
+fn test_reload_keeps_the_tls_files_of_the_start() {
+    let dir = work_dir("reload-tls");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    fs::copy(fixture("tls-cert.pem"), &cert).unwrap();
+    fs::copy(fixture("tls-key.pem"), &key).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &tls_args(&addr, "cert.pem", "key.pem"), &[], &addr);
+
+    fs::write(&cert, "garbage").unwrap();
+    fs::write(&key, "garbage").unwrap();
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOADED), "{line}");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let response = tls_client(&addr, true)
+            .get(https_url(&addr, "/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    });
+    drop(child);
+}
+
+#[test]
+fn test_signals_during_an_attempt_lead_to_one_more_attempt_at_most() {
+    let dir = work_dir("reload-burst");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/x"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let staged = work_dir("reload-burst-staged");
+    routes_to(&staged, &upstream, &["/y"]);
+    for _ in 0..20 {
+        send_signal(&child, "HUP");
+    }
+    fs::rename(staged.join("config.json"), dir.join("config.json")).unwrap();
+    send_signal(&child, "HUP");
+    wait_for_line(&child, RELOADED, Duration::from_secs(5));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.lines.recv_timeout(Duration::from_millis(500)) {
+            Ok(_) => assert!(Instant::now() < deadline, "the reloads did not stop"),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the gateway exited"),
+        }
+    }
+    assert_answers(&addr, "/y", &[], 200);
+    assert_answers(&addr, "/x", &[], 404);
+    let output = output_of(child);
+    let reloads = count_lines(&output, RELOADED);
+    assert!((2..=21).contains(&reloads), "{reloads}: {output}");
+    assert_eq!(count_lines(&output, RELOAD_FAILED), 0, "{output}");
+}
+
+#[test]
+fn test_sighup_during_the_drain_does_nothing() {
+    let dir = work_dir("reload-drain");
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    config_to(&dir, &slow);
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--shutdown-timeout", "20"],
+        &[],
+        &addr,
+    );
+
+    let client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    wait_for_line(&child, "Shutdown signal received", Duration::from_secs(5));
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    for _ in 0..3 {
+        send_signal(&child, "HUP");
+        sleep(Duration::from_millis(100));
+    }
+    let response = client.join().unwrap();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+    assert!(response.ends_with("slow ok"), "{response}");
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled >= Duration::from_millis(500), "{output}");
+    assert_eq!(count_lines(&output, RELOAD_LINE), 0, "{output}");
+}
+
+#[cfg(target_os = "linux")]
+fn fd_count(child: &Gateway) -> usize {
+    fs::read_dir(format!("/proc/{}/fd", child.child.id()))
+        .unwrap()
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_many_reloads_leak_no_file_descriptor() {
+    let dir = work_dir("reload-leaks");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let form = |connect_ms: u32| {
+        format!(
+            r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/up",
+                 "timeouts": {{ "connect_ms": {connect_ms} }} }}] }}"#
+        )
+    };
+    fs::write(dir.join("config.json"), form(1000)).unwrap();
+    let addr = free_addr();
+    let mut child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/up", &[], 200);
+    sleep(Duration::from_millis(200));
+    let (files, sockets) = (fd_count(&child), socket_count(&child));
+
+    for index in 1..=100 {
+        fs::write(dir.join("config.json"), form(1000 + index % 2)).unwrap();
+        assert!(signal_reload(&child).contains(RELOADED));
+        if index % 10 == 0 {
+            assert_answers(&addr, "/up", &[], 200);
+        }
+    }
+    sleep(Duration::from_secs(2));
+    assert!(
+        fd_count(&child) <= files + 4,
+        "{} > {files} + 4",
+        fd_count(&child)
+    );
+    assert_eq!(socket_count(&child), sockets);
+    assert_answers(&addr, "/healthz", &[], 200);
+    assert!(!child.exited());
+}
+
+const FILE_CHANGE: &str = r#""gateway.reload_trigger":"file change""#;
+
+fn assert_no_reload_line(child: &Gateway, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        match child.lines.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) => assert!(!line.contains(RELOAD_LINE), "{line}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the gateway exited"),
+        }
+    }
+}
+
+fn file_change(child: &Gateway, message: &str) -> String {
+    let line = wait_for_line(child, RELOAD_LINE, Duration::from_secs(10));
+    assert!(line.contains(message), "{line}");
+    assert!(line.contains(FILE_CHANGE), "{line}");
+    line
+}
+
+fn assert_one_file_change(dir: &Path, change: impl FnOnce(&Path, &str)) {
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/a", &[], 200);
+
+    change(dir, &upstream);
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/b", &[], 200);
+    assert_answers(&addr, "/a", &[], 404);
+    assert_no_reload_line(&child, Duration::from_secs(5));
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOAD_LINE), 1, "{output}");
+}
+
+#[test]
+fn test_file_rewritten_in_place_is_loaded() {
+    let dir = work_dir("watch-in-place");
+    assert_one_file_change(&dir, |dir, upstream| {
+        sleep(Duration::from_millis(500));
+        routes_to(dir, upstream, &["/b", "/c"]);
+    });
+}
+
+#[test]
+fn test_file_rewritten_at_once_after_the_start_is_loaded() {
+    let dir = work_dir("watch-at-once");
+    assert_one_file_change(&dir, |dir, upstream| routes_to(dir, upstream, &["/b"]));
+}
+
+#[test]
+fn test_file_rewritten_with_the_same_length_is_loaded() {
+    let dir = work_dir("watch-same-length");
+    assert_one_file_change(&dir, |dir, _| {
+        let config = dir.join("config.json");
+        let before = fs::read_to_string(&config).unwrap();
+        let after = before.replace(r#""/a""#, r#""/b""#);
+        assert_eq!(before.len(), after.len());
+        fs::write(&config, after).unwrap();
+    });
+}
+
+#[test]
+fn test_file_renamed_over_the_config_is_loaded() {
+    let dir = work_dir("watch-rename");
+    assert_one_file_change(&dir, |dir, upstream| {
+        let staged = work_dir("watch-rename-staged");
+        routes_to(&staged, upstream, &["/b"]);
+        fs::rename(staged.join("config.json"), dir.join("config.json")).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_map_update_is_loaded() {
+    use std::os::unix::fs::symlink;
+
+    let dir = work_dir("watch-config-map");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    for (version, path) in [("..v1", "/a"), ("..v2", "/b")] {
+        let versioned = dir.join(version);
+        fs::create_dir_all(&versioned).unwrap();
+        routes_to(&versioned, &upstream, &[path]);
+    }
+    symlink("..v1", dir.join("..data")).unwrap();
+    symlink("..data/config.json", dir.join("config.json")).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/a", &[], 200);
+
+    symlink("..v2", dir.join("..data_tmp")).unwrap();
+    fs::rename(dir.join("..data_tmp"), dir.join("..data")).unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/b", &[], 200);
+    assert_answers(&addr, "/a", &[], 404);
+    assert_no_reload_line(&child, Duration::from_secs(5));
+}
+
+#[test]
+fn test_new_modification_time_alone_is_not_a_change() {
+    let dir = work_dir("watch-touch");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.join("config.json"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    drop(file);
+    assert_no_reload_line(&child, Duration::from_secs(6));
+}
+
+#[test]
+fn test_file_caught_half_written_is_not_attempted() {
+    let dir = work_dir("watch-half-written");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let staged = work_dir("watch-half-written-staged");
+    routes_to(&staged, &upstream, &["/b"]);
+    let whole = fs::read(staged.join("config.json")).unwrap();
+    sleep(Duration::from_millis(1900));
+    fs::write(dir.join("config.json"), &whole[..whole.len() / 2]).unwrap();
+    sleep(Duration::from_millis(300));
+    fs::write(dir.join("config.json"), &whole).unwrap();
+
+    file_change(&child, RELOADED);
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    assert_answers(&addr, "/b", &[], 200);
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOAD_FAILED), 0, "{output}");
+    assert_eq!(count_lines(&output, RELOADED), 1, "{output}");
+}
+
+#[test]
+fn test_file_that_does_not_load_is_reported_once() {
+    let dir = work_dir("watch-invalid");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    fs::write(dir.join("config.json"), "not json").unwrap();
+    let line = file_change(&child, RELOAD_FAILED);
+    assert!(line.contains("line 1 column"), "{line}");
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    assert_answers(&addr, "/a", &[], 200);
+
+    routes_to(&dir, &upstream, &["/b"]);
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/b", &[], 200);
+}
+
+#[test]
+fn test_file_removed_and_written_again_unchanged_is_not_a_change() {
+    let dir = work_dir("watch-recreated");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let config = dir.join("config.json");
+    let bytes = fs::read(&config).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    for _ in 0..2 {
+        sleep(Duration::from_millis(1000));
+        fs::remove_file(&config).unwrap();
+        sleep(Duration::from_millis(300));
+        fs::write(&config, &bytes).unwrap();
+    }
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    assert_answers(&addr, "/a", &[], 200);
+}
+
+fn secret_file_gateway(dir: &Path, upstream: &str) -> (Gateway, String) {
+    locked_config(dir, upstream, r#""expected_value_file": "key.txt""#);
+    fs::write(dir.join("key.txt"), "first\n").unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/up", &["x-key: first"], 200);
+    (child, addr)
+}
+
+#[test]
+fn test_changed_secret_file_is_loaded_by_itself() {
+    let dir = work_dir("watch-secret");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = secret_file_gateway(&dir, &upstream);
+
+    fs::write(dir.join("key.txt"), "second\n").unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/up", &["x-key: second"], 200);
+    assert_answers(&addr, "/up", &["x-key: first"], 401);
+}
+
+#[test]
+fn test_removed_secret_file_is_reported_once() {
+    let dir = work_dir("watch-secret-removed");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = secret_file_gateway(&dir, &upstream);
+
+    fs::remove_file(dir.join("key.txt")).unwrap();
+    let line = file_change(&child, RELOAD_FAILED);
+    assert!(
+        line.contains("endpoints[0].auth.expected_value_file names the file `key.txt`"),
+        "{line}"
+    );
+    assert_answers(&addr, "/up", &["x-key: first"], 200);
+    assert_no_reload_line(&child, Duration::from_secs(6));
+
+    fs::write(dir.join("key.txt"), "second\n").unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/up", &["x-key: second"], 200);
+}
+
+#[test]
+fn test_replaced_jwt_key_file_is_loaded_by_itself() {
+    let dir = work_dir("watch-jwt-key");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (pem, key) = generated_es256_key();
+    fs::write(dir.join("jwt.pem"), pem).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/jwt",
+                 "auth": {{ "jwt": {{ "algorithm": "ES256", "key_file": "jwt.pem" }} }} }}] }}"#
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    let token = es256_bearer(&key);
+    assert_answers(&addr, "/jwt", &[&token], 200);
+
+    fs::copy(fixture("jwt-es256-public.pem"), dir.join("jwt.pem")).unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/jwt", &[&token], 401);
+    assert_answers(&addr, "/jwt", &[&es256_bearer(&fixture_es256_key())], 200);
+}
+
+#[test]
+fn test_files_the_config_no_longer_names_are_not_watched() {
+    let dir = work_dir("watch-unnamed");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = secret_file_gateway(&dir, &upstream);
+
+    fs::write(dir.join("other.txt"), "other\n").unwrap();
+    locked_config(&dir, &upstream, r#""expected_value_file": "other.txt""#);
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/up", &["x-key: other"], 200);
+
+    fs::write(dir.join("key.txt"), "changed\n").unwrap();
+    assert_no_reload_line(&child, Duration::from_secs(6));
+}
+
+#[test]
+fn test_tls_files_are_not_watched() {
+    let dir = work_dir("watch-tls");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    fs::copy(fixture("tls-cert.pem"), dir.join("cert.pem")).unwrap();
+    fs::copy(fixture("tls-key.pem"), dir.join("key.pem")).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &tls_args(&addr, "cert.pem", "key.pem"), &[], &addr);
+
+    sleep(Duration::from_millis(500));
+    fs::write(dir.join("cert.pem"), "garbage").unwrap();
+    assert_no_reload_line(&child, Duration::from_secs(6));
+}
+
+#[test]
+fn test_sighup_attempts_at_once_and_the_poll_does_not_repeat_it() {
+    let dir = work_dir("watch-sighup");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    routes_to(&dir, &upstream, &["/b"]);
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOADED), "{line}");
+    assert!(
+        line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+        "{line}"
+    );
+    assert_no_reload_line(&child, Duration::from_secs(6));
+
+    fs::write(dir.join("config.json"), "not json").unwrap();
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert!(
+        line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+        "{line}"
+    );
+
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOADED), 1, "{output}");
+    assert_eq!(count_lines(&output, RELOAD_FAILED), 2, "{output}");
+}
+
+#[cfg(unix)]
+fn named_pipe(path: &Path) {
+    let _ = fs::remove_file(path);
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+fn assert_pipe_delays_nothing(dir: &Path, pipe: &str, field: &str) {
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = if pipe == "key.txt" {
+        secret_file_gateway(dir, &upstream)
+    } else {
+        routes_to(dir, &upstream, &["/a"]);
+        let addr = free_addr();
+        let child = serving_gateway(dir, &["--listen-addr", &addr], &[], &addr);
+        (child, addr)
+    };
+
+    named_pipe(&dir.join(pipe));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut failed = None;
+    while Instant::now() < deadline {
+        let asked = Instant::now();
+        assert_answers(&addr, "/healthz", &[], 200);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        while let Ok(line) = child.lines.try_recv() {
+            if line.contains(RELOAD_LINE) {
+                assert!(failed.is_none(), "{line}");
+                failed = Some(line);
+            }
+        }
+        sleep(Duration::from_millis(200));
+    }
+    let line = failed.expect("no reload line");
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert!(line.contains(FILE_CHANGE), "{line}");
+    assert!(line.contains(field), "{line}");
+    assert!(line.contains("not a regular file"), "{line}");
+
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(2));
+    assert_eq!(code, Some(0), "{output}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_replaced_by_a_named_pipe_delays_nothing() {
+    let dir = work_dir("watch-pipe-config");
+    assert_pipe_delays_nothing(
+        &dir,
+        "config.json",
+        r#""gateway.config_path":"./config.json""#,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_secret_replaced_by_a_named_pipe_delays_nothing() {
+    let dir = work_dir("watch-pipe-secret");
+    assert_pipe_delays_nothing(&dir, "key.txt", "endpoints[0].auth.expected_value_file");
+}
+
+#[test]
+fn test_file_changed_during_the_drain_is_not_loaded() {
+    let dir = work_dir("watch-drain");
+    let (slow, accepted) = upstream(Some(Duration::from_secs(5)));
+    config_to(&dir, &slow);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    sleep(Duration::from_millis(500));
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let response = client.join().unwrap();
+    let (code, _, output) = exit_within(child, Duration::from_secs(10));
+    assert!(response.ends_with("slow ok"), "{response}{output}");
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(count_lines(&output, RELOAD_LINE), 0, "{output}");
+}
+
+#[test]
+fn test_sighup_before_the_gateway_listens_leads_to_one_reload() {
+    let dir = work_dir("reload-early");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let paths: Vec<String> = (0..300).map(|index| format!("/e{index}")).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    routes_to(&dir, &upstream, &paths);
+    let addr = free_addr();
+
+    let mut child = gateway(&dir, &["--listen-addr", &addr], &[]);
+    sleep(Duration::from_millis(50));
+    send_signal(&child, "HUP");
+    wait_for_line(
+        &child,
+        &format!("Gateway listening on {addr}\""),
+        Duration::from_secs(10),
+    );
+    let line = wait_for_line(&child, RELOAD_LINE, Duration::from_secs(5));
+    assert!(line.contains(RELOADED), "{line}");
+    assert!(
+        line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+        "{line}"
+    );
+    assert_answers(&addr, "/e299", &[], 200);
+    assert_no_reload_line(&child, Duration::from_secs(1));
+    assert!(!child.exited());
+}
