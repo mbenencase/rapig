@@ -19,6 +19,27 @@ pub struct Endpoint {
     pub methods: Option<Vec<String>>,
 
     pub auth: Option<AuthConfig>,
+
+    #[serde(default)]
+    pub timeouts: Timeouts,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Timeouts {
+    pub connect_ms: u64,
+    pub response_ms: u64,
+    pub total_ms: u64,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect_ms: 5000,
+            response_ms: 30000,
+            total_ms: 60000,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -92,6 +113,18 @@ fn validate(config: &Config) -> Result<(), String> {
         }
         if let Some(cause) = endpoint.methods.as_deref().and_then(methods_problem) {
             problems.push(format!("endpoints[{index}].methods {cause}"));
+        }
+        let timeouts = &endpoint.timeouts;
+        for (field, value) in [
+            ("connect_ms", timeouts.connect_ms),
+            ("response_ms", timeouts.response_ms),
+            ("total_ms", timeouts.total_ms),
+        ] {
+            if value == 0 {
+                problems.push(format!(
+                    "endpoints[{index}].timeouts.{field} must be at least 1"
+                ));
+            }
         }
         let same_path = config.endpoints[..index]
             .iter()
@@ -437,6 +470,10 @@ mod tests {
             "auth",
             "header_name",
             "expected_value",
+            "timeouts",
+            "connect_ms",
+            "response_ms",
+            "total_ms",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
@@ -447,6 +484,70 @@ mod tests {
         );
         assert!(config.endpoints[1].strip_prefix);
         assert!(config.endpoints[1].auth.is_some());
+        assert_eq!(
+            config.endpoints[1].timeouts,
+            Timeouts {
+                connect_ms: 2000,
+                response_ms: 10000,
+                total_ms: 30000
+            }
+        );
+    }
+
+    fn timeouts_of(timeouts: &str) -> (u64, u64, u64) {
+        let raw =
+            format!(r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a"{timeouts} }}] }}"#);
+        let config = parse_config_from_str(&raw).unwrap_or_else(|e| panic!("{timeouts}: {e}"));
+        let loaded = &config.endpoints[0].timeouts;
+        (loaded.connect_ms, loaded.response_ms, loaded.total_ms)
+    }
+
+    #[test]
+    fn test_missing_timeouts_get_the_defaults() {
+        assert_eq!(timeouts_of(""), (5000, 30000, 60000));
+        assert_eq!(timeouts_of(r#", "timeouts": {}"#), (5000, 30000, 60000));
+        assert_eq!(
+            timeouts_of(r#", "timeouts": { "total_ms": 100 }"#),
+            (5000, 30000, 100)
+        );
+        assert_eq!(
+            timeouts_of(r#", "timeouts": { "connect_ms": 1, "response_ms": 2, "total_ms": 3 }"#),
+            (1, 2, 3)
+        );
+        assert_eq!(
+            timeouts_of(r#", "timeouts": { "total_ms": 18446744073709551615 }"#),
+            (5000, 30000, u64::MAX)
+        );
+    }
+
+    #[test]
+    fn test_zero_timeouts_are_named() {
+        for field in ["connect_ms", "response_ms", "total_ms"] {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "timeouts": {{ "{field}": 0 }} }}"#
+            ));
+            assert_eq!(
+                problems,
+                format!("endpoints[1].timeouts.{field} must be at least 1")
+            );
+        }
+    }
+
+    #[test]
+    fn test_timeouts_that_are_not_whole_milliseconds_do_not_load() {
+        for value in ["-1", "1.5", "\"5s\""] {
+            let raw = format!(
+                "{{ \"endpoints\": [\n{{ \"base\": \"http://a\", \"path\": \"/a\",\n\"timeouts\": {{ \"connect_ms\": {value} }} }}\n] }}"
+            );
+            let error = parse_config_from_str(&raw).expect_err("the config must not load");
+            assert!(error.contains("line 3 column"), "{value}: {error}");
+            assert!(!error.contains(value.trim_matches('"')), "{value}: {error}");
+        }
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a", "timeouts": { "connect": 5 } }] }"#;
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("unknown field `connect`"), "{error}");
     }
 
     #[test]

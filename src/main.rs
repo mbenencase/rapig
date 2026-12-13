@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tower::util::MapRequestLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
@@ -41,7 +41,11 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 
 struct AppState {
     config: Config,
-    http_client: reqwest::Client,
+    routes: Vec<Route>,
+}
+
+struct Route {
+    client: reqwest::Client,
 }
 
 struct Settings {
@@ -170,7 +174,13 @@ async fn main() -> ExitCode {
         }
     };
 
-    let app = app_router(config);
+    let app = match app_router(config) {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!("error" = %e, "Failed to build the upstream clients");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let listener = match tokio::net::TcpListener::bind(&settings.listen_addr).await {
         Ok(listener) => listener,
@@ -204,18 +214,23 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn app_router(config: Config) -> Router {
-    let state = Arc::new(AppState {
-        config,
-        http_client: reqwest::Client::new(),
-    });
+fn app_router(config: Config) -> Result<Router, String> {
+    let mut routes = Vec::with_capacity(config.endpoints.len());
+    for (index, endpoint) in config.endpoints.iter().enumerate() {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(endpoint.timeouts.connect_ms))
+            .build()
+            .map_err(|e| format!("endpoints[{index}] upstream client: {e}"))?;
+        routes.push(Route { client });
+    }
+    let state = Arc::new(AppState { config, routes });
 
-    Router::new()
+    Ok(Router::new()
         .fallback(proxy_handler)
         .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
         .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
         .layer(MapRequestLayer::new(drop_invalid_request_id))
-        .with_state(state)
+        .with_state(state))
 }
 
 fn is_valid_request_id(value: &HeaderValue) -> bool {
@@ -298,15 +313,16 @@ fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String 
 fn match_endpoint<'a>(
     endpoints: &'a [parser::Endpoint],
     path: &str,
-) -> Option<&'a parser::Endpoint> {
+) -> Option<(usize, &'a parser::Endpoint)> {
     endpoints
         .iter()
-        .filter(|e| {
+        .enumerate()
+        .filter(|(_, e)| {
             path.strip_prefix(e.path.as_str()).is_some_and(|rest| {
                 rest.is_empty() || rest.starts_with('/') || e.path.ends_with('/')
             })
         })
-        .min_by_key(|e| std::cmp::Reverse(e.path.len()))
+        .min_by_key(|(_, e)| std::cmp::Reverse(e.path.len()))
 }
 
 fn has_dot_segment(path: &str) -> bool {
@@ -344,7 +360,7 @@ async fn proxy_handler(
 
     let endpoint = match_endpoint(&state.config.endpoints, &path);
 
-    let Some(endpoint) = endpoint else {
+    let Some((index, endpoint)) = endpoint else {
         tracing::warn!(
             "trace_id" = %trace_id,
             "http.path" = %path,
@@ -441,19 +457,37 @@ async fn proxy_handler(
     });
     let body = reqwest::Body::wrap_stream(Body::new(limited).into_data_stream());
 
+    let timed_out = |cause: &str| {
+        tracing::error!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "gateway.upstream_url" = %downstream_url,
+            "gateway.timeout" = cause,
+            "http.status_code" = 504,
+            "Upstream did not answer in time"
+        );
+        StatusCode::GATEWAY_TIMEOUT
+    };
+
+    let timeouts = &endpoint.timeouts;
     let start = Instant::now();
 
-    let mut res = state
-        .http_client
+    let upstream_call = state.routes[index]
+        .client
         .request(method.clone(), &downstream_url)
         .headers(headers)
         .body(body)
-        .send()
+        .timeout(Duration::from_millis(timeouts.total_ms))
+        .send();
+    let res = match tokio::time::timeout(Duration::from_millis(timeouts.response_ms), upstream_call)
         .await
-        .map_err(|e| {
-            if too_large.load(Ordering::Relaxed) {
-                return reject_too_large();
-            }
+    {
+        Err(_) => return Err(timed_out("response")),
+        Ok(Err(_)) if too_large.load(Ordering::Relaxed) => return Err(reject_too_large()),
+        Ok(Err(e)) if e.is_timeout() => {
+            return Err(timed_out(if e.is_connect() { "connect" } else { "total" }));
+        }
+        Ok(Err(e)) => {
             tracing::error!(
                 "trace_id" = %trace_id,
                 "http.path" = %path,
@@ -462,13 +496,16 @@ async fn proxy_handler(
                 "http.status_code" = 502,
                 "Upstream request failed"
             );
-            StatusCode::BAD_GATEWAY
-        })?;
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        Ok(Ok(res)) => res,
+    };
 
     let request_time = start.elapsed();
-    let status_code = res.status();
+    let (parts, upstream_body) = axum::http::Response::<reqwest::Body>::from(res).into_parts();
+    let status_code = parts.status;
 
-    let mut response_headers = std::mem::take(res.headers_mut());
+    let mut response_headers = parts.headers;
     remove_hop_by_hop_headers(&mut response_headers);
     response_headers.remove(&REQUEST_ID);
 
@@ -481,7 +518,19 @@ async fn proxy_handler(
         "gateway.upstream_url" = %downstream_url
     );
 
-    let mut response = Response::new(Body::from_stream(res.bytes_stream()));
+    let body_trace_id = trace_id.clone();
+    let body = upstream_body.map_err(move |e| {
+        if e.is_timeout() {
+            tracing::error!(
+                "trace_id" = %body_trace_id,
+                "gateway.timeout" = "total",
+                "Upstream response body was cut by the total timeout"
+            );
+        }
+        e
+    });
+
+    let mut response = Response::new(Body::new(body));
     *response.status_mut() = status_code;
     *response.headers_mut() = response_headers;
 
@@ -573,7 +622,7 @@ mod tests {
                    "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}
             ] }}"#
         );
-        app_router(parse_config_from_str(&raw_config).unwrap())
+        app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()
     }
 
     async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, String) {
@@ -869,7 +918,7 @@ mod tests {
             { "base": "http://c", "path": "/todos" }
         ] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
-        let matched = |path| match_endpoint(&config.endpoints, path).map(|e| e.base.as_str());
+        let matched = |path| match_endpoint(&config.endpoints, path).map(|(_, e)| e.base.as_str());
 
         assert_eq!(matched("/todos"), Some("http://c"));
         assert_eq!(matched("/todos/1"), Some("http://c"));
@@ -883,7 +932,7 @@ mod tests {
     async fn test_not_found_endpoint() {
         let raw_config = r#"{ "endpoints": [] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
-        let app = app_router(config);
+        let app = app_router(config).unwrap();
 
         let request = Request::builder()
             .uri("/does-not-exist")
@@ -918,7 +967,7 @@ mod tests {
                    "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}
             ] }}"#
         );
-        app_router(parse_config_from_str(&raw_config).unwrap())
+        app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()
     }
 
     fn with_method(method: &str, uri: &str) -> Request<Body> {
@@ -1051,7 +1100,7 @@ mod tests {
         );
         let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway_addr = gateway.local_addr().unwrap();
-        let gateway_app = app_router(parse_config_from_str(&raw_config).unwrap());
+        let gateway_app = app_router(parse_config_from_str(&raw_config).unwrap()).unwrap();
         tokio::spawn(async move {
             axum::serve(
                 gateway,
@@ -1278,7 +1327,7 @@ mod tests {
         let raw_config = r#"{ "max_body_bytes": 8, "endpoints": [
             { "base": "http://127.0.0.1:1", "path": "/up" }
         ] }"#;
-        let app = app_router(parse_config_from_str(raw_config).unwrap());
+        let app = app_router(parse_config_from_str(raw_config).unwrap()).unwrap();
         let request = Request::builder()
             .method("POST")
             .uri("/up")
@@ -1294,5 +1343,338 @@ mod tests {
     async fn test_chunked_body_is_limited() {
         assert!(post_chunked(8, 8).await.starts_with("HTTP/1.1 200"));
         assert!(post_chunked(8, 9).await.starts_with("HTTP/1.1 413"));
+    }
+
+    fn gateway_with(endpoints: &str) -> Router {
+        let raw_config = format!(r#"{{ "endpoints": [{endpoints}] }}"#);
+        app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()
+    }
+
+    async fn timed_send(
+        app: Router,
+        request: Request<Body>,
+    ) -> (StatusCode, HeaderMap, String, Duration) {
+        let started = Instant::now();
+        let (status, headers, body) = send(app, request).await;
+        (status, headers, body, started.elapsed())
+    }
+
+    fn assert_timeout_line(request_id: &str, cause: &str) {
+        let lines = captured_logs().lines_for(request_id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(r#""level":"ERROR""#), "{lines:?}");
+        assert!(lines[0].contains(r#""http.status_code":504"#), "{lines:?}");
+        assert!(
+            lines[0].contains(&format!(r#""gateway.timeout":"{cause}""#)),
+            "{lines:?}"
+        );
+    }
+
+    async fn spawn_silent_upstream() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 1024];
+                    while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+                    let _ = closed_tx.send(());
+                });
+            }
+        });
+        (addr, closed)
+    }
+
+    async fn spawn_stalling_upstream(head: &'static str) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&chunk[..read]);
+                }
+                stream.write_all(head.as_bytes()).await.unwrap();
+                held.push(stream);
+            }
+        });
+        addr
+    }
+
+    async fn spawn_delayed_upstream(delay: Duration) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(move || async move {
+            tokio::time::sleep(delay).await;
+            "late"
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    async fn full_backlog_upstream() -> (
+        SocketAddr,
+        tokio::net::TcpListener,
+        Vec<tokio::net::TcpStream>,
+    ) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut fillers = Vec::new();
+        while let Ok(Ok(filler)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            fillers.push(filler);
+            assert!(fillers.len() < 16, "the accept queue never filled");
+        }
+        (addr, listener, fillers)
+    }
+
+    async fn raw_request_within(gateway: SocketAddr, request: &str, limit: Duration) -> String {
+        tokio::time::timeout(limit, raw_request(gateway, request))
+            .await
+            .expect("the gateway did not end the response in time")
+    }
+
+    #[tokio::test]
+    async fn test_connect_timeout_answers_504_per_endpoint() {
+        let (upstream, _listener, _fillers) = full_backlog_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/quick", "timeouts": {{ "connect_ms": 300 }} }},
+               {{ "base": "http://{upstream}", "path": "/patient", "timeouts": {{ "connect_ms": 5000 }} }}"#
+        ));
+        let started = Instant::now();
+        let patient = tokio::spawn(send(
+            app.clone(),
+            get_with_request_id("/patient", b"connect-patient"),
+        ));
+
+        let (status, headers, body, elapsed) =
+            timed_send(app, get_with_request_id("/quick", b"connect-quick")).await;
+
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers), ["connect-quick"]);
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_timeout_line("connect-quick", "connect");
+
+        tokio::time::sleep_until((started + Duration::from_secs(2)).into()).await;
+        assert!(!patient.is_finished(), "the 5000 ms endpoint gave up early");
+        patient.abort();
+    }
+
+    #[tokio::test]
+    async fn test_response_timeout_answers_504_and_stops_the_call() {
+        let (silent, mut closed) = spawn_silent_upstream().await;
+        let late = spawn_delayed_upstream(Duration::from_millis(100)).await;
+        let timeouts = r#""timeouts": { "response_ms": 300, "total_ms": 5000 }"#;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{silent}", "path": "/silent", {timeouts} }},
+               {{ "base": "http://{late}", "path": "/late", {timeouts} }}"#
+        ));
+
+        let (status, headers, body, elapsed) = timed_send(
+            app.clone(),
+            get_with_request_id("/silent", b"response-silent"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers), ["response-silent"]);
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_timeout_line("response-silent", "response");
+        tokio::time::timeout(Duration::from_secs(2), closed.recv())
+            .await
+            .expect("the upstream call was not stopped");
+
+        let (status, _, body) = send(app, get_with_request_id("/late", b"response-late")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "late");
+    }
+
+    #[tokio::test]
+    async fn test_total_timeout_before_headers_answers_504() {
+        let (silent, _closed) = spawn_silent_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{silent}", "path": "/silent",
+                  "timeouts": {{ "response_ms": 5000, "total_ms": 300 }} }}"#
+        ));
+
+        let (status, headers, body, elapsed) =
+            timed_send(app, get_with_request_id("/silent", b"total-silent")).await;
+
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers), ["total-silent"]);
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_timeout_line("total-silent", "total");
+    }
+
+    #[tokio::test]
+    async fn test_upload_time_counts_against_the_timeouts() {
+        let upstream = spawn_echo_upstream().await;
+        let cases = [
+            (
+                r#"{ "response_ms": 300, "total_ms": 5000 }"#,
+                "upload-response",
+                "response",
+            ),
+            (
+                r#"{ "response_ms": 5000, "total_ms": 300 }"#,
+                "upload-total",
+                "total",
+            ),
+        ];
+
+        for (timeouts, request_id, cause) in cases {
+            let gateway = serve_gateway(gateway_with(&format!(
+                r#"{{ "base": "http://{upstream}", "path": "/up", "timeouts": {timeouts} }}"#
+            )))
+            .await;
+
+            let response = raw_request_within(
+                gateway,
+                &format!(
+                    "POST /up HTTP/1.1\r\nHost: gateway\r\nx-request-id: {request_id}\r\n\
+                     Content-Length: 10\r\n\r\na"
+                ),
+                Duration::from_secs(2),
+            )
+            .await;
+
+            assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+            assert!(
+                response.contains(&format!("x-request-id: {request_id}\r\n")),
+                "{response}"
+            );
+            assert_timeout_line(request_id, cause);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_total_timeout_after_headers_cuts_the_body() {
+        let stalling = spawn_stalling_upstream(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "base": "http://{stalling}", "path": "/up", "timeouts": {{ "total_ms": 300 }} }}"#
+        )))
+        .await;
+
+        let response = raw_request_within(
+            gateway,
+            "GET /up HTTP/1.1\r\nHost: gateway\r\nx-request-id: cut-body\r\n\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("hello"), "{response}");
+        assert!(!response.contains("\r\n0\r\n\r\n"), "{response}");
+        let cut: Vec<String> = captured_logs()
+            .lines_for("cut-body")
+            .into_iter()
+            .filter(|line| line.contains("gateway.timeout"))
+            .collect();
+        assert_eq!(cut.len(), 1, "{cut:?}");
+        assert!(cut[0].contains(r#""level":"ERROR""#), "{cut:?}");
+        assert!(cut[0].contains(r#""gateway.timeout":"total""#), "{cut:?}");
+    }
+
+    #[tokio::test]
+    async fn test_body_inside_the_total_timeout_is_complete() {
+        let upstream = spawn_raw_upstream(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        )
+        .await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/up", "timeouts": {{ "total_ms": 2000 }} }}"#
+        )))
+        .await;
+
+        let response = raw_request_within(
+            gateway,
+            "GET /up HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\nx-request-id: whole-body\r\n\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("0\r\n\r\n"), "{response}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let text: String = body.split("\r\n").skip(1).step_by(2).collect();
+        assert_eq!(text, "hello world");
+        let lines = captured_logs().lines_for("whole-body");
+        assert!(
+            lines.iter().all(|line| !line.contains("gateway.timeout")),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failures_that_are_not_timeouts_keep_their_status() {
+        let upstream = spawn_echo_upstream().await;
+        let timeouts = r#""timeouts": { "connect_ms": 300, "response_ms": 300, "total_ms": 300 }"#;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://127.0.0.1:1", "path": "/dead", {timeouts} }}"#
+        ));
+
+        let (status, _, _) = send(app, get_with_request_id("/dead", b"refused")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let lines = captured_logs().lines_for("refused");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].contains("gateway.timeout"), "{lines:?}");
+
+        let raw_config = format!(
+            r#"{{ "max_body_bytes": 8, "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/up", {timeouts} }}
+            ] }}"#
+        );
+        let app = app_router(parse_config_from_str(&raw_config).unwrap()).unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/up")
+            .body(Body::from("123456789"))
+            .unwrap();
+        let (status, _, _) = send(app, request).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_largest_timeouts_still_proxy() {
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/up", "timeouts": {{
+                  "connect_ms": 18446744073709551615, "response_ms": 18446744073709551615,
+                  "total_ms": 18446744073709551615 }} }}"#
+        ));
+
+        let (status, _, body) = send(app, get_with_request_id("/up", b"largest")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("x-request-id: largest\n"), "{body}");
     }
 }

@@ -50,6 +50,11 @@ The config file is a JSON document. This example uses every field:
             "auth": {
                 "header_name": "my-auth-header",
                 "expected_value": "let-me-in-123"
+            },
+            "timeouts": {
+                "connect_ms": 2000,
+                "response_ms": 10000,
+                "total_ms": 30000
             }
         }
     ]
@@ -74,12 +79,24 @@ Endpoint fields:
 | `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. |
 | `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. |
 | `auth.expected_value` | string | yes, inside `auth` | none | The value the header must hold. |
+| `timeouts` | object | no | every field at its default | How long the gateway waits on the upstream. Each timeout is counted from the start of the upstream call, and a field left out takes its default. |
+| `timeouts.connect_ms` | integer, at least `1` | no | `5000` | Milliseconds to open the connection to the upstream. |
+| `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
+| `timeouts.total_ms` | integer, at least `1` | no | `60000` | Milliseconds until the last byte of the upstream response body. |
 
-The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path` or a bad `methods` list stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a bad `methods` list or a timeout of `0` stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+
+### Timeouts
+
+A timeout that passes before the upstream sends its response headers gets the client `504` with an empty body. A `total_ms` that passes after the headers were sent closes the client connection in the middle of the body, because the status is already on its way. An HTTP/1.1 client, or any client of a response with `Content-Length`, sees that the body is incomplete. An HTTP/1.0 client of a response without `Content-Length` cannot tell the cut body from a complete one, so a proxy in front of the gateway must speak HTTP/1.1 to it (for nginx, `proxy_http_version 1.1`).
+
+The request body is sent inside the upstream call, and the upstream answers only after it has the whole body. The time a client takes to upload its request body therefore counts against `response_ms` and `total_ms`.
 
 ### Upgrade note
 
 The config is now strict. A config that holds `port` or any other field the gateway does not read no longer loads: the gateway names the field and exits. Remove `port` from every endpoint before you upgrade.
+
+Every endpoint now has a timeout. An endpoint that names no `timeouts` waits `5000` ms to connect, `30000` ms for the response headers and `60000` ms for the whole response. An endpoint that streams a response for longer than a minute must raise `total_ms`. An endpoint that takes uploads longer than 30 s must raise both `response_ms` and `total_ms`. A proxy in front of the gateway must speak HTTP/1.1 to it, so its clients can see a body cut by `total_ms`.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
