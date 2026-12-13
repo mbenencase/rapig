@@ -1,12 +1,14 @@
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     pub header_name: String,
     pub expected_value: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub base: String,
     pub path: String,
@@ -18,6 +20,7 @@ pub struct Endpoint {
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub endpoints: Vec<Endpoint>,
 
@@ -135,21 +138,53 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ignores_port() {
-        let raw_json = r#"
-        {
-            "endpoints": [
-                { "base": "https://host:8443", "path": "/todos", "port": 443 },
-                { "base": "https://host:8443", "path": "/users", "port": "443" }
-            ]
-        }
-        "#;
+    fn test_parse_rejects_port() {
+        for port in ["443", "\"443\""] {
+            let raw_json = format!(
+                "{{ \"endpoints\": [\n{{ \"base\": \"https://host:8443\", \"path\": \"/todos\" }},\n{{ \"base\": \"https://host:8443\", \"path\": \"/users\", \"port\": {port} }}\n] }}"
+            );
 
-        let config = parse_config_from_str(raw_json).expect("Failed to parse a config with port");
+            let error = parse_config_from_str(&raw_json).expect_err("port must not load");
+
+            assert!(error.contains("unknown field `port`"), "{error}");
+            assert!(error.contains("line 3 column 55"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_fields_are_rejected_at_every_level() {
+        let cases = [
+            (
+                "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\",\n  \"strip_prefx\": true }\n] }",
+                "unknown field `strip_prefx`",
+                "line 3 column 15",
+            ),
+            (
+                "{ \"endpoints\": [],\n\"max_body_byte\": 1 }",
+                "unknown field `max_body_byte`",
+                "line 2 column 15",
+            ),
+            (
+                "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\", \"auth\": {\n\"header_name\": \"x-key\", \"expected_value\": \"open\",\n\"header\": \"x\" } }\n] }",
+                "unknown field `header`",
+                "line 4 column 8",
+            ),
+        ];
+
+        for (raw_json, field, position) in cases {
+            let error = parse_config_from_str(raw_json).expect_err("the config must not load");
+
+            assert!(error.contains(field), "{error}");
+            assert!(error.contains(position), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_repository_config_loads() {
+        let config = parse_config_from_file(concat!(env!("CARGO_MANIFEST_DIR"), "/config.json"))
+            .expect("the repository config.json must load");
 
         assert_eq!(config.endpoints.len(), 2);
-        assert_eq!(config.endpoints[0].base, "https://host:8443");
-        assert_eq!(config.endpoints[1].path, "/users");
     }
 
     fn problems_of(endpoints: &str) -> String {

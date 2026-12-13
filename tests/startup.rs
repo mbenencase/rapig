@@ -527,3 +527,21 @@ fn test_type_error_in_config_does_not_print_the_value() {
         assert!(!output.contains(secret), "{output}");
     }
 }
+
+#[test]
+fn test_unknown_config_field_exits_with_one_error_line() {
+    let dir = work_dir("unknown-field");
+    fs::write(
+        dir.join("config.json"),
+        "{\n  \"endpoints\": [\n    { \"base\": \"http://host\", \"path\": \"/todos\", \"port\": 443 }\n  ]\n}\n",
+    )
+    .unwrap();
+
+    let (code, output) = run_gateway(&dir, &[], &[]);
+
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &["./config.json", "unknown field `port`", "line 3 column 53"],
+    );
+}
