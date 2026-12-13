@@ -1,13 +1,63 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use std::ffi::OsString;
+use std::io::Read;
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct AuthConfig {
-    pub header_name: String,
-    pub expected_value: String,
+#[derive(Clone)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Secret(value.into_bytes()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    pub header_name: Option<String>,
+    pub expected_value: Option<Secret>,
+    pub expected_value_env: Option<String>,
+    pub expected_value_file: Option<String>,
+    pub jwt: Option<JwtConfig>,
+    #[serde(skip)]
+    pub secret: Option<Secret>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+pub enum JwtAlgorithm {
+    #[serde(rename = "HS256")]
+    Hs256,
+    #[serde(rename = "RS256")]
+    Rs256,
+    #[serde(rename = "ES256")]
+    Es256,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtConfig {
+    pub algorithm: JwtAlgorithm,
+    pub key_env: Option<String>,
+    pub key_file: Option<String>,
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    #[serde(skip)]
+    pub key: Option<Secret>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub base: Option<String>,
@@ -31,6 +81,22 @@ pub struct Endpoint {
     pub circuit_breaker: Option<CircuitBreaker>,
 
     pub retries: Option<Retries>,
+
+    pub cors: Option<Cors>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cors {
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<String>,
+    #[serde(default)]
+    pub allow_headers: Vec<String>,
+    #[serde(default)]
+    pub expose_headers: Vec<String>,
+    #[serde(default)]
+    pub allow_credentials: bool,
+    pub max_age_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -82,7 +148,7 @@ impl Default for Timeouts {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub endpoints: Vec<Endpoint>,
@@ -105,6 +171,241 @@ const MAX_BREAKER_FAILURES: u64 = 1000;
 const MAX_BREAKER_OPEN_MS: u64 = 86_400_000;
 const MAX_RETRIES_PER_REQUEST: u64 = 10;
 const MAX_RETRY_BUDGET_PERCENT: u64 = 100;
+const MAX_SECRET_FILE_BYTES: usize = 65536;
+const MIN_HS256_KEY_BYTES: usize = 32;
+const MAX_CORS_MAX_AGE_S: u64 = 86_400;
+
+pub struct Sources<'a> {
+    pub var: &'a dyn Fn(&str) -> Option<OsString>,
+    pub file: &'a dyn Fn(&str) -> std::io::Result<Vec<u8>>,
+}
+
+pub fn regular_file(path: &str) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("it is not a regular file"))
+    }
+}
+
+fn read_secret_file(path: &str) -> std::io::Result<Vec<u8>> {
+    regular_file(path)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_SECRET_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn secret_from_variable(field: &str, variable: &str, sources: &Sources) -> Result<Secret, String> {
+    let named = format!("{field} names the variable `{variable}`");
+    match (sources.var)(variable) {
+        None => Err(format!("{named}, which is not set")),
+        Some(value) if value.is_empty() => Err(format!("{named}, which is empty")),
+        Some(value) => value
+            .into_string()
+            .map(|value| Secret(value.into_bytes()))
+            .map_err(|_| format!("{named}, which is not UTF-8")),
+    }
+}
+
+fn secret_from_file(field: &str, path: &str, sources: &Sources) -> Result<Secret, String> {
+    let named = format!("{field} names the file `{path}`");
+    let mut bytes =
+        (sources.file)(path).map_err(|e| format!("{named}, which cannot be read: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{named}, which is empty"));
+    }
+    if bytes.len() > MAX_SECRET_FILE_BYTES {
+        return Err(format!(
+            "{named}, which is larger than {MAX_SECRET_FILE_BYTES} bytes"
+        ));
+    }
+    if bytes.ends_with(b"\r\n") {
+        bytes.truncate(bytes.len() - 2);
+    } else if bytes.ends_with(b"\n") {
+        bytes.pop();
+    }
+    Ok(Secret(bytes))
+}
+
+fn header_secret_problem(secret: &[u8]) -> Option<&'static str> {
+    if secret.is_empty() {
+        Some("must not be empty")
+    } else if [secret.first(), secret.last()]
+        .into_iter()
+        .flatten()
+        .any(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        Some("must not start or end with a space or a tab")
+    } else if reqwest::header::HeaderValue::from_bytes(secret).is_err() {
+        Some("holds a byte a header value cannot hold, such as a line feed")
+    } else {
+        None
+    }
+}
+
+fn jwt_key_problem(algorithm: JwtAlgorithm, key: &[u8]) -> Option<&'static str> {
+    let is_private = key.windows(11).any(|window| window == b"PRIVATE KEY");
+    match algorithm {
+        JwtAlgorithm::Hs256 if key.len() < MIN_HS256_KEY_BYTES => {
+            Some("must hold a key of at least 32 bytes")
+        }
+        JwtAlgorithm::Hs256 => None,
+        _ if is_private => Some("holds a private key, but the gateway needs the public key"),
+        JwtAlgorithm::Rs256 => jsonwebtoken::DecodingKey::from_rsa_pem(key)
+            .err()
+            .map(|_| "is not a PEM RSA public key"),
+        JwtAlgorithm::Es256 => jsonwebtoken::DecodingKey::from_ec_pem(key)
+            .err()
+            .map(|_| "is not a PEM EC public key"),
+    }
+}
+
+fn jwt_problems(at: &str, jwt: &mut JwtConfig, sources: &Sources) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (field, value) in [("issuer", &jwt.issuer), ("audience", &jwt.audience)] {
+        if value.as_deref() == Some("") {
+            problems.push(format!("{at}.jwt.{field} must not be empty"));
+        }
+    }
+    let resolved = match (&jwt.key_env, &jwt.key_file) {
+        (Some(variable), None) => (
+            "key_env",
+            secret_from_variable(&format!("{at}.jwt.key_env"), variable, sources),
+        ),
+        (None, Some(path)) => (
+            "key_file",
+            secret_from_file(&format!("{at}.jwt.key_file"), path, sources),
+        ),
+        _ => {
+            problems.push(format!(
+                "{at}.jwt must hold exactly one of key_env and key_file"
+            ));
+            return problems;
+        }
+    };
+    match resolved {
+        (field, Ok(key)) => match jwt_key_problem(jwt.algorithm, key.expose()) {
+            Some(cause) => problems.push(format!("{at}.jwt.{field} {cause}")),
+            None => jwt.key = Some(key),
+        },
+        (_, Err(problem)) => problems.push(problem),
+    }
+    problems
+}
+
+fn auth_problems(index: usize, auth: &mut AuthConfig, sources: &Sources) -> Vec<String> {
+    let at = format!("endpoints[{index}].auth");
+    let header_form = auth.header_name.is_some()
+        || auth.expected_value.is_some()
+        || auth.expected_value_env.is_some()
+        || auth.expected_value_file.is_some();
+    if let Some(jwt) = &mut auth.jwt {
+        if header_form {
+            return vec![format!(
+                "{at} must hold exactly one of the header form and jwt"
+            )];
+        }
+        return jwt_problems(&at, jwt, sources);
+    }
+    let mut problems = Vec::new();
+    match &auth.header_name {
+        None => problems.push(format!("{at}.header_name is required")),
+        Some(name) if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() => {
+            problems.push(format!("{at}.header_name is not a valid header name"))
+        }
+        Some(_) => {}
+    }
+    let resolved = match (
+        &auth.expected_value,
+        &auth.expected_value_env,
+        &auth.expected_value_file,
+    ) {
+        (Some(secret), None, None) => ("expected_value", Ok(secret.clone())),
+        (None, Some(variable), None) => (
+            "expected_value_env",
+            secret_from_variable(&format!("{at}.expected_value_env"), variable, sources),
+        ),
+        (None, None, Some(path)) => (
+            "expected_value_file",
+            secret_from_file(&format!("{at}.expected_value_file"), path, sources),
+        ),
+        _ => {
+            problems.push(format!(
+                "{at} must hold exactly one of `expected_value`, `expected_value_env` and `expected_value_file`"
+            ));
+            return problems;
+        }
+    };
+    match resolved {
+        (field, Ok(secret)) => match header_secret_problem(secret.expose()) {
+            Some(cause) => problems.push(format!("{at}.{field} {cause}")),
+            None => auth.secret = Some(secret),
+        },
+        (_, Err(problem)) => problems.push(problem),
+    }
+    problems
+}
+
+pub fn decode_escapes(path: &str, decode: impl Fn(u8) -> bool) -> Option<String> {
+    String::from_utf8(decode_bytes(path, decode)?).ok()
+}
+
+fn decode_bytes(path: &str, decode: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'%' {
+            decoded.push(bytes[at]);
+            at += 1;
+            continue;
+        }
+        let escape = bytes.get(at..at + 3)?;
+        if !escape[1..].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let value = u8::from_str_radix(std::str::from_utf8(&escape[1..]).ok()?, 16).ok()?;
+        if decode(value) {
+            decoded.push(value);
+        } else {
+            decoded.extend_from_slice(escape);
+        }
+        at += 3;
+    }
+    Some(decoded)
+}
+
+pub fn canonical_path(path: &str) -> Option<Vec<u8>> {
+    let decoded = decode_bytes(path, |_| true)?;
+    if decoded.contains(&b'\\') {
+        return None;
+    }
+    let mut canonical = Vec::with_capacity(decoded.len());
+    for (index, segment) in decoded.split(|byte| *byte == b'/').enumerate() {
+        if index > 0 && canonical.last() != Some(&b'/') {
+            canonical.push(b'/');
+        }
+        canonical.extend_from_slice(
+            segment
+                .split(|byte| *byte == b';')
+                .next()
+                .unwrap_or_default(),
+        );
+    }
+    Some(canonical)
+}
+
+fn is_plain_endpoint_path(path: &str) -> bool {
+    !path.contains(['\\', ';'])
+        && !path.contains("//")
+        && decode_escapes(path, |byte| {
+            byte.is_ascii_alphanumeric() || b"-._~/\\;".contains(&byte)
+        })
+        .as_deref()
+            == Some(path)
+}
 
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
     limit
@@ -177,7 +478,76 @@ fn methods_problem(methods: &[String]) -> Option<String> {
     }
 }
 
-fn validate(config: &Config) -> Result<(), String> {
+fn is_canonical_origin(origin: &str) -> bool {
+    reqwest::Url::parse(origin).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin
+    })
+}
+
+fn header_names_problem(names: &[String]) -> Option<&'static str> {
+    let lower: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    if names
+        .iter()
+        .any(|name| reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err())
+    {
+        Some("must hold only header names")
+    } else if (1..lower.len()).any(|i| lower[..i].contains(&lower[i])) {
+        Some("must not hold a name twice")
+    } else {
+        None
+    }
+}
+
+fn cors_problems(index: usize, cors: &Cors) -> Vec<String> {
+    let at = format!("endpoints[{index}].cors");
+    let origins = &cors.allow_origins;
+    let mut problems = Vec::new();
+    if origins.is_empty() {
+        problems.push(format!("{at}.allow_origins must not be empty"));
+    } else if origins.len() > 1 && origins.iter().any(|origin| origin == "*") {
+        problems.push(format!(
+            "{at}.allow_origins must be exactly [\"*\"] when it holds `*`"
+        ));
+    } else if origins == &["*"] && cors.allow_credentials {
+        problems.push(format!(
+            "{at}.allow_credentials cannot be true when allow_origins is [\"*\"]"
+        ));
+    }
+    for (position, origin) in origins.iter().enumerate() {
+        if origin != "*" && !is_canonical_origin(origin) {
+            problems.push(format!(
+                "{at}.allow_origins[{position}] is not an origin in canonical form, such as `https://app.example`"
+            ));
+        }
+        if origins[..position].contains(origin) {
+            problems.push(format!(
+                "{at}.allow_origins[{position}] is already in the list"
+            ));
+        }
+    }
+    if let Some(cause) = methods_problem(&cors.allow_methods) {
+        problems.push(format!("{at}.allow_methods {cause}"));
+    }
+    for (field, names) in [
+        ("allow_headers", &cors.allow_headers),
+        ("expose_headers", &cors.expose_headers),
+    ] {
+        if let Some(cause) = header_names_problem(names) {
+            problems.push(format!("{at}.{field} {cause}"));
+        }
+    }
+    if cors
+        .max_age_s
+        .is_some_and(|max_age_s| max_age_s > MAX_CORS_MAX_AGE_S)
+    {
+        problems.push(format!(
+            "{at}.max_age_s must be from 0 to {MAX_CORS_MAX_AGE_S}"
+        ));
+    }
+    problems
+}
+
+fn validate(config: &mut Config, sources: &Sources) -> Result<(), String> {
     let mut problems = Vec::new();
     if let Some(cause) = concurrency_problem(config.max_concurrent_requests) {
         problems.push(format!("max_concurrent_requests {cause}"));
@@ -196,6 +566,10 @@ fn validate(config: &Config) -> Result<(), String> {
         }
         if !endpoint.path.starts_with('/') {
             problems.push(format!("endpoints[{index}].path must start with `/`"));
+        } else if !is_plain_endpoint_path(&endpoint.path) {
+            problems.push(format!(
+                "endpoints[{index}].path must be in canonical form: no `//`, `;` or `\\`, and no percent escape of a letter, a digit, `-`, `.`, `_`, `~`, `/`, `\\` or `;`, and no invalid one"
+            ));
         }
         if GATEWAY_PATHS.contains(&endpoint.path.as_str()) {
             problems.push(format!(
@@ -209,6 +583,9 @@ fn validate(config: &Config) -> Result<(), String> {
             problems.push(format!(
                 "endpoints[{index}].max_concurrent_requests {cause}"
             ));
+        }
+        if let Some(cors) = &endpoint.cors {
+            problems.extend(cors_problems(index, cors));
         }
         if let Some(rate_limit) = &endpoint.rate_limit {
             for (field, value, max) in [
@@ -266,13 +643,20 @@ fn validate(config: &Config) -> Result<(), String> {
                 ));
             }
         }
-        let same_path = config.endpoints[..index]
-            .iter()
-            .position(|earlier| earlier.path == endpoint.path);
+        let same_path = config.endpoints[..index].iter().position(|earlier| {
+            earlier.path == endpoint.path
+                || canonical_path(&earlier.path)
+                    .is_some_and(|earlier| canonical_path(&endpoint.path) == Some(earlier))
+        });
         if let Some(earlier) = same_path {
             problems.push(format!(
                 "endpoints[{earlier}].path and endpoints[{index}].path are the same"
             ));
+        }
+    }
+    for (index, endpoint) in config.endpoints.iter_mut().enumerate() {
+        if let Some(auth) = &mut endpoint.auth {
+            problems.extend(auth_problems(index, auth, sources));
         }
     }
 
@@ -283,13 +667,22 @@ fn validate(config: &Config) -> Result<(), String> {
     }
 }
 
-pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
-    let config = serde_json::from_str(json_str).map_err(describe_parse_error)?;
-    validate(&config)?;
+pub fn parse_config(json_str: &str, sources: &Sources) -> Result<Config, String> {
+    let mut config = serde_json::from_str(json_str).map_err(describe_parse_error)?;
+    validate(&mut config, sources)?;
     Ok(config)
 }
 
+pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
+    let sources = Sources {
+        var: &|name| std::env::var_os(name),
+        file: &read_secret_file,
+    };
+    parse_config(json_str, &sources)
+}
+
 pub fn parse_config_from_file(file_path: &str) -> Result<Config, String> {
+    regular_file(file_path).map_err(|e| e.to_string())?;
     let raw = std::fs::read_to_string(file_path).map_err(|e| e.to_string())?;
     parse_config_from_str(&raw)
 }
@@ -601,8 +994,16 @@ mod tests {
             .split_once("```")
             .expect("the json code block must be closed");
 
-        let config = parse_config_from_str(example).expect("the README example must load");
+        let config = parse_config(
+            example,
+            &Sources {
+                var: &|_| Some("let-me-in-123".into()),
+                file: &|_| Ok(include_bytes!("../tests/fixtures/jwt-rs256-public.pem").to_vec()),
+            },
+        )
+        .expect("the README example must load");
 
+        assert!(readme.contains("nor the content of a variable or of a file a secret comes from"));
         for field in [
             "endpoints",
             "max_body_bytes",
@@ -613,7 +1014,7 @@ mod tests {
             "methods",
             "auth",
             "header_name",
-            "expected_value",
+            "expected_value_env",
             "timeouts",
             "connect_ms",
             "response_ms",
@@ -628,6 +1029,18 @@ mod tests {
             "retries",
             "per_request",
             "budget_percent",
+            "jwt",
+            "algorithm",
+            "key_file",
+            "issuer",
+            "audience",
+            "cors",
+            "allow_origins",
+            "allow_methods",
+            "allow_headers",
+            "expose_headers",
+            "allow_credentials",
+            "max_age_s",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
@@ -669,6 +1082,15 @@ mod tests {
         );
         assert!(config.endpoints[1].strip_prefix);
         assert!(config.endpoints[1].auth.is_some());
+        let jwt = config.endpoints[2]
+            .auth
+            .as_ref()
+            .unwrap()
+            .jwt
+            .as_ref()
+            .unwrap();
+        assert_eq!(jwt.algorithm, JwtAlgorithm::Rs256);
+        assert_eq!(jwt.audience.as_deref(), Some("orders-api"));
         assert_eq!(
             config.endpoints[1].timeouts,
             Timeouts {
@@ -866,14 +1288,20 @@ mod tests {
             .collect();
 
         let checks = [
+            ("request target size", "414"),
+            ("header size", "431"),
+            ("framing headers", "400"),
             ("path", "400"),
             ("endpoint match", "404"),
+            ("path prefix", "400"),
+            ("cors preflight", "200"),
             ("method", "405"),
             ("rate limit", "429"),
             ("auth", "401"),
             ("concurrency limits", "503"),
             ("body size", "413"),
             ("target selection", "503"),
+            ("upstream address", "400"),
             ("upstream", "502"),
             ("upstream", "504"),
         ];
@@ -1078,5 +1506,719 @@ mod tests {
         let config = parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap();
 
         assert!(config.endpoints.is_empty());
+    }
+
+    type Variables<'a> = &'a [(&'a str, OsString)];
+    type Files<'a> = &'a [(&'a str, &'a [u8])];
+
+    fn parse_with(endpoints: &str, variables: Variables, files: Files) -> Result<Config, String> {
+        let var = |name: &str| {
+            variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        };
+        let file = |path: &str| match files.iter().find(|(key, _)| *key == path) {
+            Some((_, bytes)) => Ok(bytes.to_vec()),
+            None => read_secret_file(path),
+        };
+        parse_config(
+            &format!(r#"{{ "endpoints": [{endpoints}] }}"#),
+            &Sources {
+                var: &var,
+                file: &file,
+            },
+        )
+    }
+
+    fn secret_of(config: &Config, index: usize) -> &[u8] {
+        config.endpoints[index]
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.secret.as_ref())
+            .expect("the endpoint must hold a resolved secret")
+            .expose()
+    }
+
+    fn locked(auth: &str) -> String {
+        format!(
+            r#"{{ "base": "http://a", "path": "/a", "auth": {{ "header_name": "x-key", {auth} }} }}"#
+        )
+    }
+
+    #[test]
+    fn test_secret_comes_from_the_variable_it_names() {
+        let config = parse_with(
+            &locked(r#""expected_value_env": "RAPIG_TEST_KEY""#),
+            &[("RAPIG_TEST_KEY", "open-sesame".into())],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(secret_of(&config, 0), b"open-sesame");
+    }
+
+    #[test]
+    fn test_secret_file_loses_one_trailing_line_ending() {
+        for content in [&b"open-sesame\n"[..], b"open-sesame\r\n", b"open-sesame"] {
+            let config = parse_with(
+                &locked(r#""expected_value_file": "key.txt""#),
+                &[],
+                &[("key.txt", content)],
+            )
+            .unwrap();
+
+            assert_eq!(secret_of(&config, 0), b"open-sesame", "{content:?}");
+        }
+
+        let config = parse_with(
+            &locked(r#""expected_value_file": "key.txt""#),
+            &[],
+            &[("key.txt", b"p\xc3\xa4ss\n")],
+        )
+        .unwrap();
+        assert_eq!(secret_of(&config, 0), b"p\xc3\xa4ss");
+    }
+
+    #[test]
+    fn test_plain_expected_value_is_still_the_secret() {
+        let config = parse_with(&locked(r#""expected_value": "open""#), &[], &[]).unwrap();
+
+        assert_eq!(secret_of(&config, 0), b"open");
+    }
+
+    #[test]
+    fn test_header_form_needs_one_secret_source_and_a_header_name() {
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x-key" } }"#,
+        );
+        assert_eq!(
+            problems,
+            "endpoints[0].auth must hold exactly one of `expected_value`, `expected_value_env` and `expected_value_file`"
+        );
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a" },
+               { "base": "http://a", "path": "/b", "auth": {
+                   "header_name": "x-key", "expected_value": "a", "expected_value_env": "B" } }"#,
+        );
+        assert!(
+            problems.starts_with("endpoints[1].auth must hold exactly one of"),
+            "{problems}"
+        );
+        assert!(!problems.contains("\"a\""), "{problems}");
+        assert!(!problems.contains("`B`"), "{problems}");
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": {
+                   "expected_value_env": "B", "expected_value_file": "c" } }"#,
+        );
+        assert!(
+            problems.contains("endpoints[0].auth.header_name"),
+            "{problems}"
+        );
+        assert!(problems.contains("exactly one of"), "{problems}");
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "expected_value": "hunter7" } }"#,
+        );
+        assert_eq!(problems, "endpoints[0].auth.header_name is required");
+        assert!(!problems.contains("hunter7"), "{problems}");
+    }
+
+    #[test]
+    fn test_secret_sources_that_cannot_be_used_are_named_without_the_secret() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let too_large = vec![b'k'; 65537];
+        let largest = vec![b'k'; 65536];
+        let cases: [(&str, Variables, Files, &[&str]); 6] = [
+            (
+                r#""expected_value_env": "RAPIG_MISSING""#,
+                &[],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_env",
+                    "`RAPIG_MISSING`",
+                    "not set",
+                ],
+            ),
+            (
+                r#""expected_value_env": "RAPIG_MISSING""#,
+                &[("RAPIG_MISSING", OsString::new())],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_env",
+                    "`RAPIG_MISSING`",
+                    "empty",
+                ],
+            ),
+            (
+                r#""expected_value_file": "missing.txt""#,
+                &[],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    "`missing.txt`",
+                    "cannot be read",
+                    "No such file or directory",
+                ],
+            ),
+            (
+                r#""expected_value_file": "empty.txt""#,
+                &[],
+                &[("empty.txt", b"")],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    "`empty.txt`",
+                    "is empty",
+                ],
+            ),
+            (
+                &format!(r#""expected_value_file": "{directory}""#),
+                &[],
+                &[],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    directory,
+                    "cannot be read",
+                    "not a regular file",
+                ],
+            ),
+            (
+                r#""expected_value_file": "large.txt""#,
+                &[],
+                &[("large.txt", &too_large)],
+                &[
+                    "endpoints[1].auth.expected_value_file",
+                    "`large.txt`",
+                    "larger than 65536 bytes",
+                ],
+            ),
+        ];
+        for (auth, variables, files, expected) in cases {
+            let endpoints = format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "auth": {{ "header_name": "x-key", {auth} }} }}"#
+            );
+            let problems = parse_with(&endpoints, variables, files).expect_err(auth);
+            for part in expected {
+                assert!(problems.contains(part), "{part} is missing in {problems}");
+            }
+            assert!(!problems.contains("kkkk"), "{problems}");
+            assert!(!problems.contains("endpoints[0]"), "{problems}");
+        }
+
+        let config = parse_with(
+            &locked(r#""expected_value_file": "large.txt""#),
+            &[],
+            &[("large.txt", &largest)],
+        )
+        .unwrap();
+        assert_eq!(secret_of(&config, 0).len(), 65536);
+
+        let problems = parse_with(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x", "expected_value_env": "RAPIG_A" } },
+               { "base": "http://a", "path": "/b", "auth": { "header_name": "x", "expected_value_env": "RAPIG_B" } },
+               { "base": "http://a", "path": "c" }"#,
+            &[],
+            &[],
+        )
+        .expect_err("the config must not load");
+        assert!(!problems.contains('\n'), "{problems}");
+        for part in [
+            "endpoints[0].auth.expected_value_env",
+            "`RAPIG_A`",
+            "endpoints[1].auth.expected_value_env",
+            "`RAPIG_B`",
+            "endpoints[2].path",
+        ] {
+            assert!(problems.contains(part), "{part} is missing in {problems}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_variable_that_is_not_utf8_is_named() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let problems = parse_with(
+            &locked(r#""expected_value_env": "RAPIG_BYTES""#),
+            &[("RAPIG_BYTES", OsString::from_vec(b"hunter\xff7".to_vec()))],
+            &[],
+        )
+        .expect_err("the config must not load");
+
+        assert!(
+            problems.contains("endpoints[0].auth.expected_value_env names the variable `RAPIG_BYTES`, which is not UTF-8"),
+            "{problems}"
+        );
+        assert!(!problems.contains("hunter"), "{problems}");
+    }
+
+    #[test]
+    fn test_unusable_header_names_and_secrets_are_named_without_the_secret() {
+        for name in ["x key", "", "x:key", "x\u{e9}"] {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a", "auth": {{ "header_name": "{name}", "expected_value": "hunter7" }} }}"#
+            ));
+            assert_eq!(
+                problems, "endpoints[0].auth.header_name is not a valid header name",
+                "{name}"
+            );
+        }
+
+        let problems = problems_of(&locked(r#""expected_value": """#));
+        assert_eq!(
+            problems,
+            "endpoints[0].auth.expected_value must not be empty"
+        );
+
+        let cases: [(&str, Variables, Files, &str); 6] = [
+            (
+                r#""expected_value": " hunter7""#,
+                &[],
+                &[],
+                "endpoints[0].auth.expected_value must not start or end",
+            ),
+            (
+                r#""expected_value": "hunter7\t""#,
+                &[],
+                &[],
+                "endpoints[0].auth.expected_value must not start or end",
+            ),
+            (
+                r#""expected_value": "hun\u0001ter7""#,
+                &[],
+                &[],
+                "endpoints[0].auth.expected_value holds a byte",
+            ),
+            (
+                r#""expected_value_file": "key.txt""#,
+                &[],
+                &[("key.txt", b"hunter7\n\n")],
+                "endpoints[0].auth.expected_value_file holds a byte a header value cannot hold, such as a line feed",
+            ),
+            (
+                r#""expected_value_file": "key.txt""#,
+                &[],
+                &[("key.txt", b"\n")],
+                "endpoints[0].auth.expected_value_file must not be empty",
+            ),
+            (
+                r#""expected_value_env": "RAPIG_KEY""#,
+                &[("RAPIG_KEY", " hunter7".into())],
+                &[],
+                "endpoints[0].auth.expected_value_env must not start or end with a space or a tab",
+            ),
+        ];
+        for (auth, variables, files, expected) in cases {
+            let problems = parse_with(&locked(auth), variables, files).expect_err(auth);
+            assert!(problems.starts_with(expected), "{auth}: {problems}");
+            assert!(!problems.contains("hunter"), "{problems}");
+            assert!(!problems.contains("ter7"), "{problems}");
+        }
+
+        let config = parse_with(&locked(r#""expected_value": "a bé""#), &[], &[]).unwrap();
+        assert_eq!(secret_of(&config, 0), "a b\u{e9}".as_bytes());
+    }
+
+    #[test]
+    fn test_debug_of_the_config_holds_no_secret() {
+        let config = parse_with(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x", "expected_value": "hunter7" } },
+               { "base": "http://a", "path": "/b", "auth": { "header_name": "x", "expected_value_env": "RAPIG_KEY" } },
+               { "base": "http://a", "path": "/c", "auth": { "header_name": "x", "expected_value_file": "key.txt" } }"#,
+            &[("RAPIG_KEY", "hunter8".into())],
+            &[("key.txt", b"hunter9\n")],
+        )
+        .unwrap();
+
+        let debug = format!("{config:?}");
+
+        for secret in ["hunter7", "hunter8", "hunter9"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert!(debug.contains("[redacted]"), "{debug}");
+        assert!(debug.contains("RAPIG_KEY"), "{debug}");
+    }
+
+    #[test]
+    fn test_canonical_path_decodes_every_escape_once_and_cuts_path_parameters() {
+        let cases: [(&str, &[u8]); 20] = [
+            ("/api/%61dmin/x", b"/api/admin/x"),
+            ("/api/%41dmin", b"/api/Admin"),
+            ("/api/admin;v=1/x", b"/api/admin/x"),
+            ("/api/admin%2fx", b"/api/admin/x"),
+            ("/api/admin%2Fx", b"/api/admin/x"),
+            ("/api//admin///x", b"/api/admin/x"),
+            ("/api/%2f/admin", b"/api/admin"),
+            ("/api/;x/admin", b"/api/admin"),
+            ("/api/admin%3bv=1/x", b"/api/admin/x"),
+            ("/a/b/", b"/a/b/"),
+            ("/", b"/"),
+            ("/api/%2561dmin", b"/api/%61dmin"),
+            ("/a/%20b", b"/a/ b"),
+            ("/a/%3fb", b"/a/?b"),
+            ("/a/%3Fb", b"/a/?b"),
+            ("/a/%7e%2D%5f%2E", b"/a/~-_."),
+            ("/api/v1%3Aadmin", b"/api/v1:admin"),
+            ("/api/a%2ab", b"/api/a*b"),
+            ("/api/caf%c3%a9", "/api/caf\u{e9}".as_bytes()),
+            ("/api/caf\u{e9}", "/api/caf\u{e9}".as_bytes()),
+        ];
+        for (path, canonical) in cases {
+            assert_eq!(canonical_path(path).as_deref(), Some(canonical), "{path}");
+        }
+        for path in [
+            "/a/%zz",
+            "/a/%4",
+            "/a/b%",
+            "/a/%+1",
+            "/a/%%41",
+            "/api/admin%5cx",
+            "/api/admin%5Cx",
+            "/api/admin\\x",
+        ] {
+            assert_eq!(canonical_path(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn test_endpoint_path_must_be_in_canonical_form() {
+        for path in [
+            "/a//b", "/a;b", "/%61", "/a\\\\b", "/a/%2fb", "/a/%zz", "/a//",
+        ] {
+            let problems = problems_of(&format!(r#"{{ "base": "http://a", "path": "{path}" }}"#));
+            assert!(
+                problems.starts_with("endpoints[0].path must be in canonical form"),
+                "{path}: {problems}"
+            );
+        }
+        for path in ["/a/", "/a%20b", "/", "/a/b", "/a%2561"] {
+            let raw = format!(r#"{{ "endpoints": [{{ "base": "http://a", "path": "{path}" }}] }}"#);
+            assert!(parse_config_from_str(&raw).is_ok(), "{path}");
+        }
+    }
+
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn jwt_endpoint(jwt: &str) -> String {
+        format!(r#"{{ "base": "http://a", "path": "/a", "auth": {{ "jwt": {{ {jwt} }} }} }}"#)
+    }
+
+    const HS_KEY_32: &str = "test-only-hs256-key-of-32-bytes!";
+
+    #[test]
+    fn test_jwt_config_loads_for_each_algorithm_and_key_source() {
+        let cases = [
+            r#""algorithm": "HS256", "key_env": "RAPIG_HS""#.to_string(),
+            r#""algorithm": "HS256", "key_file": "hs.txt""#.to_string(),
+            format!(
+                r#""algorithm": "RS256", "key_file": "{}", "issuer": "https://issuer.example", "audience": "users-api""#,
+                fixture("jwt-rs256-public.pem")
+            ),
+            format!(
+                r#""algorithm": "ES256", "key_file": "{}""#,
+                fixture("jwt-es256-public.pem")
+            ),
+            r#""algorithm": "RS256", "key_env": "RAPIG_RS""#.to_string(),
+        ];
+        let rs_public = std::fs::read_to_string(fixture("jwt-rs256-public.pem")).unwrap();
+        for jwt in cases {
+            let config = parse_with(
+                &jwt_endpoint(&jwt),
+                &[
+                    ("RAPIG_HS", HS_KEY_32.into()),
+                    ("RAPIG_RS", rs_public.clone().into()),
+                ],
+                &[("hs.txt", format!("{HS_KEY_32}\n").as_bytes())],
+            )
+            .unwrap_or_else(|e| panic!("{jwt}: {e}"));
+            let auth = config.endpoints[0].auth.as_ref().unwrap();
+            let key = auth.jwt.as_ref().unwrap().key.as_ref().unwrap();
+            if jwt.contains("HS256") {
+                assert_eq!(key.expose(), HS_KEY_32.as_bytes(), "{jwt}");
+            }
+            assert!(!format!("{config:?}").contains("BEGIN PUBLIC KEY"));
+            assert!(!format!("{config:?}").contains(HS_KEY_32));
+        }
+    }
+
+    #[test]
+    fn test_jwt_config_problems_are_named_without_the_key() {
+        let rs_private = fixture("jwt-rs256-private.pem");
+        let rs_public = fixture("jwt-rs256-public.pem");
+        let es_public = fixture("jwt-es256-public.pem");
+        let short_key = &HS_KEY_32[..31];
+        let cases = [
+            (
+                r#""algorithm": "HS256""#.to_string(),
+                "endpoints[0].auth.jwt must hold exactly one of key_env and key_file",
+            ),
+            (
+                r#""algorithm": "HS256", "key_env": "RAPIG_HS", "key_file": "hs.txt""#.to_string(),
+                "endpoints[0].auth.jwt must hold exactly one of key_env and key_file",
+            ),
+            (
+                r#""algorithm": "HS256", "key_env": "RAPIG_SHORT""#.to_string(),
+                "endpoints[0].auth.jwt.key_env must hold a key of at least 32 bytes",
+            ),
+            (
+                r#""algorithm": "HS256", "key_env": "RAPIG_UNSET""#.to_string(),
+                "endpoints[0].auth.jwt.key_env names the variable `RAPIG_UNSET`, which is not set",
+            ),
+            (
+                format!(r#""algorithm": "RS256", "key_file": "{es_public}""#),
+                "endpoints[0].auth.jwt.key_file is not a PEM RSA public key",
+            ),
+            (
+                format!(r#""algorithm": "ES256", "key_file": "{rs_public}""#),
+                "endpoints[0].auth.jwt.key_file is not a PEM EC public key",
+            ),
+            (
+                format!(r#""algorithm": "RS256", "key_file": "{rs_private}""#),
+                "endpoints[0].auth.jwt.key_file holds a private key",
+            ),
+            (
+                r#""algorithm": "RS256", "key_file": "hello.txt""#.to_string(),
+                "endpoints[0].auth.jwt.key_file is not a PEM RSA public key",
+            ),
+            (
+                format!(r#""algorithm": "ES256", "key_file": "{es_public}", "issuer": """#),
+                "endpoints[0].auth.jwt.issuer must not be empty",
+            ),
+            (
+                format!(r#""algorithm": "ES256", "key_file": "{es_public}", "audience": """#),
+                "endpoints[0].auth.jwt.audience must not be empty",
+            ),
+        ];
+        for (jwt, expected) in cases {
+            let problems = parse_with(
+                &jwt_endpoint(&jwt),
+                &[
+                    ("RAPIG_HS", HS_KEY_32.into()),
+                    ("RAPIG_SHORT", short_key.into()),
+                ],
+                &[("hello.txt", b"hello"), ("hs.txt", HS_KEY_32.as_bytes())],
+            )
+            .expect_err(&jwt);
+            assert!(problems.starts_with(expected), "{jwt}: {problems}");
+            assert!(!problems.contains("test-only"), "{problems}");
+            assert!(!problems.contains("MII"), "{problems}");
+        }
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a", "auth": { "header_name": "x", "expected_value": "y",
+                 "jwt": { "algorithm": "HS256", "key_env": "RAPIG_HS" } } }"#,
+        );
+        assert_eq!(
+            problems,
+            "endpoints[0].auth must hold exactly one of the header form and jwt"
+        );
+
+        for algorithm in ["none", "HS384", "RS512", "hs256"] {
+            let error = parse_config_from_str(&format!(
+                r#"{{ "endpoints": [{}] }}"#,
+                jwt_endpoint(&format!(r#""algorithm": "{algorithm}", "key_env": "X""#))
+            ))
+            .expect_err(algorithm);
+            assert!(error.contains("unknown variant"), "{algorithm}: {error}");
+        }
+        let error = parse_config_from_str(&format!(
+            r#"{{ "endpoints": [{}] }}"#,
+            jwt_endpoint(r#""algorithm": "HS256", "key": "abc""#)
+        ))
+        .expect_err("key is not a field");
+        assert!(error.contains("unknown field `key`"), "{error}");
+    }
+
+    #[test]
+    fn test_hs256_key_of_32_bytes_loads_without_its_line_ending() {
+        let config = parse_with(
+            &jwt_endpoint(r#""algorithm": "HS256", "key_file": "hs.txt""#),
+            &[],
+            &[("hs.txt", format!("{HS_KEY_32}\r\n").as_bytes())],
+        )
+        .unwrap();
+        let jwt = config.endpoints[0]
+            .auth
+            .as_ref()
+            .unwrap()
+            .jwt
+            .as_ref()
+            .unwrap();
+        assert_eq!(jwt.key.as_ref().unwrap().expose().len(), 32);
+
+        let problems = parse_with(
+            &jwt_endpoint(r#""algorithm": "HS256", "key_file": "hs.txt""#),
+            &[],
+            &[("hs.txt", format!("{}\n", &HS_KEY_32[..31]).as_bytes())],
+        )
+        .expect_err("31 bytes must not load");
+        assert!(problems.contains("at least 32 bytes"), "{problems}");
+    }
+
+    fn cors_endpoint(cors: &str) -> String {
+        format!(r#"{{ "base": "http://a", "path": "/a", "cors": {{ {cors} }} }}"#)
+    }
+
+    #[test]
+    fn test_cors_config_loads_with_defaults() {
+        let raw = format!(
+            r#"{{ "endpoints": [{}, {}] }}"#,
+            cors_endpoint(
+                r#""allow_origins": ["https://app.example", "http://localhost:5173"], "allow_methods": ["GET"]"#
+            ),
+            r#"{ "base": "http://a", "path": "/b", "cors": { "allow_origins": ["*"], "allow_methods": ["GET", "POST"],
+                 "allow_headers": ["authorization"], "expose_headers": ["x-total"], "max_age_s": 86400 } }"#
+        );
+        let config = parse_config_from_str(&raw).unwrap();
+        let cors = config.endpoints[0].cors.as_ref().unwrap();
+        assert!(cors.allow_headers.is_empty());
+        assert!(cors.expose_headers.is_empty());
+        assert!(!cors.allow_credentials);
+        assert_eq!(cors.max_age_s, None);
+        assert_eq!(
+            config.endpoints[1].cors.as_ref().unwrap().max_age_s,
+            Some(86400)
+        );
+
+        for max_age_s in [0, 86400] {
+            let raw = format!(
+                r#"{{ "endpoints": [{}] }}"#,
+                cors_endpoint(&format!(
+                    r#""allow_origins": ["https://app.example"], "allow_methods": ["GET"], "max_age_s": {max_age_s}"#
+                ))
+            );
+            assert!(parse_config_from_str(&raw).is_ok(), "{max_age_s}");
+        }
+    }
+
+    #[test]
+    fn test_cors_config_problems_are_named() {
+        let get = r#""allow_methods": ["GET"]"#;
+        let cases = [
+            (
+                format!(r#""allow_origins": [], {get}"#),
+                "endpoints[0].cors.allow_origins must not be empty".to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["*", "https://a.example"], {get}"#),
+                "endpoints[0].cors.allow_origins must be exactly".to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["*"], {get}, "allow_credentials": true"#),
+                "endpoints[0].cors.allow_credentials cannot be true when allow_origins is [\"*\"]"
+                    .to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["https://a.example", "https://a.example"], {get}"#),
+                "endpoints[0].cors.allow_origins[1] is already in the list".to_string(),
+            ),
+            (
+                r#""allow_origins": ["https://a.example"], "allow_methods": []"#.to_string(),
+                "endpoints[0].cors.allow_methods must not be empty".to_string(),
+            ),
+            (
+                r#""allow_origins": ["https://a.example"], "allow_methods": ["FETCH"]"#.to_string(),
+                "endpoints[0].cors.allow_methods must hold only".to_string(),
+            ),
+            (
+                format!(
+                    r#""allow_origins": ["https://a.example"], {get}, "allow_headers": ["x y"]"#
+                ),
+                "endpoints[0].cors.allow_headers must hold only header names".to_string(),
+            ),
+            (
+                format!(
+                    r#""allow_origins": ["https://a.example"], {get}, "expose_headers": ["x-a", "X-A"]"#
+                ),
+                "endpoints[0].cors.expose_headers must not hold a name twice".to_string(),
+            ),
+            (
+                format!(r#""allow_origins": ["https://a.example"], {get}, "max_age_s": 86401"#),
+                "endpoints[0].cors.max_age_s must be from 0 to 86400".to_string(),
+            ),
+        ];
+        for (cors, expected) in cases {
+            let problems = problems_of(&cors_endpoint(&cors));
+            assert!(problems.starts_with(&expected), "{cors}: {problems}");
+        }
+
+        for (position, origin) in [
+            "https://app.example/",
+            "https://App.Example",
+            "https://app.example:443",
+            "http://app.example:80",
+            "app.example",
+            "null",
+            "ftp://a",
+            "https://user@app.example",
+            "https://app.example/x",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let problems = problems_of(&cors_endpoint(&format!(
+                r#""allow_origins": ["https://ok.example", "{origin}"], {get}"#
+            )));
+            assert_eq!(
+                problems,
+                "endpoints[0].cors.allow_origins[1] is not an origin in canonical form, such as `https://app.example`",
+                "{position} {origin}"
+            );
+        }
+
+        let error =
+            parse_config_from_str(&format!(r#"{{ "endpoints": [{}] }}"#, cors_endpoint(get)))
+                .expect_err("allow_origins is required");
+        assert!(error.contains("missing field `allow_origins`"), "{error}");
+        let error = parse_config_from_str(&format!(
+            r#"{{ "endpoints": [{}] }}"#,
+            cors_endpoint(r#""allow_origin": ["https://a.example"], "allow_methods": ["GET"]"#)
+        ))
+        .expect_err("allow_origin is not a field");
+        assert!(error.contains("unknown field `allow_origin`"), "{error}");
+    }
+
+    #[test]
+    fn test_two_spellings_of_one_endpoint_path_are_the_same_path() {
+        for (first, second) in [
+            ("/api/v1:admin", "/api/v1%3Aadmin"),
+            ("/api/caf%C3%A9", "/api/caf%c3%a9"),
+            ("/api/a*b", "/api/a%2Ab"),
+            ("/api/a%2ab", "/api/a%2Ab"),
+        ] {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "{first}" }}, {{ "base": "http://a", "path": "{second}" }}"#
+            ));
+            assert_eq!(
+                problems, "endpoints[0].path and endpoints[1].path are the same",
+                "{first} {second}"
+            );
+        }
+        for path in ["/a%3bb", "/a%5cb", "/a\\\\b"] {
+            let problems = problems_of(&format!(r#"{{ "base": "http://a", "path": "{path}" }}"#));
+            assert!(
+                problems.starts_with("endpoints[0].path must be in canonical form"),
+                "{path}: {problems}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_secret_file_is_read_up_to_one_byte_over_the_limit() {
+        let path = std::env::temp_dir().join(format!("rapig-large-secret-{}", std::process::id()));
+        std::fs::write(&path, vec![b'k'; 70000]).unwrap();
+        let bytes = read_secret_file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(bytes.len(), 65537);
+        for special in ["/dev/zero", "/dev/null", env!("CARGO_MANIFEST_DIR")] {
+            let error = read_secret_file(special).expect_err(special);
+            assert_eq!(error.to_string(), "it is not a regular file", "{special}");
+        }
     }
 }

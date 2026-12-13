@@ -1,11 +1,12 @@
 mod parser;
+mod tls;
 
 use axum::body::Body;
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -13,7 +14,7 @@ use parser::Config;
 use std::{
     collections::HashMap,
     io::Write,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr},
     process::ExitCode,
     sync::{
         Arc, Mutex,
@@ -21,12 +22,17 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tls::Peer;
 use tokio::sync::Semaphore;
-use tower::util::MapRequestLayer;
+use tower::{Layer, ServiceExt, util::MapRequestLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
+const MAX_TARGET_BYTES: usize = 8192;
+const MAX_HEADER_BYTES: usize = 16384;
+const JWT_LEEWAY_SECONDS: u64 = 60;
 const DEFAULT_CONFIG_PATH: &str = "./config.json";
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_LOG_LEVEL: &str = "info";
@@ -79,7 +85,148 @@ struct AppState {
     routes: Vec<Route>,
 }
 
+struct HeaderAuth {
+    name: HeaderName,
+    digest: aws_lc_rs::digest::Digest,
+}
+
+fn sha256(bytes: &[u8]) -> aws_lc_rs::digest::Digest {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+}
+
+fn header_auth_passes(auth: &HeaderAuth, headers: &HeaderMap) -> bool {
+    headers.get(&auth.name).is_some_and(|value| {
+        aws_lc_rs::constant_time::verify_slices_are_equal(
+            sha256(value.as_bytes()).as_ref(),
+            auth.digest.as_ref(),
+        )
+        .is_ok()
+    })
+}
+
+struct JwtAuth {
+    key: jsonwebtoken::DecodingKey,
+    validation: jsonwebtoken::Validation,
+}
+
+enum Auth {
+    Header(HeaderAuth),
+    Jwt(Box<JwtAuth>),
+}
+
+enum JwtRefusal {
+    Missing,
+    Invalid(&'static str),
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+fn jwt_auth_check(auth: &JwtAuth, headers: &HeaderMap) -> Result<(), JwtRefusal> {
+    use jsonwebtoken::errors::ErrorKind;
+
+    let token = bearer_token(headers).ok_or(JwtRefusal::Missing)?;
+    jsonwebtoken::decode::<serde_json::Value>(token, &auth.key, &auth.validation)
+        .map(|_| ())
+        .map_err(|e| {
+            JwtRefusal::Invalid(match e.kind() {
+                ErrorKind::InvalidAlgorithm => "algorithm",
+                ErrorKind::InvalidSignature
+                | ErrorKind::InvalidEcdsaKey
+                | ErrorKind::InvalidRsaKey(_) => "signature",
+                ErrorKind::ExpiredSignature => "expired",
+                ErrorKind::ImmatureSignature => "not_yet_valid",
+                ErrorKind::InvalidIssuer => "issuer",
+                ErrorKind::InvalidAudience => "audience",
+                ErrorKind::MissingRequiredClaim(_) | ErrorKind::InvalidClaimFormat(_) => "claims",
+                _ => "malformed",
+            })
+        })
+}
+
+fn cors_layer(cors: &parser::Cors) -> CorsLayer {
+    let header_names = |names: &[String]| -> Vec<HeaderName> {
+        names
+            .iter()
+            .filter_map(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+            .collect()
+    };
+    let origin = if cors.allow_origins == ["*"] {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(
+            cors.allow_origins
+                .iter()
+                .filter_map(|origin| HeaderValue::from_str(origin).ok()),
+        )
+    };
+    let mut layer = CorsLayer::new()
+        .allow_origin(origin)
+        .allow_methods(
+            cors.allow_methods
+                .iter()
+                .filter_map(|method| Method::from_bytes(method.as_bytes()).ok())
+                .collect::<Vec<_>>(),
+        )
+        .allow_credentials(cors.allow_credentials);
+    if !cors.allow_headers.is_empty() {
+        layer = layer.allow_headers(header_names(&cors.allow_headers));
+    }
+    if !cors.expose_headers.is_empty() {
+        layer = layer.expose_headers(header_names(&cors.expose_headers));
+    }
+    if let Some(max_age_s) = cors.max_age_s {
+        layer = layer.max_age(Duration::from_secs(max_age_s));
+    }
+    layer
+}
+
+fn jwt_auth(index: usize, jwt: &parser::JwtConfig) -> Result<JwtAuth, String> {
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+
+    let unusable = |_| format!("endpoints[{index}].auth.jwt key is not usable");
+    let Some(key) = &jwt.key else {
+        return Err(format!("endpoints[{index}].auth.jwt holds no usable key"));
+    };
+    let (algorithm, key) = match jwt.algorithm {
+        parser::JwtAlgorithm::Hs256 => (
+            Algorithm::HS256,
+            DecodingKey::from_secret(key.expose()).map_err(unusable)?,
+        ),
+        parser::JwtAlgorithm::Rs256 => (
+            Algorithm::RS256,
+            DecodingKey::from_rsa_pem(key.expose()).map_err(unusable)?,
+        ),
+        parser::JwtAlgorithm::Es256 => (
+            Algorithm::ES256,
+            DecodingKey::from_ec_pem(key.expose()).map_err(unusable)?,
+        ),
+    };
+    let mut validation = Validation::new(algorithm);
+    validation.leeway = JWT_LEEWAY_SECONDS;
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.validate_aud = true;
+    if let Some(issuer) = &jwt.issuer {
+        validation.set_issuer(&[issuer]);
+        validation.required_spec_claims.insert("iss".to_string());
+    }
+    if let Some(audience) = &jwt.audience {
+        validation.set_audience(&[audience]);
+        validation.required_spec_claims.insert("aud".to_string());
+    }
+    Ok(JwtAuth { key, validation })
+}
+
 struct Route {
+    auth: Option<Auth>,
+    cors: Option<CorsLayer>,
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
     limiter: Option<RateLimiter>,
@@ -423,6 +570,7 @@ struct Settings {
     config_path: String,
     log_level: tracing::Level,
     shutdown_timeout: u64,
+    tls: Option<(String, String)>,
 }
 
 enum Startup {
@@ -440,6 +588,8 @@ Options:
   --log-level <level>   One of trace, debug, info, warn, error [env: RAPIG_LOG_LEVEL] [default: {DEFAULT_LOG_LEVEL}]
   --shutdown-timeout <seconds>
                         Seconds to let in-flight requests finish after SIGTERM or SIGINT, from 0 to {MAX_SHUTDOWN_TIMEOUT_SECS} [env: RAPIG_SHUTDOWN_TIMEOUT] [default: {DEFAULT_SHUTDOWN_TIMEOUT}]
+  --tls-cert <path>     TLS certificate chain, PEM; with --tls-key the gateway serves only HTTPS [env: RAPIG_TLS_CERT] [default: none, plain HTTP]
+  --tls-key <path>      TLS private key, PEM; with --tls-cert the gateway serves only HTTPS [env: RAPIG_TLS_KEY] [default: none, plain HTTP]
   --help                Print this help
   --version             Print the version"
     )
@@ -475,6 +625,8 @@ fn resolve_settings() -> Result<Startup, String> {
     let mut config_path = None;
     let mut log_level = None;
     let mut shutdown_timeout = None;
+    let mut tls_cert = None;
+    let mut tls_key = None;
 
     let mut args = std::env::args_os()
         .skip(1)
@@ -496,6 +648,8 @@ fn resolve_settings() -> Result<Startup, String> {
             "--config" => &mut config_path,
             "--log-level" => &mut log_level,
             "--shutdown-timeout" => &mut shutdown_timeout,
+            "--tls-cert" => &mut tls_cert,
+            "--tls-key" => &mut tls_key,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = inline_value.or_else(|| args.next().filter(|next| !next.starts_with("--")));
@@ -505,13 +659,28 @@ fn resolve_settings() -> Result<Startup, String> {
         *setting = Some(value);
     }
 
-    let or_variable = |flag: Option<String>, variable: &str, default: &str| {
+    let optional = |flag: Option<String>, variable: &str| {
         flag.or_else(|| {
             std::env::var_os(variable)
                 .filter(|value| !value.is_empty())
                 .map(|value| value.to_string_lossy().into_owned())
         })
-        .unwrap_or_else(|| default.to_string())
+    };
+    let or_variable = |flag: Option<String>, variable: &str, default: &str| {
+        optional(flag, variable).unwrap_or_else(|| default.to_string())
+    };
+    let tls = match (
+        optional(tls_cert, "RAPIG_TLS_CERT"),
+        optional(tls_key, "RAPIG_TLS_KEY"),
+    ) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "`--tls-cert` and `--tls-key` must be set together, by flag or by RAPIG_TLS_CERT and RAPIG_TLS_KEY"
+                    .to_string(),
+            );
+        }
     };
 
     Ok(Startup::Run(Settings {
@@ -527,6 +696,7 @@ fn resolve_settings() -> Result<Startup, String> {
             "RAPIG_SHUTDOWN_TIMEOUT",
             DEFAULT_SHUTDOWN_TIMEOUT,
         ))?,
+        tls,
     }))
 }
 
@@ -634,6 +804,29 @@ async fn run() -> ExitCode {
         }
     };
 
+    let acceptor = match &settings.tls {
+        None => None,
+        Some((cert, key)) => match tls::acceptor(cert, key) {
+            Ok(acceptor) => Some(acceptor),
+            Err(tls::TlsError::Cert(cause)) => {
+                tracing::error!(
+                    "gateway.tls_cert" = %cert,
+                    "error" = %cause,
+                    "Failed to load the TLS certificate"
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(tls::TlsError::Key(cause)) => {
+                tracing::error!(
+                    "gateway.tls_key" = %key,
+                    "error" = %cause,
+                    "Failed to load the TLS key"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
     let listener = match tokio::net::TcpListener::bind(&settings.listen_addr).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -648,20 +841,20 @@ async fn run() -> ExitCode {
 
     tracing::info!(
         "gateway.shutdown_timeout_s" = settings.shutdown_timeout,
+        "gateway.tls" = acceptor.is_some(),
         "Gateway listening on {}",
         settings.listen_addr
     );
 
     let (drain, draining) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = draining.await;
-    })
-    .into_future();
-    tokio::pin!(server);
+    let mut server = match acceptor {
+        None => serve(listener, app, draining),
+        Some(acceptor) => serve(
+            tls::TlsListener::new(listener, acceptor, tls::HANDSHAKE_TIMEOUT),
+            app,
+            draining,
+        ),
+    };
 
     let served = tokio::select! {
         served = &mut server => served,
@@ -693,6 +886,23 @@ async fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+type Serving = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+
+fn serve<L>(listener: L, app: Router, draining: tokio::sync::oneshot::Receiver<()>) -> Serving
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+    Peer: for<'a> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
+{
+    Box::pin(
+        axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+            .with_graceful_shutdown(async {
+                let _ = draining.await;
+            })
+            .into_future(),
+    )
+}
+
 fn upstream_client(connect_ms: u64) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(connect_ms))
@@ -712,7 +922,26 @@ fn app_router(config: Config) -> Result<Router, String> {
             .rate_limit
             .as_ref()
             .map(|rate_limit| RateLimiter::new(rate_limit, MAX_TRACKED_CLIENTS));
+        let auth = match &endpoint.auth {
+            None => None,
+            Some(parser::AuthConfig { jwt: Some(jwt), .. }) => {
+                Some(Auth::Jwt(Box::new(jwt_auth(index, jwt)?)))
+            }
+            Some(auth) => {
+                let (Some(name), Some(secret)) = (&auth.header_name, &auth.secret) else {
+                    return Err(format!("endpoints[{index}].auth holds no usable secret"));
+                };
+                let name = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| format!("endpoints[{index}].auth.header_name is not usable"))?;
+                Some(Auth::Header(HeaderAuth {
+                    name,
+                    digest: sha256(secret.expose()),
+                }))
+            }
+        };
         routes.push(Route {
+            auth,
+            cors: endpoint.cors.as_ref().map(cors_layer),
             client,
             limit,
             limiter,
@@ -785,6 +1014,7 @@ fn set_forwarded_headers(
     headers: &mut HeaderMap,
     client_ip: Option<IpAddr>,
     host: Option<HeaderValue>,
+    scheme: &'static str,
 ) {
     let from_client: Vec<HeaderName> = headers
         .keys()
@@ -803,55 +1033,107 @@ fn set_forwarded_headers(
     {
         headers.insert("x-forwarded-for", value);
     }
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
     if let Some(host) = host {
         headers.insert("x-forwarded-host", host);
     }
 }
 
-fn upstream_url(target: &str, endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
+fn upstream_url(
+    target: &str,
+    endpoint: &parser::Endpoint,
+    path: &str,
+    query: &str,
+) -> Option<String> {
     let path = if endpoint.strip_prefix {
         path.strip_prefix(&endpoint.path).unwrap_or(path)
     } else {
         path
     };
-
-    if query.is_empty() {
-        format!("{target}{path}")
+    let separator = if path.is_empty() || path.starts_with('/') {
+        ""
     } else {
-        format!("{target}{path}?{query}")
-    }
+        "/"
+    };
+    let url = if query.is_empty() {
+        format!("{target}{separator}{path}")
+    } else {
+        format!("{target}{separator}{path}?{query}")
+    };
+    let authority = |url: &str| {
+        reqwest::Url::parse(url).ok().map(|url| {
+            (
+                url.scheme().to_string(),
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+                url.username().to_string(),
+                url.password().map(str::to_string),
+            )
+        })
+    };
+    authority(&url)
+        .filter(|built| authority(target).as_ref() == Some(built))
+        .map(|_| url)
+}
+
+fn log_url(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return String::new();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+fn starts_with_endpoint(path: &[u8], endpoint_path: &[u8]) -> bool {
+    path.strip_prefix(endpoint_path).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(b"/") || endpoint_path.ends_with(b"/")
+    })
 }
 
 fn match_endpoint<'a>(
     endpoints: &'a [parser::Endpoint],
-    path: &str,
+    path: &[u8],
 ) -> Option<(usize, &'a parser::Endpoint)> {
     endpoints
         .iter()
         .enumerate()
-        .filter(|(_, e)| {
-            path.strip_prefix(e.path.as_str()).is_some_and(|rest| {
-                rest.is_empty() || rest.starts_with('/') || e.path.ends_with('/')
-            })
-        })
-        .min_by_key(|(_, e)| std::cmp::Reverse(e.path.len()))
+        .filter_map(|(index, e)| Some((index, e, parser::canonical_path(&e.path)?)))
+        .filter(|(_, _, endpoint_path)| starts_with_endpoint(path, endpoint_path))
+        .max_by_key(|(index, _, endpoint_path)| (endpoint_path.len(), std::cmp::Reverse(*index)))
+        .map(|(index, e, _)| (index, e))
 }
 
 fn has_dot_segment(path: &str) -> bool {
-    path.split(['/', '\\']).any(|segment| {
-        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
-        segment == "." || segment == ".."
+    parser::decode_escapes(path, |byte| matches!(byte, b'.' | b'/' | b'\\')).is_none_or(|decoded| {
+        decoded.split(['/', '\\']).any(|segment| {
+            let segment = segment.split(';').next().unwrap_or_default();
+            segment == "." || segment == ".."
+        })
     })
+}
+
+fn header_bytes(headers: &HeaderMap) -> usize {
+    headers
+        .iter()
+        .filter(|(name, _)| **name != REQUEST_ID)
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum()
+}
+
+fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
+    (headers.contains_key(header::CONTENT_LENGTH)
+        && headers.contains_key(header::TRANSFER_ENCODING))
+        || headers.get_all(header::HOST).iter().count() > 1
 }
 
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, StatusCode> {
-    let in_flight = InFlight::start();
     let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or_default().to_string();
     let method = req.method().clone();
 
     let trace_id = req
@@ -861,18 +1143,55 @@ async fn proxy_handler(
         .unwrap_or_default()
         .to_string();
 
-    if has_dot_segment(&path) {
+    let target_bytes = path.len() + req.uri().query().map_or(0, |query| query.len() + 1);
+    if target_bytes > MAX_TARGET_BYTES {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.method" = %method,
+            "gateway.target_bytes" = target_bytes,
+            "http.status_code" = 414,
+            "Request target is too long"
+        );
+        return Err(StatusCode::URI_TOO_LONG);
+    }
+
+    let header_bytes = header_bytes(req.headers());
+    if header_bytes > MAX_HEADER_BYTES {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "gateway.header_bytes" = header_bytes,
+            "http.status_code" = 431,
+            "Request headers are too large"
+        );
+        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+
+    if has_ambiguous_framing(req.headers()) {
         tracing::warn!(
             "trace_id" = %trace_id,
             "http.path" = %path,
             "http.method" = %method,
             "http.status_code" = 400,
-            "Request path holds a dot segment"
+            "Request headers are not usable"
         );
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let endpoint = match_endpoint(&state.config.endpoints, &path);
+    let canonical = parser::canonical_path(&path).filter(|_| !has_dot_segment(&path));
+    let Some(canonical) = canonical else {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 400,
+            "Request path holds a dot segment or an invalid percent escape"
+        );
+        return Err(StatusCode::BAD_REQUEST);
+    };
+
+    let endpoint = match_endpoint(&state.config.endpoints, &canonical);
 
     let Some((index, endpoint)) = endpoint else {
         tracing::warn!(
@@ -884,6 +1203,45 @@ async fn proxy_handler(
         );
         return Err(StatusCode::NOT_FOUND);
     };
+
+    if endpoint.strip_prefix && !starts_with_endpoint(path.as_bytes(), endpoint.path.as_bytes()) {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 400,
+            "Request path does not start with the endpoint path as written"
+        );
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let Some(cors) = state.routes[index].cors.clone() else {
+        return endpoint_handler(state, index, path, trace_id, req).await;
+    };
+    let service = cors.layer(tower::service_fn(move |req| {
+        let (state, path, trace_id) = (state.clone(), path.clone(), trace_id.clone());
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                endpoint_handler(state, index, path, trace_id, req)
+                    .await
+                    .into_response(),
+            )
+        }
+    }));
+    service.oneshot(req).await.map_err(|never| match never {})
+}
+
+async fn endpoint_handler(
+    state: Arc<AppState>,
+    index: usize,
+    path: String,
+    trace_id: String,
+    req: Request<Body>,
+) -> Result<Response<Body>, StatusCode> {
+    let in_flight = InFlight::start();
+    let query = req.uri().query().unwrap_or_default().to_string();
+    let method = req.method().clone();
+    let endpoint = &state.config.endpoints[index];
 
     if let Some(methods) = &endpoint.methods
         && !methods.iter().any(|allowed| allowed == method.as_str())
@@ -904,10 +1262,16 @@ async fn proxy_handler(
     }
 
     let route = &state.routes[index];
-    let client_ip = req
+    let peer = req
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_canonical());
+        .get::<ConnectInfo<Peer>>()
+        .map(|ConnectInfo(peer)| *peer);
+    let client_ip = peer.map(|peer| peer.addr.ip().to_canonical());
+    let scheme = if peer.is_some_and(|peer| peer.tls) {
+        "https"
+    } else {
+        "http"
+    };
 
     if let Some(limiter) = &route.limiter
         && let Err(retry_after) = limiter.take(rate_limit_client(client_ip), Instant::now())
@@ -928,24 +1292,42 @@ async fn proxy_handler(
         return Ok(response);
     }
 
-    if let Some(auth) = &endpoint.auth {
-        let header_value = req.headers().get(&auth.header_name);
-        let is_authorized = match header_value {
-            Some(val) => val.to_str().unwrap_or("") == auth.expected_value,
-            None => false,
-        };
-
-        if !is_authorized {
+    match &route.auth {
+        Some(Auth::Header(auth)) if !header_auth_passes(auth, req.headers()) => {
             tracing::warn!(
                 "trace_id" = %trace_id,
                 "http.path" = %path,
                 "gateway.auth_status" = "failed",
-                "gateway.auth_header" = %auth.header_name,
+                "gateway.auth_header" = %auth.name,
                 "http.status_code" = 401,
                 "Unauthorized access attempt"
             );
             return Err(StatusCode::UNAUTHORIZED);
         }
+        Some(Auth::Jwt(auth)) => {
+            if let Err(refusal) = jwt_auth_check(auth, req.headers()) {
+                let (failure, challenge) = match refusal {
+                    JwtRefusal::Missing => ("missing", "Bearer"),
+                    JwtRefusal::Invalid(failure) => (failure, "Bearer error=\"invalid_token\""),
+                };
+                tracing::warn!(
+                    "trace_id" = %trace_id,
+                    "http.path" = %path,
+                    "gateway.auth_status" = "failed",
+                    "gateway.auth_failure" = failure,
+                    "http.status_code" = 401,
+                    "Unauthorized access attempt"
+                );
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static(challenge),
+                );
+                return Ok(response);
+            }
+        }
+        _ => {}
     }
 
     let shed = |limit: &str| {
@@ -999,7 +1381,7 @@ async fn proxy_handler(
     if let Some(request_id) = request_id {
         headers.insert(REQUEST_ID.clone(), request_id);
     }
-    set_forwarded_headers(&mut headers, client_ip, forwarded_host);
+    set_forwarded_headers(&mut headers, client_ip, forwarded_host, scheme);
 
     let retries = endpoint
         .retries
@@ -1079,7 +1461,7 @@ async fn proxy_handler(
         tracing::error!(
             "trace_id" = %trace_id,
             "http.path" = %path,
-            "gateway.upstream_url" = %downstream_url,
+            "gateway.upstream_url" = %log_url(downstream_url),
             "gateway.timeout" = cause,
             "http.status_code" = 504,
             "Upstream did not answer in time"
@@ -1093,8 +1475,18 @@ async fn proxy_handler(
 
     let (res, downstream_url) = loop {
         tried.push(ticket.index);
-        let downstream_url =
-            upstream_url(&endpoint.targets()[ticket.index], endpoint, &path, &query);
+        let Some(downstream_url) =
+            upstream_url(&endpoint.targets()[ticket.index], endpoint, &path, &query)
+        else {
+            tracing::warn!(
+                "trace_id" = %trace_id,
+                "http.path" = %path,
+                "http.method" = %method,
+                "http.status_code" = 400,
+                "Request path would change the upstream address"
+            );
+            return Err(StatusCode::BAD_REQUEST);
+        };
         let mut upstream_call = route
             .client
             .request(method.clone(), &downstream_url)
@@ -1152,7 +1544,7 @@ async fn proxy_handler(
                     "trace_id" = %trace_id,
                     "http.path" = %path,
                     "gateway.attempt" = tried.len(),
-                    "gateway.upstream_url" = %downstream_url,
+                    "gateway.upstream_url" = %log_url(&downstream_url),
                     "Retrying upstream call"
                 );
                 ticket = next;
@@ -1168,8 +1560,8 @@ async fn proxy_handler(
                 tracing::error!(
                     "trace_id" = %trace_id,
                     "http.path" = %path,
-                    "gateway.upstream_url" = %downstream_url,
-                    "error" = %e,
+                    "gateway.upstream_url" = %log_url(&downstream_url),
+                    "error" = %e.without_url(),
                     "http.status_code" = 502,
                     "Upstream request failed"
                 );
@@ -1185,6 +1577,16 @@ async fn proxy_handler(
     let mut response_headers = parts.headers;
     remove_hop_by_hop_headers(&mut response_headers);
     response_headers.remove(&REQUEST_ID);
+    if route.cors.is_some() {
+        let upstream_cors: Vec<HeaderName> = response_headers
+            .keys()
+            .filter(|name| name.as_str().starts_with("access-control-"))
+            .cloned()
+            .collect();
+        for name in upstream_cors {
+            response_headers.remove(name);
+        }
+    }
 
     tracing::info!(
         "trace_id" = %trace_id,
@@ -1192,7 +1594,7 @@ async fn proxy_handler(
         "http.path" = %path,
         "http.status_code" = status_code.as_u16(),
         "http.latency_ms" = request_time.as_millis(),
-        "gateway.upstream_url" = %downstream_url
+        "gateway.upstream_url" = %log_url(&downstream_url)
     );
 
     let body_trace_id = trace_id.clone();
@@ -1219,6 +1621,7 @@ async fn proxy_handler(
 mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
+    use std::net::SocketAddr;
     use std::sync::{Mutex, OnceLock};
     use tower::ServiceExt;
 
@@ -1329,12 +1732,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap()
+            axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+                .await
+                .unwrap()
         });
         addr
     }
@@ -1485,10 +1885,40 @@ mod tests {
             "/up\\..\\locked",
             "/up/./x",
             "/up/..",
+            "/a/../b",
+            "/a/./b",
+            "/a/%2e%2e/b",
+            "/a/%2E./b",
+            "/a/..\\b",
+            "/a/..%2fb",
+            "/a/..%2Fb",
+            "/a/%2e%2e%5cb",
+            "/a/%2E%2E%5Cb",
+            "/a/..;/b",
+            "/a/..;x=1/b",
+            "/a/.;/b",
+            "/a/%2e%2e;/b",
+            "/a/%zz",
+            "/a/%4",
+            "/a/b%",
         ] {
             assert!(has_dot_segment(path), "{path} was let through");
         }
-        for path in ["/up", "/up/..x", "/up/a.b/c", "/up/.../x", "/"] {
+        for path in [
+            "/up",
+            "/up/..x",
+            "/up/a.b/c",
+            "/up/.../x",
+            "/",
+            "/a/...",
+            "/a/..b",
+            "/a/b..",
+            "/files/a%2fb",
+            "/a/b;..",
+            "/a/b;v=1/c",
+            "/a/%252e%252e/b",
+            "/a/%2e%2e%2e/b",
+        ] {
             assert!(!has_dot_segment(path), "{path} was refused");
         }
     }
@@ -1590,16 +2020,16 @@ mod tests {
         let kept = &config.endpoints[1];
 
         assert_eq!(
-            upstream_url("http://up/users", stripped, "/secure-users", ""),
-            "http://up/users"
+            upstream_url("http://up/users", stripped, "/secure-users", "").as_deref(),
+            Some("http://up/users")
         );
         assert_eq!(
-            upstream_url("http://up/users", stripped, "/secure-users/1", "a=b"),
-            "http://up/users/1?a=b"
+            upstream_url("http://up/users", stripped, "/secure-users/1", "a=b").as_deref(),
+            Some("http://up/users/1?a=b")
         );
         assert_eq!(
-            upstream_url("http://up", kept, "/todos/1", ""),
-            "http://up/todos/1"
+            upstream_url("http://up", kept, "/todos/1", "").as_deref(),
+            Some("http://up/todos/1")
         );
     }
 
@@ -1611,8 +2041,9 @@ mod tests {
             { "base": "http://c", "path": "/todos" }
         ] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
-        let matched =
-            |path| match_endpoint(&config.endpoints, path).and_then(|(_, e)| e.base.as_deref());
+        let matched = |path: &str| {
+            match_endpoint(&config.endpoints, path.as_bytes()).and_then(|(_, e)| e.base.as_deref())
+        };
 
         assert_eq!(matched("/todos"), Some("http://c"));
         assert_eq!(matched("/todos/1"), Some("http://c"));
@@ -2797,7 +3228,9 @@ mod tests {
     fn from_peer(method: &str, uri: &str, peer: &str) -> Request<Body> {
         let mut request = with_method(method, uri);
         let addr = SocketAddr::new(peer.parse().unwrap(), 40000);
-        request.extensions_mut().insert(ConnectInfo(addr));
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(Peer { addr, tls: false }));
         request
     }
 
@@ -4504,6 +4937,1872 @@ mod tests {
                 .contains("transfer-encoding: chunked\r\n"),
             "{heads:?}"
         );
+    }
+
+    fn gateway_from(endpoints: &str, file: &[u8]) -> Router {
+        let file = file.to_vec();
+        let config = parser::parse_config(
+            &format!(r#"{{ "endpoints": [{endpoints}] }}"#),
+            &parser::Sources {
+                var: &|_| None,
+                file: &|_| Ok(file.clone()),
+            },
+        )
+        .unwrap();
+        app_router(config).unwrap()
+    }
+
+    fn with_key(uri: &str, values: &[&[u8]]) -> Request<Body> {
+        let mut request = with_method("GET", uri);
+        for value in values {
+            request
+                .headers_mut()
+                .append("x-key", HeaderValue::from_bytes(value).unwrap());
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn test_header_secret_passes_only_the_exact_bytes() {
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/locked",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open-sesame" }} }}"#
+        ));
+
+        let (status, _, _) = send(app.clone(), with_key("/locked", &[b"open-sesame"])).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let refused: [&[&[u8]]; 8] = [
+            &[],
+            &[b"open-sesam"],
+            &[b"open-sesame1"],
+            &[b"Open-sesame"],
+            &[b""],
+            &[b"open-sesame\xff"],
+            &[b"\xff"],
+            &[b"wrong", b"open-sesame"],
+        ];
+        for values in refused {
+            let (status, _, body) = send(app.clone(), with_key("/locked", values)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{values:?}");
+            assert!(body.is_empty(), "{values:?}");
+        }
+
+        let (status, _, _) = send(
+            app.clone(),
+            with_key("/locked", &[b"open-sesame", b"wrong"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_header_secret_from_a_file_passes_its_bytes() {
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_from(
+            &format!(
+                r#"{{ "base": "http://{upstream}", "path": "/locked",
+                      "auth": {{ "header_name": "x-key", "expected_value_file": "key.txt" }} }}"#
+            ),
+            b"p\xc3\xa4ss\n",
+        );
+
+        let (status, _, upstream_saw) =
+            send(app.clone(), with_key("/locked", &[b"p\xc3\xa4ss"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            upstream_saw.contains("x-key: p\u{e4}ss\n"),
+            "{upstream_saw}"
+        );
+
+        for value in [&b"p\xc3\xa4ss "[..], b"pass", b"p\xe4ss"] {
+            let (status, _, _) = send(app.clone(), with_key("/locked", &[value])).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_secret_is_compared_in_one_place_by_digest() {
+        let compare = concat!("verify_slices", "_are_equal");
+        let forbidden = [
+            concat!("expected_value ", "=="),
+            concat!("expected_value", "=="),
+            concat!("== ", "auth."),
+            concat!("==", "auth."),
+            concat!("== ", "secret"),
+            concat!("==", "secret"),
+        ];
+        for source in [include_str!("main.rs"), include_str!("parser.rs")] {
+            for pattern in forbidden {
+                assert!(!source.contains(pattern), "{pattern}");
+            }
+        }
+        assert_eq!(include_str!("main.rs").matches(compare).count(), 1);
+        assert!(!include_str!("parser.rs").contains(compare));
+        assert_eq!(sha256(b"open-sesame").as_ref().len(), 32);
+    }
+
+    #[test]
+    fn test_log_url_is_scheme_host_port_and_path() {
+        assert_eq!(
+            log_url("http://user:hunter2@users:8000/api/users/1?token=s3cret#top"),
+            "http://users:8000/api/users/1"
+        );
+        assert_eq!(log_url("https://users/a/b"), "https://users/a/b");
+        assert_eq!(log_url("http://hunter2"), "http://hunter2/");
+        assert_eq!(log_url("not a url hunter2"), "");
+    }
+
+    fn assert_clean_lines(request_id: &str, count: usize) -> Vec<String> {
+        let lines = captured_logs().lines_for(request_id);
+        assert_eq!(lines.len(), count, "{lines:?}");
+        for line in &lines {
+            for marker in ["hunter2", "s3cret", "user:", "token"] {
+                assert!(!line.contains(marker), "{marker} in {line}");
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn test_logged_upstream_url_has_no_user_information_and_no_query() {
+        let upstream = spawn_uri_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://user:hunter2@{upstream}/api", "path": "/users" }}"#
+        ));
+
+        let (status, _, upstream_saw) =
+            send(app, get_with_id("/users/1?token=s3cret", "clean-final")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(upstream_saw, "/api/users/1?token=s3cret");
+        let lines = assert_clean_lines("clean-final", 1);
+        assert!(
+            lines[0].contains(&format!(
+                r#""gateway.upstream_url":"http://{upstream}/api/users/1""#
+            )),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_502_and_504_lines_have_no_user_information_and_no_query() {
+        let closing = spawn_mock(CLOSING).await;
+        let answering = spawn_mock(ANSWERING).await;
+        let silent = spawn_mock(SILENT).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/retried", "retries": {{ "per_request": 1, "budget_percent": 100 }},
+                  "targets": ["http://user:hunter2@{}/api", "http://user:hunter2@{}/api"] }},
+               {{ "path": "/failed", "base": "http://user:hunter2@127.0.0.1:1/api" }},
+               {{ "path": "/silent", "base": "http://user:hunter2@{}/api",
+                  "timeouts": {{ "response_ms": 200 }} }}"#,
+            closing.addr, answering.addr, silent.addr
+        ));
+
+        let (status, _, _) = send(
+            app.clone(),
+            get_with_id("/retried/1?token=s3cret", "clean-retry"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let lines = assert_clean_lines("clean-retry", 2);
+        assert!(lines[0].contains("Retrying upstream call"), "{lines:?}");
+        assert!(
+            lines[0].contains(&format!(
+                r#""gateway.upstream_url":"http://{}/api/retried/1""#,
+                closing.addr
+            )),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains(&format!(
+                r#""gateway.upstream_url":"http://{}/api/retried/1""#,
+                answering.addr
+            )),
+            "{lines:?}"
+        );
+
+        let (status, _, _) = send(
+            app.clone(),
+            get_with_id("/failed/p?token=s3cret", "clean-502"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let lines = assert_clean_lines("clean-502", 1);
+        assert!(lines[0].contains("Upstream request failed"), "{lines:?}");
+        assert!(
+            lines[0].contains(r#""error":"error sending request""#),
+            "{lines:?}"
+        );
+        assert_eq!(lines[0].matches("127.0.0.1:1/").count(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(r#""gateway.upstream_url":"http://127.0.0.1:1/api/failed/p""#),
+            "{lines:?}"
+        );
+
+        let (status, _, _) = send(app, get_with_id("/silent/p?token=s3cret", "clean-504")).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        let lines = assert_clean_lines("clean-504", 1);
+        assert!(
+            lines[0].contains(&format!(
+                r#""gateway.upstream_url":"http://{}/api/silent/p""#,
+                silent.addr
+            )),
+            "{lines:?}"
+        );
+    }
+
+    async fn raw_bytes_within(gateway: SocketAddr, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = tokio::net::TcpStream::connect(gateway).await.unwrap();
+            client.write_all(request).await.unwrap();
+            let mut response = Vec::new();
+            let _ = client.read_to_end(&mut response).await;
+            String::from_utf8_lossy(&response).into_owned()
+        })
+        .await
+        .expect("the gateway did not end the response in time")
+    }
+
+    fn assert_one_warning(request_id: &str, parts: &[&str]) {
+        let lines = captured_logs().lines_for(request_id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+        for part in parts {
+            assert!(lines[0].contains(part), "{part} is missing in {lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_long_request_target_gets_414_before_every_other_check() {
+        captured_logs();
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/limited",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }} }}"#
+        ));
+
+        let longest = format!("/{}", "a".repeat(8191));
+        let (status, _, _) = send(app.clone(), get_with_id(&longest, "target-8192")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let over = format!("/{}", "a".repeat(8192));
+        let (status, headers, body) = send(app.clone(), get_with_id(&over, "target-8193")).await;
+        assert_eq!(status, StatusCode::URI_TOO_LONG);
+        assert!(body.is_empty());
+        assert_eq!(request_ids(&headers), ["target-8193"]);
+        assert_one_warning(
+            "target-8193",
+            &[
+                r#""http.status_code":414"#,
+                r#""gateway.target_bytes":8193"#,
+            ],
+        );
+        assert!(!captured_logs().lines_for("target-8193")[0].contains("aaaaaaaa"));
+
+        let path = format!("/limited/{}", "b".repeat(91));
+        let with_query = format!("{path}?q={}", "c".repeat(8090));
+        assert_eq!(path.len(), 100);
+        assert_eq!(with_query.len(), 8193);
+        let over_by_path = format!("/limited/{}", "d".repeat(8184));
+        assert_eq!(over_by_path.len(), 8193);
+        for uri in [&with_query, &over_by_path] {
+            let mut request = with_key(uri, &[b"open"]);
+            *request.uri_mut() = uri.parse().unwrap();
+            let (status, _, _) = send(app.clone(), request).await;
+            assert_eq!(status, StatusCode::URI_TOO_LONG);
+        }
+        let just_under = format!("{path}?q={}", "c".repeat(8089));
+        let (status, _, _) = send(app.clone(), with_key(&just_under, &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(app.clone(), with_key("/limited", &[b"open"])).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_target_limit_counts_path_and_query_over_http1_and_http2() {
+        let gateway = serve_gateway(gateway_with(
+            r#"{ "base": "http://127.0.0.1:1", "path": "/x" }"#,
+        ))
+        .await;
+        let longest = format!("/{}", "a".repeat(8191));
+        let over = format!("/{}", "a".repeat(8192));
+
+        for (path, status) in [(&longest, "404"), (&over, "414")] {
+            let response = raw_bytes_within(
+                gateway,
+                format!("GET {path} HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+            assert!(response.contains("x-request-id: "), "{response}");
+        }
+
+        let client = upstream_client(1000)
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        for (path, status) in [
+            (&longest, StatusCode::NOT_FOUND),
+            (&over, StatusCode::URI_TOO_LONG),
+        ] {
+            let response = client
+                .get(format!("http://{gateway}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.version(), reqwest::Version::HTTP_2);
+            assert_eq!(response.status(), status);
+            assert!(response.headers().contains_key("x-request-id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_large_headers_get_431_after_the_target_check() {
+        captured_logs();
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/up" }}"#
+        ));
+        let filled = |uri: &str, value_bytes: usize, request_id: Option<&str>| {
+            let mut request = with_method("GET", uri);
+            request.headers_mut().insert(
+                "x-fill",
+                HeaderValue::from_str(&"f".repeat(value_bytes)).unwrap(),
+            );
+            if let Some(request_id) = request_id {
+                request
+                    .headers_mut()
+                    .insert("x-request-id", HeaderValue::from_str(request_id).unwrap());
+            }
+            request
+        };
+
+        for request_id in [None, Some("header-431")] {
+            let exactly = request_id.map(|_| "header-16384");
+            let (status, _, _) = send(app.clone(), filled("/up", 16384 - 6, exactly)).await;
+            assert_eq!(status, StatusCode::OK, "{request_id:?}");
+
+            let (status, headers, body) =
+                send(app.clone(), filled("/up", 16384 - 5, request_id)).await;
+            assert_eq!(status, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            assert!(body.is_empty());
+            assert_eq!(request_ids(&headers).len(), 1);
+        }
+        assert_one_warning(
+            "header-431",
+            &[
+                r#""http.status_code":431"#,
+                r#""gateway.header_bytes":16385"#,
+            ],
+        );
+
+        let over = format!("/{}", "a".repeat(8192));
+        let (status, _, _) = send(app.clone(), filled(&over, 20000, None)).await;
+        assert_eq!(status, StatusCode::URI_TOO_LONG);
+    }
+
+    #[tokio::test]
+    async fn test_ambiguous_framing_gets_400_without_an_upstream_call() {
+        captured_logs();
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/up" }}"#
+        )))
+        .await;
+
+        let refused = [
+            (
+                "framing-both",
+                "POST /up HTTP/1.1\r\nHost: g\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\nx-request-id: framing-both\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            ),
+            (
+                "framing-hosts",
+                "GET /up HTTP/1.1\r\nHost: a\r\nHost: b\r\nx-request-id: framing-hosts\r\nConnection: close\r\n\r\n",
+            ),
+        ];
+        for (request_id, request) in refused {
+            let response = raw_bytes_within(gateway, request.as_bytes()).await;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(
+                response.contains(&format!("x-request-id: {request_id}")),
+                "{response}"
+            );
+            assert!(response.ends_with("\r\n\r\n"), "{response}");
+            assert_one_warning(
+                request_id,
+                &[
+                    r#""http.status_code":400"#,
+                    "Request headers are not usable",
+                ],
+            );
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let accepted = [
+            "GET /up HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+            "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        ];
+        for request in accepted {
+            let response = raw_bytes_within(gateway, request.as_bytes()).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn test_chunked_before_content_length_is_proxied_as_chunked() {
+        let gateway = serve_gateway(gateway_to(spawn_echo_upstream().await)).await;
+
+        let response = raw_bytes_within(
+            gateway,
+            b"POST /up HTTP/1.1\r\nHost: g\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("body: hello\n"), "{response}");
+        assert!(!response.contains("content-length: 3"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_hyper_keeps_refusing_malformed_requests() {
+        let gateway = serve_gateway(gateway_to(spawn_echo_upstream().await)).await;
+        let with_header = |header: &[u8]| {
+            let mut request = b"GET /up HTTP/1.1\r\nHost: g\r\n".to_vec();
+            request.extend_from_slice(header);
+            request.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+            request
+        };
+        let mut long_target = b"GET /".to_vec();
+        long_target.extend(std::iter::repeat_n(b'a', 65534));
+        long_target.extend_from_slice(b" HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n");
+        let mut many_fields = b"GET /up HTTP/1.1\r\nHost: g\r\n".to_vec();
+        for field in 0..100 {
+            many_fields.extend_from_slice(format!("x-h{field}: 1\r\n").as_bytes());
+        }
+        many_fields.extend_from_slice(b"\r\n");
+        let cases = [
+            (with_header(b"x-a: a\0b"), "400"),
+            (with_header(b"x-a: a\rb"), "400"),
+            (with_header(b"x-a: a\x01b"), "400"),
+            (with_header(b"x-a: a\x7fb"), "400"),
+            (with_header(b"x a: 1"), "400"),
+            (with_header(b"x-a: a\r\n b"), "400"),
+            (
+                with_header(b"Content-Length: 1\r\nContent-Length: 2"),
+                "400",
+            ),
+            (with_header(b"Transfer-Encoding: gzip"), "400"),
+            (
+                b"GET /u p HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n".to_vec(),
+                "400",
+            ),
+            (long_target, "414"),
+            (many_fields, "431"),
+        ];
+        for (request, status) in cases {
+            let response = raw_bytes_within(gateway, &request).await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{}: {response}",
+                String::from_utf8_lossy(&request[..request.len().min(80)])
+            );
+        }
+
+        let response = raw_bytes_within(gateway, &with_header(b"x-name: caf\xc3\xa9")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("x-name: caf\u{e9}\n"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_health_routes_skip_the_request_limits() {
+        let app = gateway_with(r#"{ "base": "http://127.0.0.1:1", "path": "/" }"#);
+
+        let uri = format!("/healthz?{}", "q".repeat(9000));
+        let (status, _, body) = send(app.clone(), with_method("GET", &uri)).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+
+        let mut request = with_method("GET", "/readyz");
+        request
+            .headers_mut()
+            .insert("x-fill", HeaderValue::from_str(&"f".repeat(20000)).unwrap());
+        let (status, _, body) = send(app.clone(), request).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+
+        let mut request = with_method("GET", "/healthz");
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        request.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        let (status, _, _) = send(app, request).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_encoded_separator_cannot_leave_the_endpoint() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/public" }},
+               {{ "base": "http://{upstream}", "path": "/private",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#
+        ));
+
+        for uri in [
+            "/public/..%2fprivate/x",
+            "/public/..%5Cprivate/x",
+            "/public/..;/private/x",
+            "/public/%2e%2e;x/private/x",
+            "/public/%zz",
+        ] {
+            let (status, headers, body) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(body.is_empty(), "{uri}");
+            assert_eq!(request_ids(&headers).len(), 1);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let (status, _, _) = send(app, with_method("GET", "/public/a%2fb;..")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    const PREFIX_BYPASSES: [&str; 4] = [
+        "/api/%61dmin/x",
+        "/api/admin;v=1/x",
+        "/api/admin%2fx",
+        "/api//admin/x",
+    ];
+
+    fn admin_gateway(mock: &Mock, open_path: &str, admin_fields: &str) -> Router {
+        gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "{open_path}" }},
+               {{ "base": "{url}", "path": "/api/admin",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} {admin_fields} }}"#,
+            url = mock.url()
+        ))
+    }
+
+    fn last_head(mock: &Mock) -> String {
+        mock.heads
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_a_prefix_written_another_way_cannot_skip_auth() {
+        for open_path in ["/api", "/"] {
+            let mock = spawn_mock(ANSWERING).await;
+            let app = admin_gateway(&mock, open_path, "");
+
+            for uri in PREFIX_BYPASSES {
+                let (status, headers, body) = send(app.clone(), with_method("GET", uri)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{open_path} {uri}");
+                assert!(body.is_empty());
+                assert_eq!(request_ids(&headers).len(), 1);
+            }
+            assert_eq!(mock.hits(), 0, "{open_path}");
+
+            for (count, uri) in PREFIX_BYPASSES.into_iter().enumerate() {
+                let (status, _, _) = send(app.clone(), with_key(uri, &[b"open"])).await;
+                assert_eq!(status, StatusCode::OK, "{open_path} {uri}");
+                assert_eq!(mock.hits(), count + 1);
+                assert!(
+                    last_head(&mock).starts_with(&format!("GET {uri} HTTP/1.1\r\n")),
+                    "{uri}: {}",
+                    last_head(&mock)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_escapes_that_are_not_decoded_keep_their_endpoint_and_bytes() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/api" }},
+               {{ "base": "{url}", "path": "/api/admin",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "{url}", "path": "/files" }},
+               {{ "base": "{url}", "path": "/a" }}"#,
+            url = mock.url()
+        ));
+
+        for uri in ["/api/%2561dmin/x", "/files/a%2fb", "/a/b;v=1/c"] {
+            let (status, _, _) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                last_head(&mock).starts_with(&format!("GET {uri} HTTP/1.1\r\n")),
+                "{uri}: {}",
+                last_head(&mock)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_later_checks_follow_the_canonical_match() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = admin_gateway(&mock, "/api", r#", "methods": ["GET"]"#);
+        let mut request = with_key("/api/%61dmin/x", &[b"open"]);
+        *request.method_mut() = Method::POST;
+        let (status, headers, _) = send(app, request).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers.get(header::ALLOW).unwrap(), "GET");
+
+        let app = admin_gateway(
+            &mock,
+            "/api",
+            r#", "rate_limit": { "requests": 1, "per_seconds": 3600 }"#,
+        );
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let (status, _, _) = send(app.clone(), with_key("/api/admin;v=1/x", &[b"open"])).await;
+            statuses.push(status);
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
+        let (status, _, _) = send(app, with_key("/api/x", &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_strip_prefix_needs_the_endpoint_path_as_written() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/api/admin", "strip_prefix": true,
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#,
+            url = mock.url()
+        ));
+
+        let (status, _, _) = send(app.clone(), with_key("/api/admin/x", &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            last_head(&mock).starts_with("GET /x HTTP/1.1\r\n"),
+            "{}",
+            last_head(&mock)
+        );
+        let (status, _, _) = send(app.clone(), with_key("/api/admin", &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            last_head(&mock).starts_with("GET / HTTP/1.1\r\n"),
+            "{}",
+            last_head(&mock)
+        );
+
+        for uri in PREFIX_BYPASSES {
+            for keys in [&[][..], &[&b"open"[..]][..]] {
+                let (status, headers, body) = send(app.clone(), with_key(uri, keys)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {keys:?}");
+                assert!(body.is_empty());
+                assert_eq!(request_ids(&headers).len(), 1);
+            }
+        }
+        assert_eq!(mock.hits(), 2);
+    }
+
+    const TEST_HS_KEY: &[u8; 32] = b"test-only-hs256-key-of-32-bytes!";
+
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn unix_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    fn sign(algorithm: jsonwebtoken::Algorithm, claims: serde_json::Value) -> String {
+        use jsonwebtoken::{Algorithm, EncodingKey};
+
+        let key = match algorithm {
+            Algorithm::HS256 => EncodingKey::from_secret(TEST_HS_KEY).unwrap(),
+            Algorithm::ES256 => {
+                EncodingKey::from_ec_pem(&std::fs::read(fixture("jwt-es256-private.pem")).unwrap())
+                    .unwrap()
+            }
+            _ => {
+                EncodingKey::from_rsa_pem(&std::fs::read(fixture("jwt-rs256-private.pem")).unwrap())
+                    .unwrap()
+            }
+        };
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(algorithm), &claims, &key).unwrap()
+    }
+
+    fn valid_claims() -> serde_json::Value {
+        serde_json::json!({ "exp": unix_now() + 600, "sub": "someone" })
+    }
+
+    fn base64url(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut text = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, byte)| n | u32::from(*byte) << (16 - 8 * i));
+            for i in 0..=chunk.len() {
+                text.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            }
+        }
+        text
+    }
+
+    fn jwt_gateway(upstream: SocketAddr, fields: &str) -> Router {
+        let endpoints = format!(
+            r#"{{ "base": "http://{upstream}", "path": "/hs",
+                  "auth": {{ "jwt": {{ "algorithm": "HS256", "key_env": "RAPIG_HS" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/rs",
+                  "auth": {{ "jwt": {{ "algorithm": "RS256", "key_file": "{rs}" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/es",
+                  "auth": {{ "jwt": {{ "algorithm": "ES256", "key_file": "{es}" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/rs-env",
+                  "auth": {{ "jwt": {{ "algorithm": "RS256", "key_env": "RAPIG_RS" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/hs-pem",
+                  "auth": {{ "jwt": {{ "algorithm": "HS256", "key_env": "RAPIG_RS" {fields} }} }} }},
+               {{ "base": "http://{upstream}", "path": "/limited",
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }},
+                  "auth": {{ "jwt": {{ "algorithm": "HS256", "key_env": "RAPIG_HS" }} }} }}"#,
+            rs = fixture("jwt-rs256-public.pem"),
+            es = fixture("jwt-es256-public.pem"),
+        );
+        let rs_public = std::fs::read_to_string(fixture("jwt-rs256-public.pem")).unwrap();
+        let config = parser::parse_config(
+            &format!(r#"{{ "endpoints": [{endpoints}] }}"#),
+            &parser::Sources {
+                var: &|name| match name {
+                    "RAPIG_HS" => Some(std::str::from_utf8(TEST_HS_KEY).unwrap().into()),
+                    "RAPIG_RS" => Some(rs_public.clone().into()),
+                    _ => None,
+                },
+                file: &|path| std::fs::read(path),
+            },
+        )
+        .unwrap();
+        app_router(config).unwrap()
+    }
+
+    fn with_authorization(uri: &str, values: &[&str], request_id: &str) -> Request<Body> {
+        let mut request = get_with_id(uri, request_id);
+        for value in values {
+            request
+                .headers_mut()
+                .append(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        request
+    }
+
+    async fn bearer_status(app: &Router, uri: &str, token: &str) -> StatusCode {
+        let request = with_authorization(uri, &[&format!("Bearer {token}")], "jwt-status");
+        send(app.clone(), request).await.0
+    }
+
+    #[tokio::test]
+    async fn test_jwt_endpoint_passes_a_valid_token_of_its_algorithm() {
+        use jsonwebtoken::Algorithm;
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        let cases = [
+            ("/hs", Algorithm::HS256),
+            ("/rs", Algorithm::RS256),
+            ("/es", Algorithm::ES256),
+            ("/rs-env", Algorithm::RS256),
+        ];
+        for (uri, algorithm) in cases {
+            let token = sign(algorithm, valid_claims());
+            for scheme in ["Bearer", "bearer", "BEARER"] {
+                let value = format!("{scheme} {token}");
+                let request = with_authorization(uri, &[&value], "jwt-valid");
+                let (status, _, upstream_saw) = send(app.clone(), request).await;
+                assert_eq!(status, StatusCode::OK, "{uri} {scheme}");
+                assert!(
+                    upstream_saw.contains(&format!("authorization: {value}\n")),
+                    "{upstream_saw}"
+                );
+            }
+        }
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(send(app.clone(), with_method("GET", "/limited")).await.0);
+        }
+        assert_eq!(
+            statuses,
+            [StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_jwt_algorithm_confusion_and_none_are_refused() {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        let rs_public = std::fs::read(fixture("jwt-rs256-public.pem")).unwrap();
+        let confused = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &valid_claims(),
+            &EncodingKey::from_secret(&rs_public).unwrap(),
+        )
+        .unwrap();
+        for (uri, token) in [
+            ("/rs", confused.clone()),
+            ("/rs", sign(Algorithm::PS256, valid_claims())),
+            ("/rs", sign(Algorithm::ES256, valid_claims())),
+            ("/es", sign(Algorithm::RS256, valid_claims())),
+            ("/hs", sign(Algorithm::RS256, valid_claims())),
+            ("/hs-pem", sign(Algorithm::RS256, valid_claims())),
+        ] {
+            assert_eq!(
+                bearer_status(&app, uri, &token).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            bearer_status(&app, "/hs-pem", &confused).await,
+            StatusCode::OK
+        );
+
+        let valid = sign(Algorithm::RS256, valid_claims());
+        let payload = valid.split('.').nth(1).unwrap();
+        let mut headers: Vec<String> = ["none", "None", "NONE", "nOnE"]
+            .iter()
+            .map(|alg| format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#))
+            .collect();
+        headers.push(r#"{"typ":"JWT"}"#.to_string());
+        for header in headers {
+            let token = format!("{}.{payload}.", base64url(header.as_bytes()));
+            for uri in ["/rs", "/hs", "/es"] {
+                assert_eq!(
+                    bearer_status(&app, uri, &token).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{header} {uri}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_time_claims_have_60_seconds_of_leeway() {
+        use jsonwebtoken::Algorithm;
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        let now = unix_now();
+        let cases = [
+            (serde_json::json!({ "exp": now + 600 }), StatusCode::OK),
+            (serde_json::json!({ "exp": now - 30 }), StatusCode::OK),
+            (
+                serde_json::json!({ "exp": now - 120 }),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "sub": "someone" }),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": "tomorrow" }),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": now + 600, "nbf": now + 30 }),
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": now + 600, "nbf": now + 120 }),
+                StatusCode::UNAUTHORIZED,
+            ),
+        ];
+        for (claims, expected) in cases {
+            for (uri, algorithm) in [("/hs", Algorithm::HS256), ("/es", Algorithm::ES256)] {
+                let token = sign(algorithm, claims.clone());
+                assert_eq!(
+                    bearer_status(&app, uri, &token).await,
+                    expected,
+                    "{uri} {claims}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_issuer_is_checked_only_when_configured() {
+        use jsonwebtoken::Algorithm;
+
+        let upstream = spawn_echo_upstream().await;
+        let with_issuer = jwt_gateway(upstream, r#", "issuer": "https://issuer.example""#);
+        let without_issuer = jwt_gateway(upstream, "");
+        let exp = unix_now() + 600;
+        let cases = [
+            (
+                serde_json::json!({ "exp": exp, "iss": "https://issuer.example" }),
+                StatusCode::OK,
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "iss": "https://issuer.example/" }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "iss": "https://other.example" }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+            (
+                serde_json::json!({ "exp": exp }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+        ];
+        for (claims, checked, unchecked) in cases {
+            let token = sign(Algorithm::RS256, claims.clone());
+            assert_eq!(
+                bearer_status(&with_issuer, "/rs", &token).await,
+                checked,
+                "{claims}"
+            );
+            assert_eq!(
+                bearer_status(&without_issuer, "/rs", &token).await,
+                unchecked,
+                "{claims}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_audience_must_be_configured_to_be_accepted() {
+        use jsonwebtoken::Algorithm;
+
+        let upstream = spawn_echo_upstream().await;
+        let with_audience = jwt_gateway(upstream, r#", "audience": "users-api""#);
+        let without_audience = jwt_gateway(upstream, "");
+        let exp = unix_now() + 600;
+        let cases = [
+            (
+                serde_json::json!({ "exp": exp, "aud": "users-api" }),
+                StatusCode::OK,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "aud": ["other", "users-api"] }),
+                StatusCode::OK,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": exp, "aud": "other" }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                serde_json::json!({ "exp": exp }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK,
+            ),
+        ];
+        for (claims, checked, unchecked) in cases {
+            let token = sign(Algorithm::ES256, claims.clone());
+            assert_eq!(
+                bearer_status(&with_audience, "/es", &token).await,
+                checked,
+                "{claims}"
+            );
+            assert_eq!(
+                bearer_status(&without_audience, "/es", &token).await,
+                unchecked,
+                "{claims}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jwt_signature_must_verify_with_the_endpoint_key() {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+        let app = jwt_gateway(spawn_echo_upstream().await, "");
+        for (uri, algorithm) in [
+            ("/hs", Algorithm::HS256),
+            ("/rs", Algorithm::RS256),
+            ("/es", Algorithm::ES256),
+        ] {
+            let valid = sign(algorithm, valid_claims());
+            let parts: Vec<&str> = valid.split('.').collect();
+            let swapped = format!(
+                "{}.{}.{}",
+                parts[0],
+                base64url(br#"{"exp":9999999999,"admin":true}"#),
+                parts[2]
+            );
+            let cut = format!("{}.{}.", parts[0], parts[1]);
+            for token in [swapped, cut] {
+                assert_eq!(
+                    bearer_status(&app, uri, &token).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{uri} {token}"
+                );
+            }
+        }
+        let other_key = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &valid_claims(),
+            &EncodingKey::from_secret(b"another-test-only-key-of-32-byte").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bearer_status(&app, "/hs", &other_key).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn test_jwt_refusal_names_its_reason_only_in_the_log() {
+        use jsonwebtoken::Algorithm;
+
+        captured_logs();
+        let app = jwt_gateway(
+            spawn_echo_upstream().await,
+            r#", "issuer": "https://issuer.example""#,
+        );
+        let audience_app = jwt_gateway(spawn_echo_upstream().await, r#", "audience": "users-api""#);
+        let now = unix_now();
+        let claims = |extra: serde_json::Value| {
+            let mut claims =
+                serde_json::json!({ "exp": now + 600, "iss": "https://issuer.example" });
+            claims
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            claims
+        };
+        let valid = sign(Algorithm::RS256, claims(serde_json::json!({})));
+        let payload = valid.split('.').nth(1).unwrap().to_string();
+        let none = format!("{}.{payload}.", base64url(br#"{"alg":"none","typ":"JWT"}"#));
+        let bearer = |token: &str| format!("Bearer {token}");
+        let cases: Vec<(&Router, Vec<String>, &str, &str)> = vec![
+            (&app, vec![], "Bearer", "missing"),
+            (&app, vec!["Basic abc".into()], "Bearer", "missing"),
+            (&app, vec!["Bearer".into()], "Bearer", "missing"),
+            (&app, vec!["Bearer ".into()], "Bearer", "missing"),
+            (
+                &app,
+                vec![bearer(&valid), bearer(&valid)],
+                "Bearer",
+                "missing",
+            ),
+            (
+                &app,
+                vec!["Bearer abc".into()],
+                "Bearer error=\"invalid_token\"",
+                "malformed",
+            ),
+            (
+                &app,
+                vec![bearer(&none)],
+                "Bearer error=\"invalid_token\"",
+                "malformed",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    claims(serde_json::json!({ "exp": now - 120 })),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "expired",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    claims(serde_json::json!({ "nbf": now + 120 })),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "not_yet_valid",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    claims(serde_json::json!({ "iss": "https://other.example" })),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "issuer",
+            ),
+            (
+                &audience_app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    serde_json::json!({ "exp": now + 600, "aud": "other" }),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "audience",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::RS256,
+                    serde_json::json!({ "iss": "https://issuer.example" }),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "claims",
+            ),
+            (
+                &app,
+                vec![bearer(&sign(
+                    Algorithm::HS256,
+                    claims(serde_json::json!({})),
+                ))],
+                "Bearer error=\"invalid_token\"",
+                "algorithm",
+            ),
+            (
+                &app,
+                vec![format!(
+                    "Bearer {}.{payload}.{}",
+                    valid.split('.').next().unwrap(),
+                    base64url(b"forged")
+                )],
+                "Bearer error=\"invalid_token\"",
+                "signature",
+            ),
+        ];
+        for (index, (app, values, challenge, failure)) in cases.into_iter().enumerate() {
+            let request_id = format!("jwt-refused-{index}");
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            let request = with_authorization("/rs", &values, &request_id);
+            let (status, headers, body) = send(app.clone(), request).await;
+
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{failure}");
+            assert!(body.is_empty(), "{failure}");
+            assert_eq!(request_ids(&headers), [request_id.as_str()]);
+            assert_eq!(headers.get_all(header::WWW_AUTHENTICATE).iter().count(), 1);
+            assert_eq!(
+                headers.get(header::WWW_AUTHENTICATE).unwrap(),
+                challenge,
+                "{failure}"
+            );
+            assert_one_warning(
+                &request_id,
+                &[
+                    r#""http.status_code":401"#,
+                    r#""gateway.auth_status":"failed""#,
+                    &format!(r#""gateway.auth_failure":"{failure}""#),
+                ],
+            );
+            let line = &captured_logs().lines_for(&request_id)[0];
+            for value in values {
+                for part in value
+                    .split(['.', ' '])
+                    .filter(|part| part.len() > "Bearer".len())
+                {
+                    assert!(!line.contains(part), "{part} is in {line}");
+                }
+                assert!(!line.contains("abc"), "{line}");
+            }
+            assert!(!line.contains("eyJ"), "{line}");
+        }
+    }
+
+    const CORS_ANSWER: &str = "HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\naccess-control-allow-credentials: true\r\naccess-control-max-age: 1\r\nvary: accept-encoding\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const APP: &str = "https://app.example";
+
+    fn cors_gateway(mock: &Mock) -> Router {
+        let cors = r#""cors": { "allow_origins": ["https://app.example"], "allow_methods": ["GET", "POST"],
+                      "allow_headers": ["authorization", "content-type"], "expose_headers": ["x-total"],
+                      "allow_credentials": true, "max_age_s": 600 }"#;
+        gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/cors", "methods": ["GET"],
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }}, {cors} }},
+               {{ "base": "http://127.0.0.1:1", "path": "/cors-dead", {cors} }},
+               {{ "base": "{url}", "path": "/plain-cors",
+                  "cors": {{ "allow_origins": ["https://app.example"], "allow_methods": ["GET"] }} }},
+               {{ "base": "{url}", "path": "/any",
+                  "cors": {{ "allow_origins": ["*"], "allow_methods": ["GET"] }} }},
+               {{ "base": "{url}", "path": "/none" }}"#,
+            url = mock.url()
+        ))
+    }
+
+    fn cors_request(
+        method: &str,
+        uri: &str,
+        peer: &str,
+        headers: &[(&str, &str)],
+    ) -> Request<Body> {
+        let mut request = from_peer(method, uri, peer);
+        for (name, value) in headers {
+            request.headers_mut().append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        request
+    }
+
+    fn header_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn varies_on_origin(headers: &HeaderMap) -> bool {
+        header_values(headers, "vary")
+            .iter()
+            .any(|value| value.split(',').any(|part| part.trim() == "origin"))
+    }
+
+    #[tokio::test]
+    async fn test_cors_preflight_is_answered_by_the_gateway_before_every_check() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+        let preflight = |origin: &str| {
+            cors_request(
+                "OPTIONS",
+                "/cors",
+                "192.0.2.1",
+                &[
+                    ("origin", origin),
+                    ("access-control-request-method", "POST"),
+                ],
+            )
+        };
+
+        for _ in 0..3 {
+            let (status, headers, body) = send(app.clone(), preflight(APP)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.is_empty());
+            assert_eq!(request_ids(&headers).len(), 1);
+            assert_eq!(
+                header_values(&headers, "access-control-allow-origin"),
+                [APP]
+            );
+            assert_eq!(
+                header_values(&headers, "access-control-allow-methods"),
+                ["GET,POST"]
+            );
+            assert_eq!(
+                header_values(&headers, "access-control-allow-headers"),
+                ["authorization,content-type"]
+            );
+            assert_eq!(header_values(&headers, "access-control-max-age"), ["600"]);
+            assert_eq!(
+                header_values(&headers, "access-control-allow-credentials"),
+                ["true"]
+            );
+            assert!(varies_on_origin(&headers), "{headers:?}");
+        }
+        for origin in [
+            "https://evil.example",
+            "https://app.example.evil.example",
+            "http://app.example",
+        ] {
+            let (status, headers, _) = send(app.clone(), preflight(origin)).await;
+            assert_eq!(status, StatusCode::OK, "{origin}");
+            assert!(
+                !headers.contains_key("access-control-allow-origin"),
+                "{origin}"
+            );
+        }
+        let (status, _, _) = send(
+            app.clone(),
+            cors_request("OPTIONS", "/cors", "192.0.2.1", &[]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mock.hits(), 0);
+
+        let (status, _, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.1",
+                &[("origin", APP), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mock.hits(), 1);
+
+        let missing = cors_request("OPTIONS", "/nowhere", "192.0.2.1", &[("origin", APP)]);
+        let (status, headers, _) = send(app, missing).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            !headers
+                .keys()
+                .any(|name| name.as_str().starts_with("access-control-"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cors_headers_reach_every_answer_of_the_endpoint() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+        let origin = [("origin", APP)];
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.2",
+                &[("origin", APP), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert_eq!(
+            header_values(&headers, "access-control-expose-headers"),
+            ["x-total"]
+        );
+        assert_eq!(
+            header_values(&headers, "access-control-allow-credentials"),
+            ["true"]
+        );
+        assert!(varies_on_origin(&headers), "{headers:?}");
+        assert!(
+            header_values(&headers, "vary")
+                .iter()
+                .any(|value| value.contains("accept-encoding")),
+            "{headers:?}"
+        );
+        assert!(!headers.contains_key("access-control-max-age"));
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request("GET", "/cors", "192.0.2.3", &origin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.2",
+                &[("origin", APP), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert!(headers.contains_key(header::RETRY_AFTER));
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request("POST", "/cors", "192.0.2.4", &origin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert!(headers.contains_key(header::ALLOW));
+
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request("GET", "/cors-dead", "192.0.2.5", &origin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+
+        let hits = mock.hits();
+        let (status, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/plain-cors",
+                "192.0.2.6",
+                &[("origin", "https://evil.example")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mock.hits(), hits + 1);
+        assert!(!headers.contains_key("access-control-allow-origin"));
+        let (status, headers, _) =
+            send(app, cors_request("GET", "/plain-cors", "192.0.2.6", &[])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("access-control-allow-origin"));
+    }
+
+    #[tokio::test]
+    async fn test_upstream_cors_headers_are_replaced_by_the_gateway() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+
+        let (_, headers, _) = send(
+            app.clone(),
+            cors_request(
+                "GET",
+                "/plain-cors",
+                "192.0.2.7",
+                &[("origin", "https://evil.example")],
+            ),
+        )
+        .await;
+        assert!(
+            !headers.contains_key("access-control-allow-origin"),
+            "{headers:?}"
+        );
+        assert!(
+            !headers.contains_key("access-control-allow-credentials"),
+            "{headers:?}"
+        );
+        assert!(
+            !headers.contains_key("access-control-max-age"),
+            "{headers:?}"
+        );
+
+        let (_, headers, _) = send(
+            app.clone(),
+            cors_request("GET", "/plain-cors", "192.0.2.7", &[("origin", APP)]),
+        )
+        .await;
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            [APP]
+        );
+        assert!(!headers.contains_key("access-control-allow-credentials"));
+
+        let (_, headers, _) = send(
+            app,
+            cors_request(
+                "GET",
+                "/cors",
+                "192.0.2.8",
+                &[("origin", "https://evil.example"), ("x-key", "open")],
+            ),
+        )
+        .await;
+        assert!(
+            !headers.contains_key("access-control-allow-origin"),
+            "{headers:?}"
+        );
+        assert_eq!(
+            header_values(&headers, "access-control-allow-credentials"),
+            ["true"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cors_with_any_origin_answers_star() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+        let origin = ("origin", "https://anything.example");
+
+        for request in [
+            cors_request(
+                "OPTIONS",
+                "/any",
+                "192.0.2.9",
+                &[origin, ("access-control-request-method", "GET")],
+            ),
+            cors_request("GET", "/any", "192.0.2.9", &[origin]),
+        ] {
+            let (status, headers, _) = send(app.clone(), request).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                header_values(&headers, "access-control-allow-origin"),
+                ["*"]
+            );
+        }
+        assert_eq!(mock.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_without_cors_proxies_options_and_upstream_cors_headers() {
+        let mock = spawn_mock_answering(ANSWERING, CORS_ANSWER).await;
+        let app = cors_gateway(&mock);
+
+        let (status, headers, body) = send(
+            app,
+            cors_request("OPTIONS", "/none", "192.0.2.10", &[("origin", APP)]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok");
+        assert_eq!(mock.hits(), 1);
+        assert_eq!(
+            header_values(&headers, "access-control-allow-origin"),
+            ["*"]
+        );
+        assert!(mock.heads.lock().unwrap()[0].starts_with("OPTIONS /none HTTP/1.1"));
+    }
+
+    async fn serve_tls_gateway(app: Router, handshake_timeout: Duration) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let Ok(acceptor) = tls::acceptor(&fixture("tls-cert.pem"), &fixture("tls-key.pem")) else {
+            panic!("the TLS fixtures must load");
+        };
+        tokio::spawn(async move {
+            axum::serve(
+                tls::TlsListener::new(listener, acceptor, handshake_timeout),
+                app.into_make_service_with_connect_info::<Peer>(),
+            )
+            .await
+            .unwrap()
+        });
+        addr
+    }
+
+    fn trusting_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
+        let cert = std::fs::read(fixture("tls-cert.pem")).unwrap();
+        builder
+            .tls_certs_only([reqwest::Certificate::from_pem(&cert).unwrap()])
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_tls_listener_serves_http2_and_http1_to_a_trusting_client() {
+        let gateway = serve_tls_gateway(
+            gateway_to(spawn_echo_upstream().await),
+            tls::HANDSHAKE_TIMEOUT,
+        )
+        .await;
+        let url = format!("https://localhost:{}/healthz", gateway.port());
+        let resolve = |builder: reqwest::ClientBuilder| builder.resolve("localhost", gateway);
+
+        let response = trusting_client(resolve(upstream_client(1000)))
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("x-request-id"));
+        assert_eq!(response.text().await.unwrap(), "ok");
+
+        let response = trusting_client(resolve(upstream_client(1000)).http1_only())
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_11);
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let refused = resolve(upstream_client(1000))
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn test_x_forwarded_proto_follows_the_connection() {
+        let upstream = spawn_echo_upstream().await;
+        let tls_gateway = serve_tls_gateway(gateway_to(upstream), tls::HANDSHAKE_TIMEOUT).await;
+        let plain_gateway = serve_gateway(gateway_to(upstream)).await;
+        let client = trusting_client(upstream_client(1000));
+
+        for sent in [None, Some("http"), Some("https")] {
+            let mut request = client.get(format!("https://127.0.0.1:{}/up", tls_gateway.port()));
+            if let Some(sent) = sent {
+                request = request.header("x-forwarded-proto", sent);
+            }
+            let upstream_saw = request.send().await.unwrap().text().await.unwrap();
+            assert!(
+                upstream_saw.contains("x-forwarded-proto: https\n"),
+                "{upstream_saw}"
+            );
+            assert!(
+                upstream_saw.contains("x-forwarded-for: 127.0.0.1\n"),
+                "{upstream_saw}"
+            );
+            assert_eq!(upstream_saw.matches("x-forwarded-proto").count(), 1);
+
+            let mut request = "GET /up HTTP/1.1\r\nHost: g\r\nConnection: close\r\n".to_string();
+            if let Some(sent) = sent {
+                request.push_str(&format!("x-forwarded-proto: {sent}\r\n"));
+            }
+            request.push_str("\r\n");
+            let response = raw_bytes_within(plain_gateway, request.as_bytes()).await;
+            assert!(response.contains("x-forwarded-proto: http\n"), "{response}");
+            assert_eq!(response.matches("x-forwarded-proto").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_stalled_handshake_is_closed_and_blocks_nobody() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gateway = serve_tls_gateway(
+            gateway_to(spawn_echo_upstream().await),
+            Duration::from_millis(300),
+        )
+        .await;
+        let client = trusting_client(upstream_client(1000));
+        let url = format!("https://127.0.0.1:{}/healthz", gateway.port());
+
+        let started = Instant::now();
+        let mut stalled = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(1), client.get(&url).send())
+            .await
+            .expect("a TLS request waited for the stalled handshake")
+            .unwrap();
+        assert_eq!(answered.status(), StatusCode::OK);
+        let mut buffer = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut buffer))
+            .await
+            .expect("the stalled connection was not closed");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        let closed_after = started.elapsed();
+        assert!(
+            closed_after >= Duration::from_millis(300),
+            "{closed_after:?}"
+        );
+        assert!(closed_after < Duration::from_secs(2), "{closed_after:?}");
+
+        let mut plain = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: g\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), plain.read_to_end(&mut response))
+            .await
+            .expect("the plain connection was not closed");
+        assert!(!response.starts_with(b"HTTP/"), "{response:?}");
+
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_every_check_behaves_the_same_over_tls() {
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/locked",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "http://{upstream}", "path": "/limited",
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }} }}"#
+        ));
+        let gateway = serve_tls_gateway(app, tls::HANDSHAKE_TIMEOUT).await;
+        let client = trusting_client(upstream_client(1000));
+        let url = |path: &str| format!("https://127.0.0.1:{}{path}", gateway.port());
+
+        let response = client.get(url("/locked")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key("x-request-id"));
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(client.get(url("/limited")).send().await.unwrap().status());
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
+
+        let over = format!("/{}", "a".repeat(8192));
+        let response = client.get(url(&over)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::URI_TOO_LONG);
+    }
+
+    #[tokio::test]
+    async fn test_a_backslash_in_the_path_is_refused() {
+        let mock = spawn_mock(ANSWERING).await;
+        let gateway = serve_gateway(admin_gateway(&mock, "/", "")).await;
+
+        for path in [
+            "/api\\admin/x",
+            "/api%5cadmin/x",
+            "/api%5Cadmin/x",
+            "/open/a\\b",
+            "/open/a%5cb",
+        ] {
+            let response = raw_bytes_within(
+                gateway,
+                format!("GET {path} HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 400"), "{path}: {response}");
+            assert!(response.contains("x-request-id: "), "{path}: {response}");
+        }
+        assert_eq!(mock.hits(), 0, "{:?}", mock.heads.lock().unwrap());
+    }
+
+    fn escaped_gateway(mock: &Mock) -> Router {
+        gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/api" }},
+               {{ "base": "{url}", "path": "/api/v1:admin",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "{url}", "path": "/api/a%2Ab",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "{url}", "path": "/api/caf%C3%A9",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#,
+            url = mock.url()
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_every_spelling_of_a_guarded_path_needs_its_auth() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = escaped_gateway(&mock);
+        let spellings = [
+            "/api/v1:admin/x",
+            "/api/v1%3Aadmin/x",
+            "/api/v1%3aadmin/x",
+            "/api/%76%31%3a%61dmin/x",
+            "/api/v1:admin;p=1/x",
+            "/api//v1%3Aadmin//x",
+            "/api/v1:admin%2fx",
+            "/api/a*b/x",
+            "/api/a%2ab/x",
+            "/api/a%2Ab/x",
+            "/api/%61%2a%62",
+            "/api/caf%c3%a9/x",
+            "/api/caf%C3%A9/x",
+            "/api/caf%C3%a9",
+            "/api/%63af%c3%a9;x/y",
+        ];
+        for uri in spellings {
+            let (status, _, _) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        assert_eq!(mock.hits(), 0);
+
+        for uri in spellings {
+            let (status, _, _) = send(app.clone(), with_key(uri, &[b"open"])).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                last_head(&mock).starts_with(&format!("GET {uri} HTTP/1.1\r\n")),
+                "{uri}: {}",
+                last_head(&mock)
+            );
+        }
+
+        for uri in [
+            "/api/v1:adminx",
+            "/api/a%2Abc",
+            "/api/%2561dmin",
+            "/api/caf",
+        ] {
+            let (status, _, _) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_raw_non_ascii_bytes_match_their_escaped_endpoint() {
+        let mock = spawn_mock(ANSWERING).await;
+        let gateway = serve_gateway(escaped_gateway(&mock)).await;
+        let request = |key: &str| {
+            let mut request = b"GET /api/caf\xc3\xa9/x HTTP/1.1\r\nHost: g\r\n".to_vec();
+            request.extend_from_slice(key.as_bytes());
+            request.extend_from_slice(b"Connection: close\r\n\r\n");
+            request
+        };
+
+        let response = raw_bytes_within(gateway, &request("")).await;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        assert_eq!(mock.hits(), 0);
+
+        let response = raw_bytes_within(gateway, &request("x-key: open\r\n")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            last_head(&mock).starts_with("GET /api/caf%C3%A9/x HTTP/1.1\r\n"),
+            "{}",
+            last_head(&mock)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_stripped_path_cannot_change_the_upstream_address() {
+        let chosen = spawn_mock(ANSWERING).await;
+        let other = spawn_mock(ANSWERING).await;
+        let attacks = [
+            format!("@{}/pwn", other.addr),
+            format!("@{}", other.addr),
+            format!("user@{}/pwn", other.addr),
+            format!("/{}/x", other.addr),
+            format!("%40{}/x", other.addr),
+        ];
+        for base in [
+            chosen.url(),
+            format!("{}/", chosen.url()),
+            format!("{}/base", chosen.url()),
+        ] {
+            for endpoint_path in ["/s/", "/"] {
+                let app = gateway_with(&format!(
+                    r#"{{ "base": "{base}", "path": "{endpoint_path}", "strip_prefix": true }}"#
+                ));
+                for attack in &attacks {
+                    let uri = format!("{endpoint_path}{attack}");
+                    let (status, _, _) = send(app.clone(), with_method("GET", &uri)).await;
+                    assert_eq!(status, StatusCode::OK, "{base} {uri}");
+                    let head = last_head(&chosen);
+                    let target = head.lines().next().unwrap_or_default().to_string();
+                    assert!(target.starts_with("GET /"), "{base} {uri}: {head}");
+                }
+                let (status, _, _) = send(
+                    app.clone(),
+                    with_method("GET", &format!("{endpoint_path}\\{}/x", other.addr)),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{base} {endpoint_path}");
+            }
+        }
+        assert_eq!(other.hits(), 0);
+    }
+
+    #[test]
+    fn test_upstream_url_joins_a_stripped_path_with_a_slash() {
+        let config = parse_config_from_str(
+            r#"{ "endpoints": [{ "base": "http://up", "path": "/s/", "strip_prefix": true }] }"#,
+        )
+        .unwrap();
+        let endpoint = &config.endpoints[0];
+
+        assert_eq!(
+            upstream_url("http://up", endpoint, "/s/@evil:1/pwn", "").as_deref(),
+            Some("http://up/@evil:1/pwn")
+        );
+        assert_eq!(
+            upstream_url("http://up/api", endpoint, "/s/x", "q=1").as_deref(),
+            Some("http://up/api/x?q=1")
+        );
+        assert_eq!(
+            upstream_url("http://up/api", endpoint, "/s/", "").as_deref(),
+            Some("http://up/api")
+        );
+        assert_eq!(upstream_url("http://[::1", endpoint, "/s/x", ""), None);
     }
 
     #[tokio::test]
