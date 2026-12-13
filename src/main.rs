@@ -73,6 +73,28 @@ struct Route {
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
     limiter: Option<RateLimiter>,
+    targets: TargetSet,
+}
+
+struct TargetSet {
+    count: usize,
+    last: Mutex<Option<usize>>,
+}
+
+impl TargetSet {
+    fn new(count: usize) -> Self {
+        Self {
+            count,
+            last: Mutex::new(None),
+        }
+    }
+
+    fn pick(&self) -> usize {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let next = last.map_or(0, |last| (last + 1) % self.count);
+        *last = Some(next);
+        next
+    }
 }
 
 struct RateLimiter {
@@ -434,6 +456,7 @@ fn app_router(config: Config) -> Result<Router, String> {
             client,
             limit,
             limiter,
+            targets: TargetSet::new(endpoint.targets().len()),
         });
     }
     let global_limit = config
@@ -522,7 +545,7 @@ fn set_forwarded_headers(
     }
 }
 
-fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
+fn upstream_url(target: &str, endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
     let path = if endpoint.strip_prefix {
         path.strip_prefix(&endpoint.path).unwrap_or(path)
     } else {
@@ -530,9 +553,9 @@ fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String 
     };
 
     if query.is_empty() {
-        format!("{}{}", endpoint.base, path)
+        format!("{target}{path}")
     } else {
-        format!("{}{}?{}", endpoint.base, path, query)
+        format!("{target}{path}?{query}")
     }
 }
 
@@ -696,7 +719,8 @@ async fn proxy_handler(
         return Err(reject_too_large());
     }
 
-    let downstream_url = upstream_url(endpoint, &path, &query);
+    let target = &endpoint.targets()[route.targets.pick()];
+    let downstream_url = upstream_url(target, endpoint, &path, &query);
 
     let request_id = req.headers().get(&REQUEST_ID).cloned();
     let forwarded_host = req.headers().get(header::HOST).cloned().or_else(|| {
@@ -1167,14 +1191,17 @@ mod tests {
         let kept = &config.endpoints[1];
 
         assert_eq!(
-            upstream_url(stripped, "/secure-users", ""),
+            upstream_url("http://up/users", stripped, "/secure-users", ""),
             "http://up/users"
         );
         assert_eq!(
-            upstream_url(stripped, "/secure-users/1", "a=b"),
+            upstream_url("http://up/users", stripped, "/secure-users/1", "a=b"),
             "http://up/users/1?a=b"
         );
-        assert_eq!(upstream_url(kept, "/todos/1", ""), "http://up/todos/1");
+        assert_eq!(
+            upstream_url("http://up", kept, "/todos/1", ""),
+            "http://up/todos/1"
+        );
     }
 
     #[test]
@@ -1185,7 +1212,8 @@ mod tests {
             { "base": "http://c", "path": "/todos" }
         ] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
-        let matched = |path| match_endpoint(&config.endpoints, path).map(|(_, e)| e.base.as_str());
+        let matched =
+            |path| match_endpoint(&config.endpoints, path).and_then(|(_, e)| e.base.as_deref());
 
         assert_eq!(matched("/todos"), Some("http://c"));
         assert_eq!(matched("/todos/1"), Some("http://c"));
@@ -2588,6 +2616,190 @@ mod tests {
         let (status, _, _) = send(app, request).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    const CLOSING: u8 = 0;
+    const ANSWERING: u8 = 1;
+    const SILENT: u8 = 2;
+    const OK_CLOSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    #[derive(Clone)]
+    struct Mock {
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+        mode: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl Mock {
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn spawn_mock(mode: u8) -> Mock {
+        spawn_mock_answering(mode, OK_CLOSE).await
+    }
+
+    async fn spawn_mock_answering(mode: u8, answer: &'static str) -> Mock {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock = Mock {
+            addr: listener.local_addr().unwrap(),
+            hits: Arc::default(),
+            mode: Arc::new(std::sync::atomic::AtomicU8::new(mode)),
+        };
+        let (hits, mode) = (mock.hits.clone(), mock.mode.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (hits, mode) = (hits.clone(), mode.clone());
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 1024];
+                    if mode.load(Ordering::SeqCst) == SILENT {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+                        return;
+                    }
+                    let mut seen = Vec::new();
+                    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                            _ => return,
+                        }
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if mode.load(Ordering::SeqCst) == ANSWERING {
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        });
+        mock
+    }
+
+    async fn spawn_uri_upstream() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(|uri: axum::http::Uri| async move { uri.to_string() });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    fn get_with_id(uri: &str, request_id: &str) -> Request<Body> {
+        get_with_request_id(uri, request_id.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn test_targets_take_turns_and_the_log_names_the_target() {
+        let mocks = [
+            spawn_mock(ANSWERING).await,
+            spawn_mock(ANSWERING).await,
+            spawn_mock(ANSWERING).await,
+        ];
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/turns", "targets": ["{}", "{}", "{}"] }}"#,
+            mocks[0].url(),
+            mocks[1].url(),
+            mocks[2].url()
+        ));
+
+        for round in 0..6 {
+            let request_id = format!("turns-{round}");
+            let (status, _, _) = send(app.clone(), get_with_id("/turns", &request_id)).await;
+
+            assert_eq!(status, StatusCode::OK);
+            let hits: Vec<usize> = mocks.iter().map(Mock::hits).collect();
+            let expected: Vec<usize> = (0..3).map(|target| (round + 3 - target) / 3).collect();
+            assert_eq!(hits, expected, "after request {round}");
+            let lines = captured_logs().lines_for(&request_id);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let url = format!("{}/turns", mocks[round % 3].url());
+            assert!(
+                lines[0].contains(&format!(r#""gateway.upstream_url":"{url}""#)),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rotation_is_per_endpoint() {
+        let (a, b) = (spawn_mock(ANSWERING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/x", "targets": ["{a}", "{b}"] }},
+               {{ "path": "/y", "targets": ["{a}", "{b}"] }}"#,
+            a = a.url(),
+            b = b.url()
+        ));
+
+        assert_eq!(
+            send(app.clone(), with_method("GET", "/x")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!((a.hits(), b.hits()), (1, 0));
+        assert_eq!(send(app, with_method("GET", "/y")).await.0, StatusCode::OK);
+        assert_eq!((a.hits(), b.hits()), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn test_each_target_builds_the_url_like_base() {
+        let (a, b) = (spawn_uri_upstream().await, spawn_uri_upstream().await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/users", "strip_prefix": true,
+                  "targets": ["http://{a}", "http://{b}/api"] }}"#
+        ));
+
+        let (_, _, first) = send(app.clone(), with_method("GET", "/users/1?a=b")).await;
+        let (status, _, second) = send(app, with_method("GET", "/users/1?a=b")).await;
+
+        assert_eq!(first, "/1?a=b");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second, "/api/1?a=b");
+    }
+
+    #[tokio::test]
+    async fn test_base_is_a_list_of_one_target() {
+        let a = spawn_mock(ANSWERING).await;
+        let app = gateway_with(&format!(r#"{{ "path": "/one", "base": "{}" }}"#, a.url()));
+
+        for _ in 0..10 {
+            assert_eq!(
+                send(app.clone(), with_method("GET", "/one")).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(a.hits(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_without_a_breaker_a_failing_target_keeps_its_turn() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/keep", "targets": ["{}", "{}"] }}"#,
+            a.url(),
+            b.url()
+        ));
+
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            statuses.push(send(app.clone(), with_method("GET", "/keep")).await.0);
+        }
+
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::BAD_GATEWAY,
+                StatusCode::OK,
+                StatusCode::BAD_GATEWAY,
+                StatusCode::OK
+            ]
+        );
+        assert_eq!((a.hits(), b.hits()), (2, 2));
     }
 
     #[tokio::test]

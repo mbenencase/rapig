@@ -150,7 +150,7 @@ fn test_config_with_a_missing_field_exits_with_one_error_line() {
     let dir = work_dir("incomplete-config");
     fs::write(
         dir.join("config.json"),
-        "{\n  \"endpoints\": [\n    { \"path\": \"/todos\" }\n  ]\n}\n",
+        "{\n  \"endpoints\": [\n    { \"base\": \"http://host\" }\n  ]\n}\n",
     )
     .unwrap();
 
@@ -159,8 +159,69 @@ fn test_config_with_a_missing_field_exits_with_one_error_line() {
     assert_eq!(code, Some(1), "{output}");
     assert_one_error_line(
         &output,
-        &["./config.json", "missing field `base`", "line 3 column"],
+        &["./config.json", "missing field `path`", "line 3 column"],
     );
+}
+
+#[test]
+fn test_endpoint_without_exactly_one_upstream_form_exits_with_one_error_line() {
+    let dir = work_dir("base-or-targets");
+    let cases = [
+        (r#"{ "path": "/a" }"#, "endpoints[0]"),
+        (
+            r#"{ "path": "/a", "base": "http://a" },
+               { "path": "/b", "base": "http://a", "targets": ["http://b"] }"#,
+            "endpoints[1]",
+        ),
+    ];
+
+    for (endpoints, named) in cases {
+        fs::write(
+            dir.join("config.json"),
+            format!(r#"{{ "endpoints": [{endpoints}] }}"#),
+        )
+        .unwrap();
+
+        let (code, output) = run_gateway(&dir, &[], &[]);
+
+        assert_eq!(code, Some(1), "{output}");
+        assert_one_error_line(
+            &output,
+            &[
+                "./config.json",
+                &format!("{named} must hold exactly one of `base` and `targets`"),
+            ],
+        );
+        assert!(!output.contains("missing field `base`"), "{output}");
+    }
+}
+
+#[test]
+fn test_bad_targets_exit_with_one_error_line_without_the_url() {
+    let dir = work_dir("bad-targets");
+    fs::write(
+        dir.join("config.json"),
+        r#"{ "endpoints": [
+            { "path": "/a", "targets": [] },
+            { "path": "/b", "targets": ["http://user:hunter2@host?x=1", "ftp://hunter3"] },
+            { "path": "/c", "targets": ["http://hunter4", "http://hunter4"] }
+        ] }"#,
+    )
+    .unwrap();
+
+    let (code, output) = run_gateway(&dir, &[], &[]);
+
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &[
+            "endpoints[0].targets must not be empty",
+            "endpoints[1].targets[0] must not hold a query string",
+            "endpoints[1].targets[1] must use the http or https scheme",
+            "endpoints[2].targets[0] and endpoints[2].targets[1] are the same",
+        ],
+    );
+    assert!(!output.contains("hunter"), "{output}");
 }
 
 #[test]

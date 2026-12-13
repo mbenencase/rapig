@@ -60,7 +60,7 @@ The config file is a JSON document. This example uses every field:
     "max_concurrent_requests": 1000,
     "endpoints": [
         {
-            "base": "https://jsonplaceholder.typicode.com",
+            "targets": ["http://todos-1:8000", "http://todos-2:8000"],
             "path": "/todos",
             "methods": ["GET", "HEAD"]
         },
@@ -99,9 +99,10 @@ Endpoint fields:
 
 | Field | Type | Required | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `base` | string | yes | none | The upstream URL the request is forwarded to. It must be an absolute `http` or `https` URL with a host and without a query string or a fragment. The request path is appended to it. |
+| `base` | string | yes, unless `targets` is present | none | The upstream URL the request is forwarded to. It must be an absolute `http` or `https` URL with a host and without a query string or a fragment. The request path is appended to it. `base` is the short form of `targets` with one URL. |
+| `targets` | list of strings | yes, unless `base` is present | none | Several upstream URLs that serve the same requests, such as copies of one service. Each one follows the rules of `base`, the list cannot be empty and no string may appear twice. The gateway sends each request to one of them, in turn: see [Targets](#targets). An endpoint holds exactly one of `base` and `targets`. |
 | `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, two endpoints cannot hold the same `path`, and it cannot be `/healthz` or `/readyz`, which the gateway keeps for itself. |
-| `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base`. |
+| `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base` or to the target. |
 | `methods` | list of strings | no | every method is forwarded | The HTTP methods this endpoint accepts. Each value is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` or `CONNECT` in upper case, the list cannot be empty and no value may appear twice. A request with any other method gets `405` with an `Allow` header and does not reach the upstream. The method is checked before `auth`. |
 | `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. |
 | `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. |
@@ -115,7 +116,11 @@ Endpoint fields:
 | `rate_limit.requests` | integer from `1` to `1000000` | yes, inside `rate_limit` | none | The number of requests a client may make in `per_seconds` seconds, and the largest burst it may send at once. |
 | `rate_limit.per_seconds` | integer from `1` to `86400` | yes, inside `rate_limit` | none | The number of seconds in which a client's allowance of `requests` refills. |
 
-The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a `path` of `/healthz` or `/readyz`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests` or `rate_limit` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+The config is checked at startup. An unknown field, an endpoint without exactly one of `base` and `targets`, a `base` or a target that is not a usable URL, an empty `targets` list or one that holds a URL twice, a `path` without a leading `/`, a duplicate `path`, a `path` of `/healthz` or `/readyz`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests` or `rate_limit` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base`, of a target or of `auth.expected_value`: a target is named by its position, such as `endpoints[0].targets[1]`.
+
+### Targets
+
+An endpoint with `targets` spreads its requests over them in turn, round robin. Each endpoint remembers the target it used last, and the next request goes to the target after it in the order of the list, wrapping around to the first. The first request goes to the first target. Each endpoint keeps its own turn, also when two endpoints list the same URLs. The targets of an endpoint share its `timeouts`, and the URL of each request is built from its target as it is from `base`, so the log field `gateway.upstream_url` names the target that was called.
 
 ### Timeouts
 
@@ -142,6 +147,8 @@ The config is now strict. A config that holds `port` or any other field the gate
 Every endpoint now has a timeout. An endpoint that names no `timeouts` waits `5000` ms to connect, `30000` ms for the response headers and `60000` ms for the whole response. An endpoint that streams a response for longer than a minute must raise `total_ms`. An endpoint that takes uploads longer than 30 s must raise both `response_ms` and `total_ms`. A proxy in front of the gateway must speak HTTP/1.1 to it, so its clients can see a body cut by `total_ms`.
 
 The gateway now answers `/healthz` and `/readyz` itself. An upstream route at `/healthz` or `/readyz` behind an endpoint such as `/` is no longer reachable through the gateway, and a config with an endpoint whose `path` is exactly `/healthz` or `/readyz` no longer loads.
+
+An endpoint may now name several upstream URLs with `targets` instead of `base`. An endpoint that holds neither is now reported as ``endpoints[<index>] must hold exactly one of `base` and `targets` `` instead of ``missing field `base` ``, and an endpoint that holds both no longer loads.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 

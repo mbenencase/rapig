@@ -10,7 +10,8 @@ pub struct AuthConfig {
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
-    pub base: String,
+    pub base: Option<String>,
+    pub targets: Option<Vec<String>>,
     pub path: String,
 
     #[serde(default)]
@@ -26,6 +27,16 @@ pub struct Endpoint {
     pub max_concurrent_requests: Option<usize>,
 
     pub rate_limit: Option<RateLimit>,
+}
+
+impl Endpoint {
+    pub fn targets(&self) -> &[String] {
+        match (&self.targets, &self.base) {
+            (Some(targets), _) => targets,
+            (None, Some(base)) => std::slice::from_ref(base),
+            (None, None) => &[],
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -114,6 +125,24 @@ fn base_problem(base: &str) -> Option<String> {
     }
 }
 
+fn targets_problems(index: usize, targets: &[String]) -> Vec<String> {
+    if targets.is_empty() {
+        return vec![format!("endpoints[{index}].targets must not be empty")];
+    }
+    let mut problems = Vec::new();
+    for (position, target) in targets.iter().enumerate() {
+        if let Some(cause) = base_problem(target) {
+            problems.push(format!("endpoints[{index}].targets[{position}] {cause}"));
+        }
+        if let Some(earlier) = targets[..position].iter().position(|t| t == target) {
+            problems.push(format!(
+                "endpoints[{index}].targets[{earlier}] and endpoints[{index}].targets[{position}] are the same"
+            ));
+        }
+    }
+    problems
+}
+
 fn methods_problem(methods: &[String]) -> Option<String> {
     if methods.is_empty() {
         Some("must not be empty".to_string())
@@ -132,8 +161,16 @@ fn validate(config: &Config) -> Result<(), String> {
         problems.push(format!("max_concurrent_requests {cause}"));
     }
     for (index, endpoint) in config.endpoints.iter().enumerate() {
-        if let Some(cause) = base_problem(&endpoint.base) {
-            problems.push(format!("endpoints[{index}].base {cause}"));
+        match (&endpoint.base, &endpoint.targets) {
+            (Some(base), None) => {
+                if let Some(cause) = base_problem(base) {
+                    problems.push(format!("endpoints[{index}].base {cause}"));
+                }
+            }
+            (None, Some(targets)) => problems.extend(targets_problems(index, targets)),
+            _ => problems.push(format!(
+                "endpoints[{index}] must hold exactly one of `base` and `targets`"
+            )),
         }
         if !endpoint.path.starts_with('/') {
             problems.push(format!("endpoints[{index}].path must start with `/`"));
@@ -225,7 +262,10 @@ mod tests {
         let config = parse_config_from_str(raw_json).expect("Failed to parse a valid JSON");
 
         assert_eq!(config.endpoints.len(), 2);
-        assert_eq!(config.endpoints[0].base, "http://localhost:8000");
+        assert_eq!(
+            config.endpoints[0].base.as_deref(),
+            Some("http://localhost:8000")
+        );
         assert_eq!(config.endpoints[0].path, "/api/v1/users");
         assert_eq!(config.max_body_bytes, 10 * 1024 * 1024);
     }
@@ -332,7 +372,7 @@ mod tests {
         for base in accepted {
             let raw = format!(r#"{{ "endpoints": [{{ "base": "{base}", "path": "/a" }}] }}"#);
             let config = parse_config_from_str(&raw).unwrap_or_else(|e| panic!("{base}: {e}"));
-            assert_eq!(config.endpoints[0].base, base);
+            assert_eq!(config.endpoints[0].base.as_deref(), Some(base));
         }
     }
 
@@ -517,6 +557,7 @@ mod tests {
             "endpoints",
             "max_body_bytes",
             "base",
+            "targets",
             "path",
             "strip_prefix",
             "methods",
@@ -534,6 +575,14 @@ mod tests {
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
+        assert_eq!(
+            config.endpoints[0].targets(),
+            ["http://todos-1:8000", "http://todos-2:8000"]
+        );
+        assert_eq!(
+            config.endpoints[1].targets(),
+            ["https://jsonplaceholder.typicode.com/users"]
+        );
         assert_eq!(config.max_body_bytes, 1048576);
         assert_eq!(config.max_concurrent_requests, Some(1000));
         assert_eq!(config.endpoints[1].max_concurrent_requests, Some(100));
@@ -761,6 +810,73 @@ mod tests {
         for (row, (check, status)) in rows[2..].iter().zip(checks) {
             assert!(row.contains(&format!("| {check} | `{status}` |")), "{row}");
         }
+    }
+
+    #[test]
+    fn test_endpoint_holds_exactly_one_of_base_and_targets() {
+        let problems = problems_of(r#"{ "path": "/a" }"#);
+        assert_eq!(
+            problems,
+            "endpoints[0] must hold exactly one of `base` and `targets`"
+        );
+        assert!(!problems.contains("missing field"), "{problems}");
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a" },
+               { "path": "/b", "base": "http://a", "targets": ["http://b"] }"#,
+        );
+        assert_eq!(
+            problems,
+            "endpoints[1] must hold exactly one of `base` and `targets`"
+        );
+
+        let raw = "{ \"endpoints\": [\n{ \"base\": \"http://a\" }\n] }";
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("missing field `path`"), "{error}");
+        assert!(error.contains("line 2 column"), "{error}");
+    }
+
+    #[test]
+    fn test_targets_must_be_distinct_usable_urls() {
+        let cases = [
+            (r#"[]"#, "endpoints[0].targets must not be empty"),
+            (
+                r#"["http://a", "ftp://b"]"#,
+                "endpoints[0].targets[1] must use the http or https scheme",
+            ),
+            (
+                r#"["http://a", "http://a"]"#,
+                "endpoints[0].targets[0] and endpoints[0].targets[1] are the same",
+            ),
+            (
+                r#"["http://user:hunter2@host?x=1"]"#,
+                "endpoints[0].targets[0] must not hold a query string",
+            ),
+        ];
+        for (targets, problem) in cases {
+            let problems = problems_of(&format!(r#"{{ "path": "/a", "targets": {targets} }}"#));
+            assert_eq!(problems, problem, "{targets}");
+            assert!(!problems.contains("hunter2"), "{problems}");
+        }
+
+        for targets in [r#""http://hunter2""#, "[5]"] {
+            let raw = format!(
+                "{{ \"endpoints\": [\n{{ \"path\": \"/a\",\n\"targets\": {targets} }}\n] }}"
+            );
+            let error = parse_config_from_str(&raw).expect_err("the config must not load");
+            assert!(error.contains("invalid type"), "{targets}: {error}");
+            assert!(error.contains("line 3 column"), "{targets}: {error}");
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains("`5`"), "{error}");
+        }
+
+        let raw = r#"{ "endpoints": [
+            { "path": "/a", "targets": ["http://a", "http://a/"] },
+            { "path": "/b", "base": "http://b" }
+        ] }"#;
+        let config = parse_config_from_str(raw).unwrap();
+        assert_eq!(config.endpoints[0].targets(), ["http://a", "http://a/"]);
+        assert_eq!(config.endpoints[1].targets(), ["http://b"]);
     }
 
     #[test]
