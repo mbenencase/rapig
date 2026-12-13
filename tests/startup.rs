@@ -472,3 +472,58 @@ fn test_unusable_listen_addr_exits_with_one_error_line() {
     assert_eq!(code, Some(1), "{output}");
     assert_one_error_line(&output, &[&addr, "Address already in use"]);
 }
+
+#[test]
+fn test_config_that_cannot_work_exits_with_one_error_line() {
+    let dir = work_dir("unusable-config");
+    fs::write(
+        dir.join("config.json"),
+        r#"{ "endpoints": [
+            { "base": "ftp://user:hunter2@host", "path": "/todos" },
+            { "base": "http://host", "path": "/users" },
+            { "base": "http://host", "path": "todos" },
+            { "base": "http://host", "path": "/todos" }
+        ] }"#,
+    )
+    .unwrap();
+
+    let (code, output) = run_gateway(&dir, &[], &[]);
+
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &[
+            "./config.json",
+            "endpoints[0].base must use the http or https scheme",
+            "endpoints[2].path must start with `/`",
+            "endpoints[0].path and endpoints[3].path are the same",
+        ],
+    );
+    assert!(!output.contains("hunter2"), "{output}");
+    assert!(!output.contains("endpoints[1]"), "{output}");
+}
+
+#[test]
+fn test_type_error_in_config_does_not_print_the_value() {
+    let dir = work_dir("type-error-config");
+    let configs = [
+        (
+            "{ \"endpoints\": [\n{ \"base\": \"http://host\", \"path\": \"/a\",\n\"auth\": { \"header_name\": \"x-key\", \"expected_value\": 123456789 } } ] }",
+            "123456789",
+        ),
+        (
+            "{ \"endpoints\": [\n{ \"base\": \"http://host\", \"path\": \"/a\",\n\"auth\": \"let-me-in-123\" } ] }",
+            "let-me-in-123",
+        ),
+    ];
+
+    for (config, secret) in configs {
+        fs::write(dir.join("other.json"), config).unwrap();
+
+        let (code, output) = run_gateway(&dir, &["--config", "other.json"], &[]);
+
+        assert_eq!(code, Some(1), "{output}");
+        assert_one_error_line(&output, &["other.json", "invalid type", "line 3 column"]);
+        assert!(!output.contains(secret), "{output}");
+    }
+}
