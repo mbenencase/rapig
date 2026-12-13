@@ -117,7 +117,87 @@ The rule, fixed before any run: once the load has ended and 5 seconds have passe
 
 Both runs below are short soaks. A growth that needs hours to show is not excluded by them. The roadmap item stays open until a run of at least 24 hours (`make soak DURATION=86400` or `scripts/soak-test.sh --duration 86400`) has passed and its report is added to this section by the owner.
 
-Result: not run yet.
+Results: both short soaks failed their rule, so neither wrote a report and no soak result is published. What they printed is below.
+
+### Short soak of 1800 seconds over plain HTTP: failed
+
+Command: `RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 1800`, on a clean tree at commit `868280d`, release build with `--locked`, `rustc 1.92.0`, `k6 v2.0.0`, on the machine of the load test above (13th Gen Intel Core i5-13500T, 20 CPUs, Linux 6.8.0-149-generic, governor `powersave`), started on 2026-12-13 at 15:04 UTC. Result: **failed**, so the script wrote no report. Its output, word for word:
+
+```text
+soak test failed: check-samples.sh exited with 1: rss_kb: median of the second fifth 62530, median of the last fifth 70984
+fds: median of the second fifth 655, median of the last fifth 653.5
+threads: median of the second fifth 23, median of the last fifth 23
+check samples: growth in rss_kb
+```
+
+Every 6th line of its `samples.csv`, with the first and the last:
+
+```text
+time_s,rss_kb,fds,threads,client_conns,upstream_conns,in_flight,requests_total,responses_5xx,upstream_errors
+0,9788,11,21,0,0,0,0,0,0
+61,53688,660,22,621,27,2,76392,602,616
+121,56068,657,22,620,26,3,152887,1207,1228
+182,56280,656,22,621,26,3,229362,1811,1846
+242,58832,658,23,621,25,2,305840,2415,2457
+303,59988,652,23,620,22,3,382318,3020,3076
+363,60944,656,23,621,24,2,458796,3624,3687
+424,61796,654,23,620,23,3,535282,4229,4306
+484,63868,652,23,621,22,2,611760,4833,4917
+544,61468,656,23,620,25,4,688256,5438,5535
+605,62596,659,23,621,27,2,764756,6042,6147
+665,63252,654,23,621,21,3,841213,6646,6763
+726,63888,650,23,621,18,2,917723,7251,7377
+786,63848,649,23,620,16,3,994217,7856,7992
+847,62304,649,23,621,17,2,1070725,8460,8607
+907,62704,647,23,620,17,3,1147226,9065,9219
+968,66296,651,23,621,18,3,1223718,9669,9837
+1028,65552,652,23,620,22,3,1300216,10274,10449
+1088,66020,660,23,620,27,3,1376736,10879,11068
+1149,69836,668,23,621,35,2,1453247,11483,11679
+1209,71200,666,23,620,36,3,1529770,12088,12298
+1270,72288,656,23,620,25,3,1606269,12693,12910
+1330,71492,663,23,621,30,2,1682784,13297,13528
+1391,71932,653,23,621,21,2,1759297,13902,14140
+1451,72712,650,23,620,20,4,1835805,14507,14758
+1512,72332,654,23,620,21,3,1912330,15112,15371
+1572,69348,653,23,621,21,2,1988834,15716,15987
+1633,67420,707,23,620,77,4,2065352,16321,16601
+1693,66784,706,23,620,75,3,2141882,16926,17216
+1754,70956,652,23,620,19,2,2218403,17530,17831
+1804,72136,26,23,0,15,0,2277640,18001,18302
+```
+
+Every other end check passed: every answer of `k6` was in the expected set of its part, no `panicked`, the gauges at `0`, no client connection left, `/steady` and `/flapping` answered `200`, every reload took effect and every bad file left the running config in place. Resident memory climbed slowly with dips through the whole run and did not show a plateau within 30 minutes. The cause is not found; it is written up for the owner.
+
+### Short soak of 600 seconds over TLS: failed
+
+Command: `RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 600 --tls`, on a clean tree at commit `868280d`, release build with `--locked`, `rustc 1.92.0`, `k6 v2.0.0`, on the machine of the load test above (13th Gen Intel Core i5-13500T, 20 CPUs, Linux 6.8.0-149-generic, governor `powersave`), started on 2026-12-13 at 15:34 UTC. Result: **failed**, so the script wrote no report. Its output, word for word:
+
+```text
+soak test failed: check-samples.sh exited with 1: rss_kb: median of the second fifth 758056, median of the last fifth 842070
+fds: median of the second fifth 670, median of the last fifth 668
+threads: median of the second fifth 22, median of the last fifth 22
+check samples: growth in rss_kb
+```
+
+Every 6th line of its `samples.csv`, with the first and the last:
+
+```text
+time_s,rss_kb,fds,threads,client_conns,upstream_conns,in_flight,requests_total,responses_5xx,upstream_errors
+1,11448,11,21,0,0,0,0,0,0
+61,470004,672,22,640,21,2,76387,602,616
+121,672712,671,22,640,21,3,152883,1207,1228
+182,760968,670,22,640,18,3,229381,1811,1846
+242,815884,669,22,640,18,2,305888,2416,2458
+303,825664,673,22,640,22,3,382391,3021,3077
+363,821728,674,22,640,22,3,458899,3625,3688
+424,828196,669,22,640,17,2,535418,4230,4307
+484,840524,668,22,640,18,4,611914,4835,4919
+545,842368,668,22,640,16,3,688412,5439,5537
+605,711756,25,22,0,14,0,759137,6001,6099
+```
+
+`k6` speaks HTTP/2 over TLS, and with about 640 client connections the gateway's resident memory rose to the level above and stayed near it from the fourth minute, and stayed high after the load ended. A diagnostic run of the same script for 150 seconds over TLS with `GODEBUG=http2client=0`, so over HTTP/1.1, passed every check, which points at the inbound HTTP/2 connections and not at TLS. The cause needs a setting of the HTTP/2 server that `axum::serve` does not expose, beyond the bound of a fix in this milestone; it is written up for the owner.
 
 ## Failure tests
 
