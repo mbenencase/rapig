@@ -1429,6 +1429,11 @@ mod tests {
             "TLS",
             "Windows",
             "writable by the operator only",
+            "runtime state",
+            "strip_prefix",
+            "old requests in flight plus its new limit",
+            "global `max_concurrent_requests`",
+            "metric series",
         ] {
             assert!(reloading.contains(part), "{part} is missing in the section");
         }

@@ -81,6 +81,14 @@ A file that does not load changes nothing: the gateway keeps the running config,
 
 Neither line ever holds a secret, a token, a key or the user information of a URL.
 
+A reload keeps what did not change. The runtime state of an endpoint is one unit: its upstream client with its open connections, its concurrency slots, its rate limit buckets, the circuit breaker state of each target, its rotation position and its retry budget. One rule decides it: when the old config holds an endpoint with the same `path` whose target list (`base` or `targets`, the same URLs in the same order), `timeouts`, `max_concurrent_requests`, `rate_limit`, `circuit_breaker` and `retries` are all equal, the endpoint keeps that runtime state. Otherwise it starts fresh, with full rate limit buckets, every target closed, the rotation at the first target, a full retry budget, every slot free and a new upstream client. A change to `strip_prefix`, `methods`, `auth` or `cors`, to another endpoint, to the order of the endpoints or to `max_body_bytes` never resets it, and `"base": "<url>"` counts as equal to `"targets": ["<url>"]`. So a reload does not hand a client a full rate limit, close a tripped circuit breaker or empty a full concurrency limit.
+
+The global concurrency slots in use are kept when the global `max_concurrent_requests` is equal in both configs, and all of them start free when it changed, was added or was removed.
+
+Requests in flight on replaced runtime state end on it and are not counted against the new limit, so for as long as they run, an endpoint whose limit changed can hold its old requests in flight plus its new limit. The same holds for the global limit.
+
+The metric series of an endpoint whose `path` a reload removes disappear at that reload, in every family, and a request still running for it is not counted when it ends. The series of every path that stays keep their values, a new path gets `rapig_http_requests_in_flight` with `0` at once, and a path that comes back later starts its counters from zero. Nothing of a replaced config stays in memory once the last request that started on it has ended, and its idle upstream connections are closed then.
+
 The attempts run one at a time. Signals that arrive while an attempt runs lead to one more attempt at most, which reads the files as they are after the last signal.
 
 The listen address, the TLS certificate and key files, the metrics address, the OTLP endpoint, the log level, the shutdown timeout and the config path are startup settings. A reload never reads or changes them, so a change to one of them, a new TLS certificate included, needs a restart.

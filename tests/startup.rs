@@ -3128,3 +3128,46 @@ fn test_sighup_during_the_drain_does_nothing() {
     assert!(exited - signalled >= Duration::from_millis(500), "{output}");
     assert_eq!(count_lines(&output, RELOAD_LINE), 0, "{output}");
 }
+
+#[cfg(target_os = "linux")]
+fn fd_count(child: &Gateway) -> usize {
+    fs::read_dir(format!("/proc/{}/fd", child.child.id()))
+        .unwrap()
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_many_reloads_leak_no_file_descriptor() {
+    let dir = work_dir("reload-leaks");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let form = |connect_ms: u32| {
+        format!(
+            r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/up",
+                 "timeouts": {{ "connect_ms": {connect_ms} }} }}] }}"#
+        )
+    };
+    fs::write(dir.join("config.json"), form(1000)).unwrap();
+    let addr = free_addr();
+    let mut child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/up", &[], 200);
+    sleep(Duration::from_millis(200));
+    let (files, sockets) = (fd_count(&child), socket_count(&child));
+
+    for index in 1..=100 {
+        fs::write(dir.join("config.json"), form(1000 + index % 2)).unwrap();
+        assert!(signal_reload(&child).contains(RELOADED));
+        if index % 10 == 0 {
+            assert_answers(&addr, "/up", &[], 200);
+        }
+    }
+    sleep(Duration::from_secs(2));
+    assert!(
+        fd_count(&child) <= files + 4,
+        "{} > {files} + 4",
+        fd_count(&child)
+    );
+    assert_eq!(socket_count(&child), sockets);
+    assert_answers(&addr, "/healthz", &[], 200);
+    assert!(!child.exited());
+}

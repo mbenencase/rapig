@@ -310,3 +310,598 @@ fn test_help_names_the_same_startup_settings() {
     assert!(!help.contains("reload"));
     assert!(!help.contains("SIGHUP"));
 }
+
+struct Connections {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+}
+
+async fn spawn_connection_upstream() -> Connections {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted, closed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (accepted_count, closed_count) = (accepted.clone(), closed.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            accepted_count.fetch_add(1, Ordering::SeqCst);
+            let closed_count = closed_count.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                        _ => break,
+                    }
+                    while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        seen.drain(..end + 4);
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if stream.write_all(answer).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                closed_count.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    Connections {
+        addr,
+        accepted,
+        closed,
+    }
+}
+
+async fn status_of(app: &Router, uri: &str) -> StatusCode {
+    send(app.clone(), with_method("GET", uri)).await.0
+}
+
+async fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "the condition did not hold in time"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn runtime_of(reloader: &crate::reload::Reloader, path: &str) -> Arc<Runtime> {
+    let state = reloader.current();
+    let index = state
+        .config
+        .endpoints
+        .iter()
+        .position(|endpoint| endpoint.path == path)
+        .unwrap();
+    state.routes[index].runtime.clone()
+}
+
+fn endpoint(upstream: impl std::fmt::Display, path: &str, extra: &str) -> String {
+    format!(r#"{{ "base": "http://{upstream}", "path": "{path}" {extra} }}"#)
+}
+
+fn config_of(endpoints: &[String]) -> String {
+    format!(r#"{{ "endpoints": [{}] }}"#, endpoints.join(", "))
+}
+
+#[tokio::test]
+async fn test_reload_keeps_the_rate_limit_buckets() {
+    let upstream = spawn_echo_upstream().await;
+    let limited = r#", "rate_limit": { "requests": 1, "per_seconds": 60 }"#;
+    let raw = config_of(&[endpoint(upstream, "/a", limited)]);
+    let (app, _, reloader) = reloadable(&raw);
+
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+    reloader.reload(&raw).unwrap();
+    assert_eq!(status_of(&app, "/a").await, StatusCode::TOO_MANY_REQUESTS);
+    let with_methods = format!(r#"{limited}, "methods": ["GET", "POST"], "strip_prefix": true"#);
+    reloader
+        .reload(&format!(
+            r#"{{ "max_body_bytes": 100, "endpoints": [{}] }}"#,
+            endpoint(upstream, "/a", &with_methods)
+        ))
+        .unwrap();
+    assert_eq!(status_of(&app, "/a").await, StatusCode::TOO_MANY_REQUESTS);
+
+    let changed = r#", "rate_limit": { "requests": 2, "per_seconds": 60 }"#;
+    reloader
+        .reload(&config_of(&[endpoint(upstream, "/a", changed)]))
+        .unwrap();
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+    assert_eq!(status_of(&app, "/a").await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn test_reload_keeps_an_open_breaker_until_its_settings_change() {
+    let logs = captured_logs();
+    let path = "/reload-breaker";
+    let breaker = r#", "circuit_breaker": { "failures": 1, "open_ms": 60000 }"#;
+    let raw = config_of(&[endpoint("127.0.0.1:1", path, breaker)]);
+    let (app, _, reloader) = reloadable(&raw);
+
+    assert_eq!(status_of(&app, path).await, StatusCode::BAD_GATEWAY);
+    assert_eq!(logs.breaker_lines(path, "Circuit breaker opened").len(), 1);
+    reloader.reload(&raw).unwrap();
+    assert_eq!(status_of(&app, path).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(logs.breaker_lines(path, "Circuit breaker opened").len(), 1);
+
+    let changed = r#", "circuit_breaker": { "failures": 1, "open_ms": 50000 }"#;
+    reloader
+        .reload(&config_of(&[endpoint("127.0.0.1:1", path, changed)]))
+        .unwrap();
+    assert_eq!(status_of(&app, path).await, StatusCode::BAD_GATEWAY);
+    assert_eq!(logs.breaker_lines(path, "Circuit breaker opened").len(), 2);
+}
+
+#[tokio::test]
+async fn test_reload_keeps_the_slots_in_use() {
+    let upstream = spawn_gated_upstream().await;
+    let one = config_of(&[endpoint(
+        upstream.addr,
+        "/a",
+        r#", "max_concurrent_requests": 1"#,
+    )]);
+    let (app, _, reloader) = reloadable(&one);
+
+    let first = in_flight(&app, "/a/hold");
+    upstream.wait_for_hits(1).await;
+    reloader.reload(&one).unwrap();
+    assert_eq!(status_of(&app, "/a").await, StatusCode::SERVICE_UNAVAILABLE);
+    upstream.gate.add_permits(1);
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+
+    let held = in_flight(&app, "/a/hold");
+    upstream.wait_for_hits(3).await;
+    let two = config_of(&[endpoint(
+        upstream.addr,
+        "/a",
+        r#", "max_concurrent_requests": 2"#,
+    )]);
+    reloader.reload(&two).unwrap();
+    let more = [in_flight(&app, "/a/hold"), in_flight(&app, "/a/hold")];
+    upstream.wait_for_hits(5).await;
+    assert_eq!(status_of(&app, "/a").await, StatusCode::SERVICE_UNAVAILABLE);
+    upstream.gate.add_permits(3);
+    assert_eq!(held.await.unwrap().0, StatusCode::OK);
+    for request in more {
+        assert_eq!(request.await.unwrap().0, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_reload_keeps_the_global_slots_while_the_global_limit_is_equal() {
+    let upstream = spawn_gated_upstream().await;
+    let with_limit = |limit: &str| {
+        format!(
+            r#"{{ {limit} "endpoints": [{}, {}] }}"#,
+            endpoint(upstream.addr, "/a", ""),
+            endpoint(upstream.addr, "/b", "")
+        )
+    };
+    let one = with_limit(r#""max_concurrent_requests": 1,"#);
+    let (app, _, reloader) = reloadable(&one);
+
+    let first = in_flight(&app, "/a/hold");
+    upstream.wait_for_hits(1).await;
+    reloader.reload(&one).unwrap();
+    assert_eq!(status_of(&app, "/b").await, StatusCode::SERVICE_UNAVAILABLE);
+
+    reloader
+        .reload(&with_limit(r#""max_concurrent_requests": 2,"#))
+        .unwrap();
+    let two = [in_flight(&app, "/a/hold"), in_flight(&app, "/b/hold")];
+    upstream.wait_for_hits(3).await;
+    assert_eq!(status_of(&app, "/b").await, StatusCode::SERVICE_UNAVAILABLE);
+
+    reloader.reload(&with_limit("")).unwrap();
+    let free: Vec<_> = (0..5).map(|_| in_flight(&app, "/b/hold")).collect();
+    upstream.wait_for_hits(8).await;
+    upstream.gate.add_permits(8);
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    for request in two.into_iter().chain(free) {
+        assert_eq!(request.await.unwrap().0, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_reload_keeps_the_rotation_and_a_new_order_starts_it_again() {
+    let (first, second) = (
+        spawn_named_upstream("upstream A").await,
+        spawn_named_upstream("upstream B").await,
+    );
+    let targets = |a: SocketAddr, b: SocketAddr| {
+        format!(
+            r#"{{ "endpoints": [{{ "targets": ["http://{a}", "http://{b}"], "path": "/t" }}] }}"#
+        )
+    };
+    let (app, _, reloader) = reloadable(&targets(first, second));
+
+    assert_eq!(
+        send(app.clone(), with_method("GET", "/t")).await.2,
+        "upstream A"
+    );
+    reloader.reload(&targets(first, second)).unwrap();
+    assert_eq!(
+        send(app.clone(), with_method("GET", "/t")).await.2,
+        "upstream B"
+    );
+    reloader.reload(&targets(second, first)).unwrap();
+    assert_eq!(
+        send(app.clone(), with_method("GET", "/t")).await.2,
+        "upstream B"
+    );
+    assert_eq!(send(app, with_method("GET", "/t")).await.2, "upstream A");
+}
+
+#[tokio::test]
+async fn test_reload_keeps_the_upstream_connections() {
+    let upstream = spawn_connection_upstream().await;
+    let raw = config_of(&[endpoint(upstream.addr, "/c", "")]);
+    let (app, _, reloader) = reloadable(&raw);
+
+    assert_eq!(status_of(&app, "/c").await, StatusCode::OK);
+    reloader.reload(&raw).unwrap();
+    assert_eq!(status_of(&app, "/c").await, StatusCode::OK);
+    assert_eq!(upstream.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.closed.load(Ordering::SeqCst), 0);
+
+    let changed = config_of(&[endpoint(
+        upstream.addr,
+        "/c",
+        r#", "timeouts": { "connect_ms": 4000 }"#,
+    )]);
+    reloader.reload(&changed).unwrap();
+    let reloaded = Instant::now();
+    let closed = upstream.closed.clone();
+    wait_until(Duration::from_secs(2), || {
+        closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(reloaded.elapsed() < Duration::from_secs(2));
+    assert_eq!(status_of(&app, "/c").await, StatusCode::OK);
+    assert_eq!(upstream.accepted.load(Ordering::SeqCst), 2);
+}
+
+fn upstream_errors(body: &str, path: &str) -> u64 {
+    body.lines()
+        .filter(|line| {
+            line.starts_with(&format!(
+                r#"rapig_upstream_errors_total{{endpoint="{path}","#
+            ))
+        })
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+#[tokio::test]
+async fn test_reload_keeps_an_empty_retry_budget() {
+    let retried = r#""retries": { "per_request": 1, "budget_percent": 1 }"#;
+    let raw = format!(
+        r#"{{ "endpoints": [{{ "targets": ["http://127.0.0.1:1", "http://127.0.0.1:2"], "path": "/r", {retried} }}] }}"#
+    );
+    let (app, metrics_app, reloader) = reloadable(&raw);
+    let errors = || async {
+        let (_, _, body) = send(metrics_app.clone(), with_method("GET", "/metrics")).await;
+        upstream_errors(&body, "/r")
+    };
+
+    let mut attempts = 0;
+    for _ in 0..20 {
+        assert_eq!(status_of(&app, "/r").await, StatusCode::BAD_GATEWAY);
+        let now = errors().await;
+        let made = now - attempts;
+        attempts = now;
+        if made == 1 {
+            break;
+        }
+        assert_eq!(made, 2);
+    }
+    assert!(attempts > 2, "{attempts}");
+    reloader.reload(&raw).unwrap();
+    assert_eq!(status_of(&app, "/r").await, StatusCode::BAD_GATEWAY);
+    assert_eq!(errors().await, attempts + 1);
+
+    reloader
+        .reload(&raw.replace(r#""per_request": 1"#, r#""per_request": 2"#))
+        .unwrap();
+    assert_eq!(status_of(&app, "/r").await, StatusCode::BAD_GATEWAY);
+    assert_eq!(errors().await, attempts + 1 + 3);
+}
+
+#[tokio::test]
+async fn test_runtime_state_is_kept_by_the_one_rule() {
+    let upstream = spawn_echo_upstream().await;
+    let full = r#", "timeouts": { "connect_ms": 900 }, "max_concurrent_requests": 3,
+        "rate_limit": { "requests": 5, "per_seconds": 9 },
+        "circuit_breaker": { "failures": 2, "open_ms": 800 },
+        "retries": { "per_request": 1, "budget_percent": 20 }"#;
+    let raw = config_of(&[endpoint(upstream, "/a", full), endpoint(upstream, "/b", "")]);
+    let (_, _, reloader) = reloadable(&raw);
+    let (a, b) = (runtime_of(&reloader, "/a"), runtime_of(&reloader, "/b"));
+
+    let reordered = format!(
+        r#"{{ "max_body_bytes": 5, "endpoints": [{}, {}] }}"#,
+        format_args!(r#"{{ "targets": ["http://{upstream}"], "path": "/b", "methods": ["GET"] }}"#),
+        endpoint(
+            upstream,
+            "/a",
+            &format!(
+                r#"{full}, "strip_prefix": true, "auth": {{ "header_name": "x-key", "expected_value": "k" }},
+                "cors": {{ "allow_origins": ["*"], "allow_methods": ["GET"] }}"#
+            )
+        )
+    );
+    reloader.reload(&reordered).unwrap();
+    assert!(Arc::ptr_eq(&a, &runtime_of(&reloader, "/a")));
+    assert!(Arc::ptr_eq(&b, &runtime_of(&reloader, "/b")));
+
+    for changed in [
+        full.replace("900", "901"),
+        full.replace(
+            r#""max_concurrent_requests": 3"#,
+            r#""max_concurrent_requests": 4"#,
+        ),
+        full.replace(r#""requests": 5"#, r#""requests": 6"#),
+        full.replace(r#""failures": 2"#, r#""failures": 3"#),
+        full.replace(r#""budget_percent": 20"#, r#""budget_percent": 21"#),
+        full.replace(
+            r#""retries": { "per_request": 1, "budget_percent": 20 }"#,
+            r#""retries": null"#,
+        ),
+    ] {
+        reloader.reload(&raw).unwrap();
+        let kept = runtime_of(&reloader, "/a");
+        reloader
+            .reload(&config_of(&[
+                endpoint(upstream, "/a", &changed),
+                endpoint(upstream, "/b", ""),
+            ]))
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&kept, &runtime_of(&reloader, "/a")),
+            "{changed}"
+        );
+        assert!(Arc::ptr_eq(&b, &runtime_of(&reloader, "/b")), "{changed}");
+    }
+    reloader
+        .reload(&config_of(&[
+            endpoint("127.0.0.1:9", "/a", full),
+            endpoint(upstream, "/b", ""),
+        ]))
+        .unwrap();
+    let moved = runtime_of(&reloader, "/a");
+    reloader
+        .reload(&config_of(&[endpoint(upstream, "/b", "")]))
+        .unwrap();
+    reloader
+        .reload(&config_of(&[
+            endpoint("127.0.0.1:9", "/a", full),
+            endpoint(upstream, "/b", ""),
+        ]))
+        .unwrap();
+    assert!(!Arc::ptr_eq(&moved, &runtime_of(&reloader, "/a")));
+    assert!(Arc::ptr_eq(&b, &runtime_of(&reloader, "/b")));
+}
+
+#[tokio::test]
+async fn test_removed_and_added_again_starts_fresh() {
+    let upstream = spawn_echo_upstream().await;
+    let limited = endpoint(
+        upstream,
+        "/a",
+        r#", "rate_limit": { "requests": 1, "per_seconds": 60 }"#,
+    );
+    let raw = config_of(&[limited]);
+    let (app, _, reloader) = reloadable(&raw);
+
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+    assert_eq!(status_of(&app, "/a").await, StatusCode::TOO_MANY_REQUESTS);
+    reloader.reload(r#"{ "endpoints": [] }"#).unwrap();
+    reloader.reload(&raw).unwrap();
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+}
+
+async fn scrape(metrics_app: &Router) -> String {
+    send(metrics_app.clone(), with_method("GET", "/metrics"))
+        .await
+        .2
+}
+
+fn endpoint_labels(body: &str) -> Vec<String> {
+    let mut labels: Vec<String> = body
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(r#"endpoint=""#))
+        .filter_map(|(_, rest)| rest.split_once('"'))
+        .map(|(label, _)| label.to_string())
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+#[tokio::test]
+async fn test_reload_keeps_the_series_of_kept_paths() {
+    let upstream = spawn_echo_upstream().await;
+    let raw = config_of(&[endpoint(upstream, "/a", "")]);
+    let (app, metrics_app, reloader) = reloadable(&raw);
+
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+    reloader.reload(&raw).unwrap();
+    assert_eq!(status_of(&app, "/a").await, StatusCode::OK);
+    let body = scrape(&metrics_app).await;
+    assert!(
+        body.contains(r#"rapig_http_requests_total{endpoint="/a",status="200"} 3"#),
+        "{body}"
+    );
+
+    reloader
+        .reload(&config_of(&[
+            endpoint(upstream, "/a", ""),
+            endpoint(upstream, "/b", ""),
+        ]))
+        .unwrap();
+    let body = scrape(&metrics_app).await;
+    assert!(
+        body.contains(r#"rapig_http_requests_in_flight{endpoint="/b"} 0"#),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"rapig_http_requests_total{endpoint="/a",status="200"} 3"#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn test_reload_removes_the_series_of_removed_paths() {
+    let upstream = spawn_echo_upstream().await;
+    let old = format!(
+        r#"{{ "endpoints": [{{ "targets": ["http://{upstream}", "http://127.0.0.1:1"], "path": "/old" }}, {}] }}"#,
+        endpoint(upstream, "/keep", "")
+    );
+    let (app, metrics_app, reloader) = reloadable(&old);
+    assert_eq!(status_of(&app, "/old").await, StatusCode::OK);
+    assert_eq!(status_of(&app, "/old").await, StatusCode::BAD_GATEWAY);
+    assert_eq!(status_of(&app, "/nowhere").await, StatusCode::NOT_FOUND);
+    let body = scrape(&metrics_app).await;
+    assert_eq!(endpoint_labels(&body), ["/keep", "/old", "unmatched"]);
+    assert_eq!(upstream_errors(&body, "/old"), 1);
+    let unmatched = r#"rapig_http_requests_total{endpoint="unmatched",status="404"} 1"#;
+    assert!(body.contains(unmatched), "{body}");
+
+    reloader
+        .reload(&config_of(&[endpoint(upstream, "/keep", "")]))
+        .unwrap();
+    let body = scrape(&metrics_app).await;
+    assert!(!body.contains(r#"endpoint="/old""#), "{body}");
+    assert_eq!(endpoint_labels(&body), ["/keep", "unmatched"]);
+    assert!(body.contains(unmatched), "{body}");
+
+    reloader.reload(&old).unwrap();
+    assert_eq!(status_of(&app, "/old").await, StatusCode::OK);
+    let body = scrape(&metrics_app).await;
+    assert!(
+        body.contains(r#"rapig_http_requests_total{endpoint="/old",status="200"} 1"#),
+        "{body}"
+    );
+    assert!(
+        !body.contains(r#"rapig_http_requests_total{endpoint="/old",status="502"}"#),
+        "{body}"
+    );
+    assert_eq!(upstream_errors(&body, "/old"), 0);
+}
+
+#[tokio::test]
+async fn test_request_in_flight_for_a_removed_path_is_not_observed() {
+    let gated = spawn_gated_upstream().await;
+    let (silent, _closed) = spawn_silent_upstream().await;
+    let raw = config_of(&[
+        endpoint(gated.addr, "/old", ""),
+        endpoint(silent, "/mute", r#", "timeouts": { "response_ms": 300 }"#),
+    ]);
+    let (app, metrics_app, reloader) = reloadable(&raw);
+
+    let held = in_flight(&app, "/old/hold");
+    let mute = in_flight(&app, "/mute");
+    gated.wait_for_hits(1).await;
+    reloader.reload(r#"{ "endpoints": [] }"#).unwrap();
+    assert_eq!(
+        endpoint_labels(&scrape(&metrics_app).await),
+        Vec::<String>::new()
+    );
+    gated.gate.add_permits(1);
+    let (status, _, body) = held.await.unwrap();
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "released"));
+    assert_eq!(mute.await.unwrap().0, StatusCode::GATEWAY_TIMEOUT);
+
+    let body = scrape(&metrics_app).await;
+    assert!(!body.contains(r#"endpoint="/old""#), "{body}");
+    assert!(!body.contains(r#"endpoint="/mute""#), "{body}");
+}
+
+#[tokio::test]
+async fn test_many_reloads_leave_the_series_of_the_last_config_only() {
+    let upstream = spawn_echo_upstream().await;
+    let (app, metrics_app, reloader) = reloadable(r#"{ "endpoints": [] }"#);
+    assert_eq!(status_of(&app, "/nowhere").await, StatusCode::NOT_FOUND);
+
+    for index in 0..100 {
+        let path = format!("/p{index}");
+        reloader
+            .reload(&config_of(&[endpoint(upstream, &path, "")]))
+            .unwrap();
+        assert_eq!(status_of(&app, &path).await, StatusCode::OK);
+    }
+    assert_eq!(
+        endpoint_labels(&scrape(&metrics_app).await),
+        ["/p99", "unmatched"]
+    );
+}
+
+#[tokio::test]
+async fn test_replaced_state_is_freed_and_reloads_start_no_task() {
+    let upstream = spawn_echo_upstream().await;
+    let form = |connect_ms: u32| {
+        config_of(&[endpoint(
+            upstream,
+            "/up",
+            &format!(r#", "timeouts": {{ "connect_ms": {connect_ms} }}"#),
+        )])
+    };
+    let (app, _, reloader) = reloadable(&form(1000));
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    assert_eq!(status_of(&app, "/up").await, StatusCode::OK);
+    let before = tasks();
+
+    let mut seen = vec![Arc::downgrade(&reloader.current())];
+    for index in 0..200 {
+        reloader.reload(&form(1000 + index % 2)).unwrap();
+        seen.push(Arc::downgrade(&reloader.current()));
+        assert_eq!(status_of(&app, "/up").await, StatusCode::OK);
+    }
+    let current = reloader.current();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = seen.iter().filter(|weak| weak.strong_count() > 0).count();
+        if alive == 1 && tasks() == before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{alive} states and {} tasks are alive, {before} before",
+            tasks()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(Arc::ptr_eq(&seen[200].upgrade().unwrap(), &current));
+}
+
+#[tokio::test]
+async fn test_state_lives_until_the_last_request_on_it_ends() {
+    let gated = spawn_gated_upstream().await;
+    let (app, _, reloader) = reloadable(&config_of(&[endpoint(gated.addr, "/a", "")]));
+    let old = Arc::downgrade(&reloader.current());
+
+    let held = in_flight(&app, "/a/hold");
+    gated.wait_for_hits(1).await;
+    reloader.reload(r#"{ "endpoints": [] }"#).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(old.strong_count() > 0);
+
+    gated.gate.add_permits(1);
+    assert_eq!(held.await.unwrap().2, "released");
+    wait_until(Duration::from_secs(2), || old.strong_count() == 0).await;
+}
