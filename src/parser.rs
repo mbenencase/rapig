@@ -416,6 +416,40 @@ mod tests {
     }
 
     #[test]
+    fn test_readme_example_loads_and_uses_every_field() {
+        let readme = include_str!("../README.md");
+        let (_, after_fence) = readme
+            .split_once("```json\n")
+            .expect("the README must hold a json code block");
+        let (example, _) = after_fence
+            .split_once("```")
+            .expect("the json code block must be closed");
+
+        let config = parse_config_from_str(example).expect("the README example must load");
+
+        for field in [
+            "endpoints",
+            "max_body_bytes",
+            "base",
+            "path",
+            "strip_prefix",
+            "methods",
+            "auth",
+            "header_name",
+            "expected_value",
+        ] {
+            assert!(example.contains(&format!("\"{field}\":")), "{field}");
+        }
+        assert_eq!(config.max_body_bytes, 1048576);
+        assert_eq!(
+            config.endpoints[0].methods,
+            Some(vec!["GET".to_string(), "HEAD".to_string()])
+        );
+        assert!(config.endpoints[1].strip_prefix);
+        assert!(config.endpoints[1].auth.is_some());
+    }
+
+    #[test]
     fn test_empty_endpoints_list_loads() {
         let config = parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap();
 
