@@ -3,13 +3,14 @@ mod parser;
 use axum::body::Body;
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::Response,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use parser::Config;
 use std::{
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -57,7 +58,12 @@ async fn main() {
 
     tracing::info!("Gateway listening on {}", listener.local_addr().unwrap());
 
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 fn app_router(config: Config) -> Router {
@@ -107,6 +113,34 @@ fn remove_hop_by_hop_headers(headers: &mut HeaderMap) {
     }
     for name in HOP_BY_HOP_HEADERS {
         headers.remove(name);
+    }
+}
+
+fn set_forwarded_headers(
+    headers: &mut HeaderMap,
+    client_ip: Option<IpAddr>,
+    host: Option<HeaderValue>,
+) {
+    let from_client: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name == "forwarded" || name == "x-real-ip" || name.starts_with("x-forwarded-")
+        })
+        .cloned()
+        .collect();
+    for name in from_client {
+        headers.remove(name);
+    }
+
+    if let Some(client_ip) = client_ip
+        && let Ok(value) = HeaderValue::from_str(&client_ip.to_string())
+    {
+        headers.insert("x-forwarded-for", value);
+    }
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    if let Some(host) = host {
+        headers.insert("x-forwarded-host", host);
     }
 }
 
@@ -211,6 +245,15 @@ async fn proxy_handler(
     let downstream_url = upstream_url(endpoint, &path, &query);
 
     let request_id = req.headers().get(&REQUEST_ID).cloned();
+    let client_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_canonical());
+    let forwarded_host = req.headers().get(header::HOST).cloned().or_else(|| {
+        req.uri()
+            .authority()
+            .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+    });
 
     let mut headers = req.headers().clone();
     headers.remove(header::HOST);
@@ -218,6 +261,7 @@ async fn proxy_handler(
     if let Some(request_id) = request_id {
         headers.insert(REQUEST_ID.clone(), request_id);
     }
+    set_forwarded_headers(&mut headers, client_ip, forwarded_host);
 
     let too_large = Arc::new(AtomicBool::new(false));
     let too_large_flag = too_large.clone();
@@ -283,7 +327,7 @@ async fn proxy_handler(
 mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
-    use std::{net::SocketAddr, sync::Mutex};
+    use std::sync::Mutex;
     use tower::ServiceExt;
 
     #[derive(Clone, Default)]
@@ -374,7 +418,14 @@ mod tests {
     async fn serve_gateway(app: Router) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
         addr
     }
 
@@ -651,7 +702,14 @@ mod tests {
         let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway_addr = gateway.local_addr().unwrap();
         let gateway_app = app_router(parse_config_from_str(&raw_config).unwrap());
-        tokio::spawn(async move { axum::serve(gateway, gateway_app).await.unwrap() });
+        tokio::spawn(async move {
+            axum::serve(
+                gateway,
+                gateway_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
 
         let mut client = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
         let request = format!(
@@ -762,6 +820,107 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("body: 12345678\n"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_forwarded_headers_are_set() {
+        let upstream = spawn_echo_upstream().await;
+        let gateway = serve_gateway(gateway_to(upstream)).await;
+
+        let response = raw_request(
+            gateway,
+            "GET /up HTTP/1.1\r\nHost: gateway.test:3000\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.contains("x-forwarded-for: 127.0.0.1\n"),
+            "{response}"
+        );
+        assert!(response.contains("x-forwarded-proto: http\n"), "{response}");
+        assert!(
+            response.contains("x-forwarded-host: gateway.test:3000\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains(&format!("host: {upstream}\n")),
+            "{response}"
+        );
+        assert_eq!(response.matches("host: ").count(), 2, "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_client_forwarding_headers_are_overwritten_or_dropped() {
+        let gateway = serve_gateway(gateway_to(spawn_echo_upstream().await)).await;
+
+        let response = raw_request(
+            gateway,
+            "GET /up HTTP/1.1\r\nHost: gateway.test:3000\r\nConnection: close\r\n\
+             X-Forwarded-For: 1.2.3.4\r\nX-Forwarded-For: 5.6.7.8\r\n\
+             X-Forwarded-Proto: https\r\nX-Forwarded-Host: spoofed.test\r\n\
+             Forwarded: for=10.0.0.1;proto=https\r\nX-Real-IP: 10.0.0.1\r\n\
+             X-Forwarded-Port: 443\r\nX-Forwarded-Prefix: /admin\r\nX-Forwardedx: kept\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.contains("x-forwarded-for: 127.0.0.1\n"),
+            "{response}"
+        );
+        assert!(response.contains("x-forwarded-proto: http\n"), "{response}");
+        assert!(
+            response.contains("x-forwarded-host: gateway.test:3000\n"),
+            "{response}"
+        );
+        assert_eq!(response.matches("x-forwarded-").count(), 3, "{response}");
+        assert!(!response.contains("forwarded: "), "{response}");
+        assert!(!response.contains("x-real-ip"), "{response}");
+        assert!(response.contains("x-forwardedx: kept\n"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_connection_cannot_nominate_gateway_headers() {
+        let gateway = serve_gateway(gateway_to(spawn_echo_upstream().await)).await;
+
+        let response = raw_request(
+            gateway,
+            "GET /up HTTP/1.1\r\nHost: gateway.test:3000\r\nx-request-id: abc-123\r\n\
+             Connection: close, x-request-id, x-forwarded-for, X-Forwarded-Proto, x-forwarded-host\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("x-request-id: abc-123\r\n"), "{response}");
+        assert!(response.contains("x-request-id: abc-123\n"), "{response}");
+        assert!(
+            response.contains("x-forwarded-for: 127.0.0.1\n"),
+            "{response}"
+        );
+        assert!(response.contains("x-forwarded-proto: http\n"), "{response}");
+        assert!(
+            response.contains("x-forwarded-host: gateway.test:3000\n"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unknown_client_address_sends_no_forwarded_for() {
+        let app = gateway_to(spawn_echo_upstream().await);
+        let request = Request::builder()
+            .uri("/up")
+            .header("Host", "gateway.test:3000")
+            .header("X-Forwarded-For", "1.2.3.4")
+            .body(Body::empty())
+            .unwrap();
+
+        let (status, _, upstream_saw) = send(app, request).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!has_header(&upstream_saw, "x-forwarded-for"));
+        assert!(upstream_saw.contains("x-forwarded-proto: http\n"));
+        assert!(upstream_saw.contains("x-forwarded-host: gateway.test:3000\n"));
     }
 
     #[tokio::test]

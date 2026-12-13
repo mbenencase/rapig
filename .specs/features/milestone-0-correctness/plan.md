@@ -73,6 +73,7 @@ sequenceDiagram
 | stored data | nothing to migrate - the gateway stores nothing |
 | readers | log consumers see a UUID where `"unknown"` was; upstreams see three new headers and lose hop-by-hop ones |
 | shared code | `parser::Endpoint` loses `port` - readers (`grep -rn "port" src config.json`): `src/parser.rs:16`, `src/parser.rs:71` test assertion, test fixtures in `src/main.rs` and `src/parser.rs`, `config.json`. `app_router` gains layers - callers: `main`, four tests in `src/main.rs`. `axum::serve(listener, app)` changes to serve with connect info - callers: `main`, and the `post_chunked` test helper, which must serve the same way |
+| conventions | the request ID contract is AD-001 and the upstream header order is AD-002 in `.specs/STATE.md` |
 
 Data: none - the gateway persists nothing.
 
