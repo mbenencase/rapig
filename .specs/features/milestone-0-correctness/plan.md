@@ -2,8 +2,8 @@
 
 **Approved**: 2026-12-13 - user: "Yes approved. Delegate it to a Fable 5.2 agent to implement it."
 **Settled mid-build:** none
-**Review:**
-**Fix pass:**
+**Review:** sent at 05b4f3a
+**Fix pass:** done - no changes needed. F1 (a `400` or `414` that `hyper` writes before the router carries no `x-request-id`) stays: such a request never reaches any layer, `hyper` offers no hook on its own parse-error responses, and the four statuses criterion 4 names all carry the header
 **Break the plan:** round 1 - critical: 0, high: 4 - H1 an upstream `x-request-id`, an invalid inbound ID or `Connection: x-request-id` could split the client's ID from the logged one: criteria 1, 3, 4, 7 and new 5 now make the gateway's ID win, and Shape sets gateway headers after the filter. H2 overwriting `X-Forwarded-*` hides the real client behind a TLS terminator: asked as Q2. H3 `Forwarded`, `X-Real-IP` and other `X-Forwarded-*` passed through: criterion 12 drops them. H4 the client IP needs `into_make_service_with_connect_info`: Shape step 7 and criterion 13 name it
 
 ## Problem
