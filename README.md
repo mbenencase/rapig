@@ -26,12 +26,13 @@ Each startup setting is read from its flag, then from its environment variable, 
 | Shutdown timeout | `--shutdown-timeout <seconds>` | `RAPIG_SHUTDOWN_TIMEOUT` | `25` |
 | TLS certificate chain, PEM | `--tls-cert <path>` | `RAPIG_TLS_CERT` | none: plain HTTP |
 | TLS private key, PEM | `--tls-key <path>` | `RAPIG_TLS_KEY` | none: plain HTTP |
+| Metrics address | `--metrics-addr <addr>` | `RAPIG_METRICS_ADDR` | none: no metrics listener |
 
 A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case. The shutdown timeout is a whole number of seconds from `0` to `3600`, and the `Gateway listening on` log line shows the value in use as `gateway.shutdown_timeout_s`.
 
 `--help` prints the settings and `--version` prints the version. Both exit with code `0`.
 
-A startup problem, such as an unknown flag, a config that does not load or a listen address that cannot be bound, is written as one JSON `ERROR` log line and the gateway exits with code `1`.
+A startup problem, such as an unknown flag, a config that does not load, or a listen address or a metrics address that cannot be bound, is written as one JSON `ERROR` log line and the gateway exits with code `1`.
 
 ### TLS
 
@@ -68,6 +69,51 @@ The gateway answers two paths itself, on its listen address:
 | `/readyz` | readiness | `200` with the body `ok` while the gateway serves |
 
 Both answer `GET` and `HEAD`, and any other method gets `405` with `Allow: GET,HEAD`. A query string does not change the answer. A probe never reaches an upstream, never passes `auth`, a concurrency limit or a rate limit, and writes no log line. Only the exact paths are health routes: `/healthz/` or `/healthz/x` go to the endpoints like any other path. Both probes answer the same today, but a later version may make `/readyz` fail while `/healthz` still passes, so point each probe of your orchestrator at the path that matches its purpose.
+
+### Metrics
+
+The gateway serves metrics for Prometheus only when the metrics address is set, with `--metrics-addr` or `RAPIG_METRICS_ADDR`:
+
+```sh
+rapig --metrics-addr 127.0.0.1:9100
+```
+
+- The gateway then opens a second listener on that address, beside its listen address. It speaks plain HTTP, also when TLS is on, and answers `GET` and `HEAD` at the path `/metrics` and at no other path: every other path gets `404`, and another method gets `405` with `Allow: GET,HEAD`. The answer is `200` with `Content-Type: text/plain; version=0.0.4` and the metrics in the Prometheus text format. A query string does not change it.
+- This listener passes no `auth`, no CORS, no rate limit, no concurrency limit and no request limit, writes no log line, and shows every configured endpoint path, those behind `auth` included, and the traffic numbers. Bind it to loopback or to a private interface that only Prometheus reaches, never to an address clients reach.
+- The listen address never answers `/metrics` itself: there, `/metrics` is an ordinary path that goes to the endpoints like any other, and an endpoint may have `/metrics` as its `path`.
+- A metrics address that cannot be bound stops the start with one error log line that names it as `gateway.metrics_addr`. On `SIGTERM` or `SIGINT` the metrics listener closes together with the listen address, and the gateway does not wait for a scrape before it exits.
+- The `Gateway listening on` log line holds `"gateway.metrics":true` when the metrics listener is open, and `false` otherwise.
+
+| Metric | Type | Labels | What it counts |
+| --- | --- | --- | --- |
+| `rapig_http_requests_total` | counter | `endpoint`, `status` | Proxied requests answered. |
+| `rapig_http_request_duration_seconds` | histogram | `endpoint`, `status_class` | Seconds from the moment the gateway received a request to the moment the status of its answer is known. |
+| `rapig_http_requests_in_flight` | gauge | `endpoint` | Requests of the endpoint in flight now. |
+| `rapig_upstream_errors_total` | counter | `endpoint`, `error` | Upstream attempts that ended without a response. |
+
+- `endpoint` is the `path` of the endpoint the request matched, as the config writes it. `unmatched` stands for a request that was answered before an endpoint was matched, such as a `414`, `431` or `400` of [Request limits](#request-limits), or that matched no endpoint, a `404`. No label ever holds the request path, the query string or a header.
+- `status` is the three digit status code the client got. `status_class` is `1xx`, `2xx`, `3xx`, `4xx` or `5xx` by the first digit of the status code, and `other` for any other code.
+- The histogram buckets end at `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30` and `60` seconds. The duration ends when the status of the answer is known, so the time the response body takes is not part of it.
+- Only proxied requests are counted, each once, with the status of its answer, a retried request included. Requests on the metrics address, `/healthz` and `/readyz`, requests the HTTP library refuses before the gateway sees them, and a request whose client goes away before an answer exists are not counted.
+- The counts live in memory and start at zero with each start of the gateway.
+- `rapig_http_requests_total` has one line per endpoint and status code seen, so an upstream that answers with many different status codes makes many lines. The histogram has one series per endpoint and status class.
+
+A scrape looks like this, shortened:
+
+```text
+# HELP rapig_http_request_duration_seconds Seconds from the request to the response headers.
+# TYPE rapig_http_request_duration_seconds histogram
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="0.005"} 1
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="0.01"} 2
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="60"} 2
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="+Inf"} 2
+rapig_http_request_duration_seconds_sum{endpoint="/todos",status_class="2xx"} 0.0101
+rapig_http_request_duration_seconds_count{endpoint="/todos",status_class="2xx"} 2
+# HELP rapig_http_requests_total Requests answered by the gateway.
+# TYPE rapig_http_requests_total counter
+rapig_http_requests_total{endpoint="/todos",status="200"} 2
+rapig_http_requests_total{endpoint="unmatched",status="404"} 1
+```
 
 ## Configuration
 

@@ -1,3 +1,4 @@
+mod metrics;
 mod parser;
 mod tls;
 
@@ -83,6 +84,7 @@ struct AppState {
     config: Config,
     global_limit: Option<Arc<Semaphore>>,
     routes: Vec<Route>,
+    metrics: metrics::Metrics,
 }
 
 struct HeaderAuth {
@@ -571,6 +573,7 @@ struct Settings {
     log_level: tracing::Level,
     shutdown_timeout: u64,
     tls: Option<(String, String)>,
+    metrics_addr: Option<String>,
 }
 
 enum Startup {
@@ -590,6 +593,7 @@ Options:
                         Seconds to let in-flight requests finish after SIGTERM or SIGINT, from 0 to {MAX_SHUTDOWN_TIMEOUT_SECS} [env: RAPIG_SHUTDOWN_TIMEOUT] [default: {DEFAULT_SHUTDOWN_TIMEOUT}]
   --tls-cert <path>     TLS certificate chain, PEM; with --tls-key the gateway serves only HTTPS [env: RAPIG_TLS_CERT] [default: none, plain HTTP]
   --tls-key <path>      TLS private key, PEM; with --tls-cert the gateway serves only HTTPS [env: RAPIG_TLS_KEY] [default: none, plain HTTP]
+  --metrics-addr <addr> Address to serve /metrics on, in plain HTTP [env: RAPIG_METRICS_ADDR] [default: none, no metrics]
   --help                Print this help
   --version             Print the version"
     )
@@ -627,6 +631,7 @@ fn resolve_settings() -> Result<Startup, String> {
     let mut shutdown_timeout = None;
     let mut tls_cert = None;
     let mut tls_key = None;
+    let mut metrics_addr = None;
 
     let mut args = std::env::args_os()
         .skip(1)
@@ -650,6 +655,7 @@ fn resolve_settings() -> Result<Startup, String> {
             "--shutdown-timeout" => &mut shutdown_timeout,
             "--tls-cert" => &mut tls_cert,
             "--tls-key" => &mut tls_key,
+            "--metrics-addr" => &mut metrics_addr,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = inline_value.or_else(|| args.next().filter(|next| !next.starts_with("--")));
@@ -697,6 +703,7 @@ fn resolve_settings() -> Result<Startup, String> {
             DEFAULT_SHUTDOWN_TIMEOUT,
         ))?,
         tls,
+        metrics_addr: optional(metrics_addr, "RAPIG_METRICS_ADDR"),
     }))
 }
 
@@ -788,8 +795,8 @@ async fn run() -> ExitCode {
         }
     };
 
-    let app = match app_router(config) {
-        Ok(app) => app,
+    let (app, metrics_app) = match gateway_routers(config) {
+        Ok(routers) => routers,
         Err(e) => {
             tracing::error!("error" = %e, "Failed to build the upstream clients");
             return ExitCode::FAILURE;
@@ -839,12 +846,31 @@ async fn run() -> ExitCode {
         }
     };
 
+    let metrics_listener = match &settings.metrics_addr {
+        None => None,
+        Some(metrics_addr) => match tokio::net::TcpListener::bind(metrics_addr).await {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                tracing::error!(
+                    "gateway.metrics_addr" = %metrics_addr,
+                    "error" = %e,
+                    "Failed to bind the metrics address"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
     tracing::info!(
         "gateway.shutdown_timeout_s" = settings.shutdown_timeout,
         "gateway.tls" = acceptor.is_some(),
+        "gateway.metrics" = metrics_listener.is_some(),
         "Gateway listening on {}",
         settings.listen_addr
     );
+
+    let metrics_server = metrics_listener
+        .map(|listener| tokio::spawn(axum::serve(listener, metrics_app).into_future()));
 
     let (drain, draining) = tokio::sync::oneshot::channel::<()>();
     let mut server = match acceptor {
@@ -860,6 +886,9 @@ async fn run() -> ExitCode {
         served = &mut server => served,
         signal = signals.next() => {
             tracing::info!("gateway.signal" = signal, "Shutdown signal received");
+            if let Some(metrics_server) = &metrics_server {
+                metrics_server.abort();
+            }
             let _ = drain.send(());
             tokio::select! {
                 served = &mut server => served,
@@ -909,7 +938,20 @@ fn upstream_client(connect_ms: u64) -> reqwest::ClientBuilder {
         .retry(reqwest::retry::never())
 }
 
+fn with_request_id(router: Router) -> Router {
+    router
+        .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
+        .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
+        .layer(MapRequestLayer::new(drop_invalid_request_id))
+}
+
+#[cfg(test)]
 fn app_router(config: Config) -> Result<Router, String> {
+    gateway_routers(config).map(|(app, _)| app)
+}
+
+fn gateway_routers(config: Config) -> Result<(Router, Router), String> {
+    let metrics = metrics::Metrics::new().map_err(|e| format!("metrics: {e}"))?;
     let mut routes = Vec::with_capacity(config.endpoints.len());
     for (index, endpoint) in config.endpoints.iter().enumerate() {
         let client = upstream_client(endpoint.timeouts.connect_ms)
@@ -959,16 +1001,15 @@ fn app_router(config: Config) -> Result<Router, String> {
         config,
         global_limit,
         routes,
+        metrics: metrics.clone(),
     });
 
-    Ok(Router::new()
+    let app = Router::new()
         .route("/healthz", get(health_handler))
         .route("/readyz", get(health_handler))
         .fallback(proxy_handler)
-        .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
-        .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
-        .layer(MapRequestLayer::new(drop_invalid_request_id))
-        .with_state(state))
+        .with_state(state);
+    Ok((with_request_id(app), with_request_id(metrics.router())))
 }
 
 async fn health_handler() -> &'static str {
@@ -1129,9 +1170,23 @@ fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
         || headers.get_all(header::HOST).iter().count() > 1
 }
 
-async fn proxy_handler(
-    State(state): State<Arc<AppState>>,
+async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response<Body> {
+    let started = Instant::now();
+    let mut matched = None;
+    let response = route_request(state.clone(), req, &mut matched)
+        .await
+        .into_response();
+    let endpoint = matched.map(|index| state.config.endpoints[index].path.as_str());
+    state
+        .metrics
+        .observe(endpoint, response.status(), started.elapsed());
+    response
+}
+
+async fn route_request(
+    state: Arc<AppState>,
     req: Request<Body>,
+    matched: &mut Option<usize>,
 ) -> Result<Response<Body>, StatusCode> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -1203,6 +1258,7 @@ async fn proxy_handler(
         );
         return Err(StatusCode::NOT_FOUND);
     };
+    *matched = Some(index);
 
     if endpoint.strip_prefix && !starts_with_endpoint(path.as_bytes(), endpoint.path.as_bytes()) {
         tracing::warn!(
@@ -1619,6 +1675,8 @@ async fn endpoint_handler(
 
 #[cfg(test)]
 mod tests {
+    mod observability;
+
     use super::*;
     use crate::parser::parse_config_from_str;
     use std::net::SocketAddr;

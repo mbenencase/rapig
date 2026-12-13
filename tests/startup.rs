@@ -91,6 +91,7 @@ fn spawn_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Child
         .env_remove("RAPIG_SHUTDOWN_TIMEOUT")
         .env_remove("RAPIG_TLS_CERT")
         .env_remove("RAPIG_TLS_KEY")
+        .env_remove("RAPIG_METRICS_ADDR")
         .envs(variables.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -599,6 +600,8 @@ fn test_help_prints_the_settings_and_exits_with_zero() {
         "RAPIG_TLS_CERT",
         "--tls-key",
         "RAPIG_TLS_KEY",
+        "--metrics-addr",
+        "RAPIG_METRICS_ADDR",
     ] {
         assert!(stdout.contains(part), "{part} is missing in {stdout}");
     }
@@ -1817,4 +1820,239 @@ fn test_files_that_are_not_regular_stop_the_start_at_once() {
             assert_one_error_line(&output, &[field, "not a regular file"]);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn socket_count(child: &Gateway) -> usize {
+    let pid = child.child.id();
+    let inodes: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|target| {
+            let target = target.to_string_lossy().into_owned();
+            Some(
+                target
+                    .strip_prefix("socket:[")?
+                    .strip_suffix(']')?
+                    .to_string(),
+            )
+        })
+        .collect();
+    ["tcp", "tcp6"]
+        .iter()
+        .filter_map(|table| fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    line.split_whitespace()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|fields| fields.get(3).is_some_and(|state| state == "0A"))
+        .filter(|fields| fields.get(9).is_some_and(|inode| inodes.contains(inode)))
+        .count()
+}
+
+#[test]
+fn test_metrics_address_is_resolved_like_every_setting() {
+    let dir = work_dir("metrics-addr");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    #[cfg(target_os = "linux")]
+    assert_eq!(socket_count(&child), 1);
+    let response = get(&addr, "/metrics", &[]);
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    let output = output_of(child);
+    assert!(
+        listening_line(&output).contains(r#""gateway.metrics":false"#),
+        "{output}"
+    );
+
+    let (flag_addr, variable_addr) = (free_addr(), free_addr());
+    let cases = [
+        (
+            vec!["--metrics-addr", flag_addr.as_str()],
+            vec![],
+            Some(&flag_addr),
+        ),
+        (
+            vec![],
+            vec![("RAPIG_METRICS_ADDR", variable_addr.as_str())],
+            Some(&variable_addr),
+        ),
+        (vec![], vec![("RAPIG_METRICS_ADDR", "")], None),
+        (
+            vec!["--metrics-addr", flag_addr.as_str()],
+            vec![("RAPIG_METRICS_ADDR", variable_addr.as_str())],
+            Some(&flag_addr),
+        ),
+    ];
+    for (flags, variables, served) in cases {
+        let addr = free_addr();
+        let mut args = vec!["--listen-addr", addr.as_str()];
+        args.extend(flags);
+        let child = serving_gateway(&dir, &args, &variables, &addr);
+        #[cfg(target_os = "linux")]
+        assert_eq!(socket_count(&child), 1 + usize::from(served.is_some()));
+        if let Some(metrics_addr) = served {
+            let response = get(metrics_addr, "/metrics", &[]);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(
+                response.contains("content-type: text/plain; version=0.0.4"),
+                "{response}"
+            );
+        }
+        for unused in [&flag_addr, &variable_addr] {
+            if served != Some(unused) {
+                assert!(TcpStream::connect(unused).is_err(), "{unused} is served");
+            }
+        }
+        let output = output_of(child);
+        assert!(
+            listening_line(&output).contains(&format!(r#""gateway.metrics":{}"#, served.is_some())),
+            "{args:?} {variables:?}: {output}"
+        );
+        assert!(!output.contains("/metrics"), "{output}");
+    }
+}
+
+#[test]
+fn test_unusable_metrics_address_exits_with_one_error_line() {
+    let dir = work_dir("metrics-addr-unusable");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    let addr = free_addr();
+    let (code, output) = run_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", "not-an-address"],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &[r#""gateway.metrics_addr":"not-an-address""#]);
+
+    let addr = free_addr();
+    let (code, output) = run_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &addr],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &[
+            &format!(r#""gateway.metrics_addr":"{addr}""#),
+            "Address already in use",
+        ],
+    );
+
+    let (addr, held) = (free_addr(), free_addr());
+    let holder = {
+        let _forking = forking();
+        TcpListener::bind(&held).unwrap()
+    };
+    let (code, output) = run_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &held],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &[
+            &format!(r#""gateway.metrics_addr":"{held}""#),
+            "Address already in use",
+        ],
+    );
+    assert!(
+        TcpStream::connect(&addr).is_err(),
+        "the listen address is left open"
+    );
+    let _forking = forking();
+    drop(holder);
+}
+
+#[test]
+fn test_metrics_address_serves_plain_http_beside_tls() {
+    let dir = work_dir("metrics-tls");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let mut args = tls_args(&addr, &cert, &key);
+    args.extend(["--metrics-addr", &metrics_addr]);
+
+    let child = serving_gateway(&dir, &args, &[], &addr);
+    let response = get(&metrics_addr, "/metrics", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let plain = get(&addr, "/metrics", &[]);
+    assert!(!plain.starts_with("HTTP/"), "{plain}");
+    let output = output_of(child);
+    let listening = listening_line(&output);
+    assert!(listening.contains(r#""gateway.tls":true"#), "{output}");
+    assert!(listening.contains(r#""gateway.metrics":true"#), "{output}");
+}
+
+fn read_head(stream: &mut TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+#[test]
+fn test_shutdown_closes_the_metrics_address_without_waiting_for_it() {
+    let dir = work_dir("metrics-shutdown");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &metrics_addr],
+        &[],
+        &addr,
+    );
+
+    let mut scrape = TcpStream::connect(&metrics_addr).unwrap();
+    scrape
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: metrics\r\n\r\n")
+        .unwrap();
+    let head = read_head(&mut scrape);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+    assert!(!output.contains("Shutdown timeout passed"), "{output}");
+    assert!(TcpStream::connect(&metrics_addr).is_err());
+    drop(scrape);
+
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    config_to(&dir, &slow);
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &metrics_addr],
+        &[],
+        &addr,
+    );
+    let client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let response = client.join().unwrap();
+    let (code, _, output) = exit_within(child, Duration::from_secs(5));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+    assert!(response.ends_with("slow ok"), "{response}");
+    assert_eq!(code, Some(0), "{output}");
 }

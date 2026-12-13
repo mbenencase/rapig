@@ -1276,6 +1276,21 @@ mod tests {
     }
 
     #[test]
+    fn test_readme_documents_the_metrics() {
+        let readme = include_str!("../README.md");
+        for part in [
+            "--metrics-addr",
+            "RAPIG_METRICS_ADDR",
+            "rapig_http_requests_total",
+            "rapig_http_request_duration_seconds",
+            "rapig_http_requests_in_flight",
+            "rapig_upstream_errors_total",
+        ] {
+            assert!(readme.contains(part), "{part} is missing in the README");
+        }
+    }
+
+    #[test]
     fn test_readme_lists_every_gateway_answer_in_check_order() {
         let readme = include_str!("../README.md");
         let (_, answers) = readme
