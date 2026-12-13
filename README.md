@@ -24,12 +24,31 @@ Each startup setting is read from its flag, then from its environment variable, 
 | Config file path | `--config <path>` | `RAPIG_CONFIG` | `./config.json` |
 | Log level | `--log-level <level>` | `RAPIG_LOG_LEVEL` | `info` |
 | Shutdown timeout | `--shutdown-timeout <seconds>` | `RAPIG_SHUTDOWN_TIMEOUT` | `25` |
+| TLS certificate chain, PEM | `--tls-cert <path>` | `RAPIG_TLS_CERT` | none: plain HTTP |
+| TLS private key, PEM | `--tls-key <path>` | `RAPIG_TLS_KEY` | none: plain HTTP |
 
 A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case. The shutdown timeout is a whole number of seconds from `0` to `3600`, and the `Gateway listening on` log line shows the value in use as `gateway.shutdown_timeout_s`.
 
 `--help` prints the settings and `--version` prints the version. Both exit with code `0`.
 
 A startup problem, such as an unknown flag, a config that does not load or a listen address that cannot be bound, is written as one JSON `ERROR` log line and the gateway exits with code `1`.
+
+### TLS
+
+With `--tls-cert` and `--tls-key`, or `RAPIG_TLS_CERT` and `RAPIG_TLS_KEY`, the gateway serves HTTPS itself:
+
+```sh
+rapig --tls-cert /etc/rapig/tls/cert.pem --tls-key /etc/rapig/tls/key.pem
+```
+
+- Both settings are needed. Only one of them stops the start with one error log line that names both.
+- `--tls-cert` names a PEM file with the certificate chain, the server certificate first. `--tls-key` names a PEM file with its private key, in PKCS#8, PKCS#1 or SEC1 form. A file that cannot be read, a certificate file with no certificate, a key file with no private key, or a key that does not belong to the certificate stops the start with one error log line that names the path as `gateway.tls_cert` or `gateway.tls_key` and the cause, never a line of the key.
+- The listener then speaks only HTTPS, with TLS 1.2 and 1.3 and the default cipher suites of `rustls`, and HTTP/2 or HTTP/1.1 chosen by ALPN. A plain HTTP request to it gets no HTTP answer, so health probes must use HTTPS too. There is no redirect from HTTP to HTTPS, no client certificate check, and the files are read once at startup: a new certificate needs a restart.
+- A client has 10 seconds to finish its TLS handshake, or its connection is closed. A slow handshake never delays other clients, and a failed one writes no log line above `DEBUG`.
+- `X-Forwarded-Proto` tells the upstream the truth: `https` for a request that came over TLS, `http` for one that did not, whatever the client wrote in that header.
+- Shutdown works as on plain connections: the listener closes, requests in flight are answered in full, and the shutdown timeout and a second signal end the drain.
+
+The `Gateway listening on` log line holds `"gateway.tls":true` when the gateway serves HTTPS, and `false` otherwise.
 
 ### Shutdown
 

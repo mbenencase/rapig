@@ -89,6 +89,8 @@ fn spawn_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Child
         .env_remove("RAPIG_CONFIG")
         .env_remove("RAPIG_LOG_LEVEL")
         .env_remove("RAPIG_SHUTDOWN_TIMEOUT")
+        .env_remove("RAPIG_TLS_CERT")
+        .env_remove("RAPIG_TLS_KEY")
         .envs(variables.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -593,6 +595,10 @@ fn test_help_prints_the_settings_and_exits_with_zero() {
         "--shutdown-timeout",
         "RAPIG_SHUTDOWN_TIMEOUT",
         "[default: 25]",
+        "--tls-cert",
+        "RAPIG_TLS_CERT",
+        "--tls-key",
+        "RAPIG_TLS_KEY",
     ] {
         assert!(stdout.contains(part), "{part} is missing in {stdout}");
     }
@@ -1269,41 +1275,52 @@ fn marker_config(dir: &Path, upstream: &str) {
     .unwrap();
 }
 
+type MarkerRequest = (String, Vec<(&'static str, String)>, u16);
+
+fn marker_requests() -> Vec<MarkerRequest> {
+    let key = |marker: &str| vec![("x-key", marker.to_string())];
+    let bearer = |token: String| vec![("authorization", format!("Bearer {token}"))];
+    vec![
+        ("/variable".into(), key(MARKERS[0]), 200),
+        ("/file".into(), key(MARKERS[1]), 200),
+        ("/plain".into(), key(MARKERS[2]), 200),
+        ("/variable".into(), key(MARKERS[3]), 401),
+        (
+            format!("/plain?q={}", MARKERS[6]),
+            vec![
+                ("x-key", MARKERS[2].to_string()),
+                ("authorization", format!("Bearer {}", MARKERS[4])),
+                ("cookie", format!("session={}", MARKERS[5])),
+            ],
+            200,
+        ),
+        (format!("/dead?q={}", MARKERS[8]), vec![], 502),
+        (
+            "/jwt".into(),
+            bearer(marker_token(JWT_MARKER_KEY.as_bytes())),
+            200,
+        ),
+        (
+            "/jwt".into(),
+            bearer(marker_token(b"another-test-only-key-of-32-byte")),
+            401,
+        ),
+    ]
+}
+
 fn send_marker_requests(addr: &str) {
-    let expect = |response: String, status: &str| {
+    for (path, headers, status) in marker_requests() {
+        let headers: Vec<String> = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect();
+        let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let response = get(addr, &path, &headers);
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "{response}"
         );
-    };
-    let key = |marker: &str| format!("x-key: {marker}");
-    expect(get(addr, "/variable", &[&key(MARKERS[0])]), "200");
-    expect(get(addr, "/file", &[&key(MARKERS[1])]), "200");
-    expect(get(addr, "/plain", &[&key(MARKERS[2])]), "200");
-    expect(get(addr, "/variable", &[&key(MARKERS[3])]), "401");
-    expect(
-        get(
-            addr,
-            &format!("/plain?q={}", MARKERS[6]),
-            &[
-                &key(MARKERS[2]),
-                &format!("Authorization: Bearer {}", MARKERS[4]),
-                &format!("Cookie: session={}", MARKERS[5]),
-            ],
-        ),
-        "200",
-    );
-    expect(get(addr, &format!("/dead?q={}", MARKERS[8]), &[]), "502");
-    let valid = marker_token(JWT_MARKER_KEY.as_bytes());
-    let refused = marker_token(b"another-test-only-key-of-32-byte");
-    expect(
-        get(addr, "/jwt", &[&format!("Authorization: Bearer {valid}")]),
-        "200",
-    );
-    expect(
-        get(addr, "/jwt", &[&format!("Authorization: Bearer {refused}")]),
-        "401",
-    );
+    }
 }
 
 fn assert_no_marker(output: &str) {
@@ -1400,4 +1417,324 @@ fn test_cors_star_with_credentials_exits_with_one_error_line() {
     assert_eq!(code, Some(1), "{output}");
     assert_one_error_line(&output, &["endpoints[0].cors.allow_credentials"]);
     assert!(!output.contains("Invalid CORS configuration"), "{output}");
+}
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn tls_args<'a>(addr: &'a str, cert: &'a str, key: &'a str) -> Vec<&'a str> {
+    vec!["--listen-addr", addr, "--tls-cert", cert, "--tls-key", key]
+}
+
+fn tls_client(addr: &str, http1: bool) -> reqwest::Client {
+    let cert = reqwest::Certificate::from_pem(&fs::read(fixture("tls-cert.pem")).unwrap()).unwrap();
+    let mut builder = reqwest::Client::builder()
+        .tls_certs_only([cert])
+        .resolve("localhost", addr.parse().unwrap())
+        .retry(reqwest::retry::never());
+    if http1 {
+        builder = builder.http1_only();
+    }
+    builder.build().unwrap()
+}
+
+fn https_url(addr: &str, path: &str) -> String {
+    let port = addr.rsplit(':').next().unwrap();
+    format!("https://localhost:{port}{path}")
+}
+
+fn key_lines(name: &str) -> Vec<String> {
+    fs::read_to_string(fixture(name))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn assert_no_key_line(output: &str) {
+    for name in ["tls-key.pem", "jwt-es256-private.pem"] {
+        for line in key_lines(name) {
+            assert!(!output.contains(&line), "a line of {name} is in {output}");
+        }
+    }
+}
+
+fn listening_line(output: &str) -> &str {
+    output
+        .lines()
+        .find(|line| line.contains("Gateway listening on"))
+        .unwrap_or_else(|| panic!("{output}"))
+}
+
+#[test]
+fn test_tls_settings_serve_https_only() {
+    let dir = work_dir("tls-serves");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &tls_args(&addr, &cert, &key), &[], &addr);
+    runtime.block_on(async {
+        for (path, http1) in [("/healthz", false), ("/readyz", true)] {
+            let response = tls_client(&addr, http1)
+                .get(https_url(&addr, path))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(response.headers().contains_key("x-request-id"));
+            assert_eq!(response.text().await.unwrap(), "ok");
+        }
+    });
+    let plain = get(&addr, "/healthz", &[]);
+    assert!(!plain.starts_with("HTTP/"), "{plain}");
+    let mut stalled = TcpStream::connect(&addr).unwrap();
+    stalled.write_all(b"\x16\x03\x01\x00\x05hello").unwrap();
+    drop(stalled);
+    sleep(Duration::from_millis(100));
+    let output = output_of(child);
+    assert!(
+        listening_line(&output).contains(r#""gateway.tls":true"#),
+        "{output}"
+    );
+    assert_eq!(output.lines().count(), 1, "{output}");
+
+    let addr = free_addr();
+    let variables = [
+        ("RAPIG_TLS_CERT", cert.as_str()),
+        ("RAPIG_TLS_KEY", key.as_str()),
+    ];
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &variables, &addr);
+    runtime.block_on(async {
+        let response = tls_client(&addr, false)
+            .get(https_url(&addr, "/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    });
+    drop(child);
+
+    let addr = free_addr();
+    let variables = [
+        ("RAPIG_TLS_CERT", "missing.pem"),
+        ("RAPIG_TLS_KEY", key.as_str()),
+    ];
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--tls-cert", &cert],
+        &variables,
+        &addr,
+    );
+    runtime.block_on(async {
+        let response = tls_client(&addr, false)
+            .get(https_url(&addr, "/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    });
+    drop(child);
+}
+
+#[test]
+fn test_without_tls_settings_the_gateway_serves_plain_http() {
+    let dir = work_dir("tls-off");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    for variables in [
+        &[][..],
+        &[("RAPIG_TLS_CERT", ""), ("RAPIG_TLS_KEY", "")][..],
+    ] {
+        let addr = free_addr();
+        let child = serving_gateway(&dir, &["--listen-addr", &addr], variables, &addr);
+        let response = get(&addr, "/healthz", &[]);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let output = output_of(child);
+        assert!(
+            listening_line(&output).contains(r#""gateway.tls":false"#),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn test_one_tls_setting_alone_exits_with_one_error_line() {
+    let dir = work_dir("tls-one-setting");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    type Variables<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&[&str], Variables); 4] = [
+        (&["--tls-cert", "a.pem"], &[]),
+        (&["--tls-key=k.pem"], &[]),
+        (&[], &[("RAPIG_TLS_KEY", "k.pem")]),
+        (&[], &[("RAPIG_TLS_CERT", ""), ("RAPIG_TLS_KEY", "k.pem")]),
+    ];
+
+    for (args, variables) in cases {
+        let (code, output) = run_gateway(&dir, args, variables);
+        assert_eq!(code, Some(1), "{output}");
+        assert_one_error_line(&output, &["--tls-cert", "--tls-key"]);
+    }
+}
+
+#[test]
+fn test_unusable_tls_files_exit_with_one_error_line_without_the_key() {
+    let dir = work_dir("tls-bad-files");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    fs::write(dir.join("hello.pem"), "hello").unwrap();
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+    let other_key = fixture("jwt-es256-private.pem");
+    let cases = [
+        (
+            "missing.pem",
+            key.as_str(),
+            r#""gateway.tls_cert":"missing.pem""#,
+            "No such file or directory",
+        ),
+        (
+            "hello.pem",
+            key.as_str(),
+            r#""gateway.tls_cert":"hello.pem""#,
+            "no certificate found",
+        ),
+        (
+            cert.as_str(),
+            cert.as_str(),
+            "gateway.tls_key",
+            "no private key found",
+        ),
+        (
+            cert.as_str(),
+            other_key.as_str(),
+            "gateway.tls_key",
+            "does not match",
+        ),
+    ];
+
+    for (cert, key, field, cause) in cases {
+        let addr = free_addr();
+        let (code, output) = run_gateway(&dir, &tls_args(&addr, cert, key), &[]);
+        assert_eq!(code, Some(1), "{output}");
+        assert_one_error_line(&output, &[field, cause]);
+        assert_no_key_line(&output);
+    }
+}
+
+#[test]
+fn test_tls_shutdown_drains_like_plain_connections() {
+    let dir = work_dir("tls-drain");
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    config_to(&dir, &slow);
+
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &tls_args(&addr, &cert, &key), &[], &addr);
+    let client = tls_client(&addr, false);
+    let in_flight = runtime.spawn(client.get(https_url(&addr, "/up")).send());
+    accepted
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request did not reach the upstream");
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    sleep(Duration::from_millis(200));
+    let refused = TcpStream::connect(&addr);
+    let response = runtime.block_on(in_flight).unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(runtime.block_on(response.text()).unwrap(), "slow ok");
+    let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+    assert!(
+        refused.is_err(),
+        "a new connection was accepted while draining"
+    );
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(5), "{output}");
+
+    let (silent, accepted) = upstream(None);
+    config_to(&dir, &silent);
+    let addr = free_addr();
+    let mut args = tls_args(&addr, &cert, &key);
+    args.extend(["--shutdown-timeout", "1"]);
+    let child = serving_gateway(&dir, &args, &[], &addr);
+    let client = tls_client(&addr, true);
+    let _in_flight = runtime.spawn(client.get(https_url(&addr, "/up")).send());
+    accepted
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request did not reach the upstream");
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    let drained = exited - signalled;
+    assert!(drained >= Duration::from_secs(1), "{drained:?} {output}");
+    assert!(drained < Duration::from_secs(4), "{drained:?} {output}");
+    assert!(output.contains("Shutdown timeout passed"), "{output}");
+
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &tls_args(&addr, &cert, &key), &[], &addr);
+    let client = tls_client(&addr, true);
+    let response = runtime
+        .block_on(client.get(https_url(&addr, "/healthz")).send())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+    drop(client);
+}
+
+#[test]
+fn test_tls_trace_logs_hold_no_marker_and_no_key() {
+    let dir = work_dir("tls-marker-logs");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    marker_config(&dir, &upstream);
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+    let addr = free_addr();
+    let mut args = tls_args(&addr, &cert, &key);
+    args.extend(["--log-level", "trace"]);
+    let child = serving_gateway(
+        &dir,
+        &args,
+        &[
+            ("RAPIG_MARKER_KEY", MARKERS[0]),
+            ("RAPIG_MARKER_JWT", JWT_MARKER_KEY),
+        ],
+        &addr,
+    );
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        for http1 in [true, false] {
+            let client = tls_client(&addr, http1);
+            for (path, headers, status) in marker_requests() {
+                let mut request = client.get(https_url(&addr, &path));
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), status, "{path}");
+                let expected = if http1 {
+                    reqwest::Version::HTTP_11
+                } else {
+                    reqwest::Version::HTTP_2
+                };
+                assert_eq!(response.version(), expected);
+            }
+        }
+    });
+    let output = output_of(child);
+
+    assert_no_marker(&output);
+    assert_no_key_line(&output);
+    assert_eq!(
+        output.matches(r#""http.status_code":502"#).count(),
+        2,
+        "{output}"
+    );
+    assert!(output.contains(r#""level":"TRACE""#), "{output}");
 }

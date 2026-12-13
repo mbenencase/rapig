@@ -1,4 +1,5 @@
 mod parser;
+mod tls;
 
 use axum::body::Body;
 use axum::{
@@ -13,7 +14,7 @@ use parser::Config;
 use std::{
     collections::HashMap,
     io::Write,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr},
     process::ExitCode,
     sync::{
         Arc, Mutex,
@@ -21,6 +22,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tls::Peer;
 use tokio::sync::Semaphore;
 use tower::{Layer, ServiceExt, util::MapRequestLayer};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -568,6 +570,7 @@ struct Settings {
     config_path: String,
     log_level: tracing::Level,
     shutdown_timeout: u64,
+    tls: Option<(String, String)>,
 }
 
 enum Startup {
@@ -585,6 +588,8 @@ Options:
   --log-level <level>   One of trace, debug, info, warn, error [env: RAPIG_LOG_LEVEL] [default: {DEFAULT_LOG_LEVEL}]
   --shutdown-timeout <seconds>
                         Seconds to let in-flight requests finish after SIGTERM or SIGINT, from 0 to {MAX_SHUTDOWN_TIMEOUT_SECS} [env: RAPIG_SHUTDOWN_TIMEOUT] [default: {DEFAULT_SHUTDOWN_TIMEOUT}]
+  --tls-cert <path>     TLS certificate chain, PEM; with --tls-key the gateway serves only HTTPS [env: RAPIG_TLS_CERT] [default: none, plain HTTP]
+  --tls-key <path>      TLS private key, PEM; with --tls-cert the gateway serves only HTTPS [env: RAPIG_TLS_KEY] [default: none, plain HTTP]
   --help                Print this help
   --version             Print the version"
     )
@@ -620,6 +625,8 @@ fn resolve_settings() -> Result<Startup, String> {
     let mut config_path = None;
     let mut log_level = None;
     let mut shutdown_timeout = None;
+    let mut tls_cert = None;
+    let mut tls_key = None;
 
     let mut args = std::env::args_os()
         .skip(1)
@@ -641,6 +648,8 @@ fn resolve_settings() -> Result<Startup, String> {
             "--config" => &mut config_path,
             "--log-level" => &mut log_level,
             "--shutdown-timeout" => &mut shutdown_timeout,
+            "--tls-cert" => &mut tls_cert,
+            "--tls-key" => &mut tls_key,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = inline_value.or_else(|| args.next().filter(|next| !next.starts_with("--")));
@@ -650,13 +659,28 @@ fn resolve_settings() -> Result<Startup, String> {
         *setting = Some(value);
     }
 
-    let or_variable = |flag: Option<String>, variable: &str, default: &str| {
+    let optional = |flag: Option<String>, variable: &str| {
         flag.or_else(|| {
             std::env::var_os(variable)
                 .filter(|value| !value.is_empty())
                 .map(|value| value.to_string_lossy().into_owned())
         })
-        .unwrap_or_else(|| default.to_string())
+    };
+    let or_variable = |flag: Option<String>, variable: &str, default: &str| {
+        optional(flag, variable).unwrap_or_else(|| default.to_string())
+    };
+    let tls = match (
+        optional(tls_cert, "RAPIG_TLS_CERT"),
+        optional(tls_key, "RAPIG_TLS_KEY"),
+    ) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "`--tls-cert` and `--tls-key` must be set together, by flag or by RAPIG_TLS_CERT and RAPIG_TLS_KEY"
+                    .to_string(),
+            );
+        }
     };
 
     Ok(Startup::Run(Settings {
@@ -672,6 +696,7 @@ fn resolve_settings() -> Result<Startup, String> {
             "RAPIG_SHUTDOWN_TIMEOUT",
             DEFAULT_SHUTDOWN_TIMEOUT,
         ))?,
+        tls,
     }))
 }
 
@@ -779,6 +804,29 @@ async fn run() -> ExitCode {
         }
     };
 
+    let acceptor = match &settings.tls {
+        None => None,
+        Some((cert, key)) => match tls::acceptor(cert, key) {
+            Ok(acceptor) => Some(acceptor),
+            Err(tls::TlsError::Cert(cause)) => {
+                tracing::error!(
+                    "gateway.tls_cert" = %cert,
+                    "error" = %cause,
+                    "Failed to load the TLS certificate"
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(tls::TlsError::Key(cause)) => {
+                tracing::error!(
+                    "gateway.tls_key" = %key,
+                    "error" = %cause,
+                    "Failed to load the TLS key"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
     let listener = match tokio::net::TcpListener::bind(&settings.listen_addr).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -793,20 +841,20 @@ async fn run() -> ExitCode {
 
     tracing::info!(
         "gateway.shutdown_timeout_s" = settings.shutdown_timeout,
+        "gateway.tls" = acceptor.is_some(),
         "Gateway listening on {}",
         settings.listen_addr
     );
 
     let (drain, draining) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = draining.await;
-    })
-    .into_future();
-    tokio::pin!(server);
+    let mut server = match acceptor {
+        None => serve(listener, app, draining),
+        Some(acceptor) => serve(
+            tls::TlsListener::new(listener, acceptor, tls::HANDSHAKE_TIMEOUT),
+            app,
+            draining,
+        ),
+    };
 
     let served = tokio::select! {
         served = &mut server => served,
@@ -836,6 +884,23 @@ async fn run() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+type Serving = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+
+fn serve<L>(listener: L, app: Router, draining: tokio::sync::oneshot::Receiver<()>) -> Serving
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+    Peer: for<'a> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
+{
+    Box::pin(
+        axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+            .with_graceful_shutdown(async {
+                let _ = draining.await;
+            })
+            .into_future(),
+    )
 }
 
 fn upstream_client(connect_ms: u64) -> reqwest::ClientBuilder {
@@ -949,6 +1014,7 @@ fn set_forwarded_headers(
     headers: &mut HeaderMap,
     client_ip: Option<IpAddr>,
     host: Option<HeaderValue>,
+    scheme: &'static str,
 ) {
     let from_client: Vec<HeaderName> = headers
         .keys()
@@ -967,7 +1033,7 @@ fn set_forwarded_headers(
     {
         headers.insert("x-forwarded-for", value);
     }
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
     if let Some(host) = host {
         headers.insert("x-forwarded-host", host);
     }
@@ -1171,10 +1237,16 @@ async fn endpoint_handler(
     }
 
     let route = &state.routes[index];
-    let client_ip = req
+    let peer = req
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_canonical());
+        .get::<ConnectInfo<Peer>>()
+        .map(|ConnectInfo(peer)| *peer);
+    let client_ip = peer.map(|peer| peer.addr.ip().to_canonical());
+    let scheme = if peer.is_some_and(|peer| peer.tls) {
+        "https"
+    } else {
+        "http"
+    };
 
     if let Some(limiter) = &route.limiter
         && let Err(retry_after) = limiter.take(rate_limit_client(client_ip), Instant::now())
@@ -1284,7 +1356,7 @@ async fn endpoint_handler(
     if let Some(request_id) = request_id {
         headers.insert(REQUEST_ID.clone(), request_id);
     }
-    set_forwarded_headers(&mut headers, client_ip, forwarded_host);
+    set_forwarded_headers(&mut headers, client_ip, forwarded_host, scheme);
 
     let retries = endpoint
         .retries
@@ -1514,6 +1586,7 @@ async fn endpoint_handler(
 mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
+    use std::net::SocketAddr;
     use std::sync::{Mutex, OnceLock};
     use tower::ServiceExt;
 
@@ -1624,12 +1697,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap()
+            axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+                .await
+                .unwrap()
         });
         addr
     }
@@ -3122,7 +3192,9 @@ mod tests {
     fn from_peer(method: &str, uri: &str, peer: &str) -> Request<Body> {
         let mut request = with_method(method, uri);
         let addr = SocketAddr::new(peer.parse().unwrap(), 40000);
-        request.extensions_mut().insert(ConnectInfo(addr));
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(Peer { addr, tls: false }));
         request
     }
 
@@ -6355,6 +6427,176 @@ mod tests {
             ["*"]
         );
         assert!(mock.heads.lock().unwrap()[0].starts_with("OPTIONS /none HTTP/1.1"));
+    }
+
+    async fn serve_tls_gateway(app: Router, handshake_timeout: Duration) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let Ok(acceptor) = tls::acceptor(&fixture("tls-cert.pem"), &fixture("tls-key.pem")) else {
+            panic!("the TLS fixtures must load");
+        };
+        tokio::spawn(async move {
+            axum::serve(
+                tls::TlsListener::new(listener, acceptor, handshake_timeout),
+                app.into_make_service_with_connect_info::<Peer>(),
+            )
+            .await
+            .unwrap()
+        });
+        addr
+    }
+
+    fn trusting_client(builder: reqwest::ClientBuilder) -> reqwest::Client {
+        let cert = std::fs::read(fixture("tls-cert.pem")).unwrap();
+        builder
+            .tls_certs_only([reqwest::Certificate::from_pem(&cert).unwrap()])
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_tls_listener_serves_http2_and_http1_to_a_trusting_client() {
+        let gateway = serve_tls_gateway(
+            gateway_to(spawn_echo_upstream().await),
+            tls::HANDSHAKE_TIMEOUT,
+        )
+        .await;
+        let url = format!("https://localhost:{}/healthz", gateway.port());
+        let resolve = |builder: reqwest::ClientBuilder| builder.resolve("localhost", gateway);
+
+        let response = trusting_client(resolve(upstream_client(1000)))
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("x-request-id"));
+        assert_eq!(response.text().await.unwrap(), "ok");
+
+        let response = trusting_client(resolve(upstream_client(1000)).http1_only())
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_11);
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let refused = resolve(upstream_client(1000))
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn test_x_forwarded_proto_follows_the_connection() {
+        let upstream = spawn_echo_upstream().await;
+        let tls_gateway = serve_tls_gateway(gateway_to(upstream), tls::HANDSHAKE_TIMEOUT).await;
+        let plain_gateway = serve_gateway(gateway_to(upstream)).await;
+        let client = trusting_client(upstream_client(1000));
+
+        for sent in [None, Some("http"), Some("https")] {
+            let mut request = client.get(format!("https://127.0.0.1:{}/up", tls_gateway.port()));
+            if let Some(sent) = sent {
+                request = request.header("x-forwarded-proto", sent);
+            }
+            let upstream_saw = request.send().await.unwrap().text().await.unwrap();
+            assert!(
+                upstream_saw.contains("x-forwarded-proto: https\n"),
+                "{upstream_saw}"
+            );
+            assert!(
+                upstream_saw.contains("x-forwarded-for: 127.0.0.1\n"),
+                "{upstream_saw}"
+            );
+            assert_eq!(upstream_saw.matches("x-forwarded-proto").count(), 1);
+
+            let mut request = "GET /up HTTP/1.1\r\nHost: g\r\nConnection: close\r\n".to_string();
+            if let Some(sent) = sent {
+                request.push_str(&format!("x-forwarded-proto: {sent}\r\n"));
+            }
+            request.push_str("\r\n");
+            let response = raw_bytes_within(plain_gateway, request.as_bytes()).await;
+            assert!(response.contains("x-forwarded-proto: http\n"), "{response}");
+            assert_eq!(response.matches("x-forwarded-proto").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_stalled_handshake_is_closed_and_blocks_nobody() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gateway = serve_tls_gateway(
+            gateway_to(spawn_echo_upstream().await),
+            Duration::from_millis(300),
+        )
+        .await;
+        let client = trusting_client(upstream_client(1000));
+        let url = format!("https://127.0.0.1:{}/healthz", gateway.port());
+
+        let started = Instant::now();
+        let mut stalled = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(1), client.get(&url).send())
+            .await
+            .expect("a TLS request waited for the stalled handshake")
+            .unwrap();
+        assert_eq!(answered.status(), StatusCode::OK);
+        let mut buffer = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut buffer))
+            .await
+            .expect("the stalled connection was not closed");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        let closed_after = started.elapsed();
+        assert!(
+            closed_after >= Duration::from_millis(300),
+            "{closed_after:?}"
+        );
+        assert!(closed_after < Duration::from_secs(2), "{closed_after:?}");
+
+        let mut plain = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: g\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), plain.read_to_end(&mut response))
+            .await
+            .expect("the plain connection was not closed");
+        assert!(!response.starts_with(b"HTTP/"), "{response:?}");
+
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_every_check_behaves_the_same_over_tls() {
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/locked",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "http://{upstream}", "path": "/limited",
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }} }}"#
+        ));
+        let gateway = serve_tls_gateway(app, tls::HANDSHAKE_TIMEOUT).await;
+        let client = trusting_client(upstream_client(1000));
+        let url = |path: &str| format!("https://127.0.0.1:{}{path}", gateway.port());
+
+        let response = client.get(url("/locked")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key("x-request-id"));
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(client.get(url("/limited")).send().await.unwrap().status());
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
+
+        let over = format!("/{}", "a".repeat(8192));
+        let response = client.get(url(&over)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::URI_TOO_LONG);
     }
 
     #[tokio::test]
