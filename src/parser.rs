@@ -735,6 +735,35 @@ mod tests {
     }
 
     #[test]
+    fn test_readme_lists_every_gateway_answer_in_check_order() {
+        let readme = include_str!("../README.md");
+        let (_, answers) = readme
+            .split_once("## Gateway answers")
+            .expect("the README must hold the gateway answers");
+        let rows: Vec<&str> = answers
+            .lines()
+            .take_while(|line| !line.starts_with("## "))
+            .filter(|line| line.starts_with("| "))
+            .collect();
+
+        let checks = [
+            ("path", "400"),
+            ("endpoint match", "404"),
+            ("method", "405"),
+            ("rate limit", "429"),
+            ("auth", "401"),
+            ("concurrency limits", "503"),
+            ("body size", "413"),
+            ("upstream", "502"),
+            ("upstream", "504"),
+        ];
+        assert_eq!(rows.len(), checks.len() + 2, "{rows:?}");
+        for (row, (check, status)) in rows[2..].iter().zip(checks) {
+            assert!(row.contains(&format!("| {check} | `{status}` |")), "{row}");
+        }
+    }
+
+    #[test]
     fn test_empty_endpoints_list_loads() {
         let config = parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap();
 

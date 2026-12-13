@@ -145,6 +145,24 @@ The gateway now answers `/healthz` and `/readyz` itself. An upstream route at `/
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
+## Gateway answers
+
+The gateway checks each proxied request in this order, and the first check that fails gives the answer. Every answer carries `x-request-id`, and only `405` and `429` carry a header of their own.
+
+| Order | Check | Status | Cause |
+| --- | --- | --- | --- |
+| 1 | path | `400` | The request path holds a `.` or `..` segment, also when written as `%2e`. |
+| 2 | endpoint match | `404` | No endpoint `path` matches the request path. |
+| 3 | method | `405` | The endpoint has `methods` and the request method is not in it. The answer carries `Allow`. |
+| 4 | rate limit | `429` | The client's bucket for the endpoint is empty. The answer carries `Retry-After`. |
+| 5 | auth | `401` | The endpoint has `auth` and the request lacks the header or holds a wrong value. |
+| 6 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
+| 7 | body size | `413` | The request body is larger than `max_body_bytes`. |
+| 8 | upstream | `502` | The upstream call failed for a reason other than a timeout, such as a refused connection. |
+| 8 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
+
+A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
+
 ## Roadmap
 
 See [ROADMAP.md](./ROADMAP.md).

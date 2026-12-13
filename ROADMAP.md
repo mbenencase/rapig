@@ -23,6 +23,11 @@ What works today:
 - Forwarded headers: sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` on upstream requests and drops the forwarding headers a client sends.
 - Request IDs: keeps a valid `x-request-id` or generates a UUID v4, forwards it upstream and returns it on every response.
 - Rejects request bodies larger than `max_body_bytes` with `413`.
+- Timeouts: a connect, a response and a total timeout per endpoint, `5000`, `30000` and `60000` ms by default; a timeout before the response headers answers `504`.
+- Graceful shutdown: on `SIGTERM` or `SIGINT` the gateway stops accepting connections and drains in-flight requests for up to `--shutdown-timeout` (`RAPIG_SHUTDOWN_TIMEOUT`, `25` seconds by default), and a second signal ends the drain.
+- Concurrency limits: a global and a per-endpoint `max_concurrent_requests`; a request over a full limit gets `503` at once.
+- Rate limiter: a token bucket per client and per endpoint with `rate_limit`; a client over the limit gets `429` with `Retry-After`.
+- Health routes: `/healthz` (liveness) and `/readyz` (readiness) answer `200` from the gateway itself.
 - Emits JSON logs with the request ID as `trace_id`, method, path, status code, latency and upstream URL.
 - Reports a startup failure in one error log line and exits with code `1`.
 - CI runs formatter, linter and tests on pull requests to `development`.
@@ -53,11 +58,11 @@ Defects in the existing code. These come first because every later feature build
 
 ## Milestone 2: Resilience
 
-- [ ] Timeouts and deadlines: connect timeout, upstream response timeout and total request timeout, configurable per endpoint. The upstream client has no timeout today.
-- [ ] Graceful shutdown: stop accepting connections on `SIGTERM` and `SIGINT`, then drain in-flight requests with a deadline.
-- [ ] Load shedding and backpressure: global and per-endpoint concurrency limits, returning `503` when full.
-- [ ] Rate limiter: per client and per endpoint, returning `429` with `Retry-After`.
-- [ ] Health check: liveness and readiness endpoints for the gateway itself.
+- [x] Timeouts and deadlines: connect timeout, upstream response timeout and total request timeout, configurable per endpoint. The upstream client has no timeout today.
+- [x] Graceful shutdown: stop accepting connections on `SIGTERM` and `SIGINT`, then drain in-flight requests with a deadline.
+- [x] Load shedding and backpressure: global and per-endpoint concurrency limits, returning `503` when full.
+- [x] Rate limiter: per client and per endpoint, returning `429` with `Retry-After`.
+- [x] Health check: liveness and readiness endpoints for the gateway itself.
 - [ ] Retries for idempotent requests with a retry budget.
 - [ ] Circuit breaker per upstream.
 - [ ] Multiple upstream targets per endpoint with load balancing and passive health checks.
