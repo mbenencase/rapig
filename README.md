@@ -147,6 +147,18 @@ With tracing on, the gateway reads the W3C `traceparent` header of each proxied 
 
 With tracing off, `traceparent` and `tracestate` are forwarded like any other header, unchanged. The health routes and the metrics address are never traced.
 
+Each proxied request of a sampled trace makes one span, sent to the collector:
+
+- The span is of kind server and is named `<METHOD> <endpoint path>`, such as `GET /todos`, or `<METHOD>` alone for a request that matched no endpoint. `<METHOD>` is the request method when it is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` and `CONNECT`, and `HTTP` otherwise.
+- It holds three attributes: `http.request.method`, with the method or `_OTHER`; `http.route`, with the `path` of the endpoint as the config writes it, only for a matched request; and `http.response.status_code`, as an integer. Its status is error when the status code is `500` or above, and is left unset otherwise. The resource holds `service.name` `rapig`.
+- A span never holds the request path, a query string, a header value, the client address or the upstream address.
+- One request makes one span, from the moment the gateway received it to the moment the status of its answer is known; the upstream attempts of a retried request make no span of their own. A trace whose caller sent the `sampled` flag `00` is propagated to the upstream but not exported.
+- Spans are sent as OTLP over HTTP in the JSON form, with `POST <endpoint>/v1/traces` and `Content-Type: application/json`. A tracing backend that takes only the binary protobuf form needs an OpenTelemetry Collector in front of it.
+- A finished span waits in a queue of at most 2048 spans. One background task sends them, up to 512 spans per call, when 512 spans wait or 5 seconds after the first one arrived, and gives each call 10 seconds. These values are fixed.
+- A call that fails, because the collector cannot be reached, does not answer in time or answers with a status outside `200` to `299`, a redirect included, drops its spans and is not retried. It writes one `Trace export failed` warning with the number of spans as `gateway.spans_dropped` and either the error, without the URL, as `error` or the status as `gateway.collector_status`. A span finished while the queue is full is dropped at once, and the number of such spans is written as `gateway.spans_dropped` in one `Trace queue is full` warning before the next call.
+- A collector that answers `200` but reports rejected spans in `partialSuccess.rejectedSpans` is reported with one `Trace export was partly rejected` warning, with the number as `gateway.spans_rejected`. Those spans are not sent again.
+- Tracing never delays or fails a request: a span is handed to the queue without waiting, and a request is answered the same whether the collector is up, slow or down.
+
 ## Configuration
 
 The config file is a JSON document. This example uses every field:

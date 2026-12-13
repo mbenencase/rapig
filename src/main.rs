@@ -1,3 +1,4 @@
+mod export;
 mod metrics;
 mod parser;
 mod tls;
@@ -86,7 +87,7 @@ struct AppState {
     global_limit: Option<Arc<Semaphore>>,
     routes: Vec<Route>,
     metrics: metrics::Metrics,
-    tracing: bool,
+    exporter: Option<export::Exporter>,
 }
 
 #[derive(Clone)]
@@ -844,7 +845,18 @@ async fn run() -> ExitCode {
         }
     };
 
-    let (app, metrics_app) = match gateway_routers(config, settings.otlp_endpoint.is_some()) {
+    let exporter = match &settings.otlp_endpoint {
+        None => None,
+        Some(url) => match export::Exporter::start(url.clone(), export::LIMITS) {
+            Ok(exporter) => Some(exporter),
+            Err(e) => {
+                tracing::error!("error" = %e, "Failed to start the trace exporter");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    let (app, metrics_app) = match gateway_routers(config, exporter) {
         Ok(routers) => routers,
         Err(e) => {
             tracing::error!("error" = %e, "Failed to build the upstream clients");
@@ -997,10 +1009,13 @@ fn with_request_id(router: Router) -> Router {
 
 #[cfg(test)]
 fn app_router(config: Config) -> Result<Router, String> {
-    gateway_routers(config, false).map(|(app, _)| app)
+    gateway_routers(config, None).map(|(app, _)| app)
 }
 
-fn gateway_routers(config: Config, tracing: bool) -> Result<(Router, Router), String> {
+fn gateway_routers(
+    config: Config,
+    exporter: Option<export::Exporter>,
+) -> Result<(Router, Router), String> {
     let metrics = metrics::Metrics::new().map_err(|e| format!("metrics: {e}"))?;
     let mut routes = Vec::with_capacity(config.endpoints.len());
     for (index, endpoint) in config.endpoints.iter().enumerate() {
@@ -1053,7 +1068,7 @@ fn gateway_routers(config: Config, tracing: bool) -> Result<(Router, Router), St
         global_limit,
         routes,
         metrics: metrics.clone(),
-        tracing,
+        exporter,
     });
 
     let app = Router::new()
@@ -1224,6 +1239,8 @@ fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
 
 async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response<Body> {
     let started = Instant::now();
+    let start_time = std::time::SystemTime::now();
+    let method = req.method().clone();
     let request_id = req
         .headers()
         .get(&REQUEST_ID)
@@ -1231,8 +1248,9 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -
         .unwrap_or_default()
         .to_string();
     let trace = state
-        .tracing
-        .then(|| trace::Context::from_headers(req.headers()));
+        .exporter
+        .as_ref()
+        .map(|_| trace::Context::from_headers(req.headers()));
     let ids = Ids {
         trace: trace.map_or_else(|| request_id.clone(), |trace| trace.trace_id_hex()),
         request: request_id,
@@ -1241,10 +1259,21 @@ async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -
     let response = route_request(state.clone(), req, ids, trace, &mut matched)
         .await
         .into_response();
+    let elapsed = started.elapsed();
     let endpoint = matched.map(|index| state.config.endpoints[index].path.as_str());
-    state
-        .metrics
-        .observe(endpoint, response.status(), started.elapsed());
+    state.metrics.observe(endpoint, response.status(), elapsed);
+    if let (Some(exporter), Some(trace)) = (&state.exporter, trace)
+        && trace.sampled
+    {
+        exporter.finish(export::Span::new(
+            trace,
+            &method,
+            endpoint,
+            response.status().as_u16(),
+            start_time,
+            elapsed,
+        ));
+    }
     response
 }
 

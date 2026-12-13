@@ -2124,7 +2124,11 @@ const COLLECTOR_OK: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
 
 fn echo_upstream() -> (String, mpsc::Receiver<String>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    echo_upstream_at("127.0.0.1")
+}
+
+fn echo_upstream_at(ip: &str) -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind((ip, 0)).unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let (seen_tx, seen) = mpsc::channel();
     thread::spawn(move || {
@@ -2303,4 +2307,44 @@ fn test_unusable_otlp_endpoint_exits_with_one_error_line_without_the_value() {
             "{output}"
         );
     }
+}
+
+#[test]
+fn test_spans_bypass_the_proxy_variables() {
+    let dir = work_dir("otlp-no-proxy");
+    let (upstream, _seen) = echo_upstream_at("127.0.0.2");
+    up_config(&dir, &upstream);
+    let proxy = collector(COLLECTOR_OK);
+    let collector = collector(COLLECTOR_OK);
+    let proxy_url = format!("http://{}", proxy.addr);
+    let otlp = format!("http://{}", collector.addr);
+    let addr = free_addr();
+    let mut variables = Vec::new();
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        variables.push((name.to_string(), proxy_url.clone()));
+        variables.push((name.to_ascii_lowercase(), proxy_url.clone()));
+    }
+    variables.push(("NO_PROXY".to_string(), "127.0.0.2".to_string()));
+    variables.push(("no_proxy".to_string(), "127.0.0.2".to_string()));
+    let variables: Vec<(&str, &str)> = variables
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &otlp],
+        &variables,
+        &addr,
+    );
+
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (head, body) = collector
+        .bodies
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the collector received no span");
+    assert!(head.starts_with("POST /v1/traces "), "{head}");
+    assert!(body.contains(r#""name":"GET /up""#), "{body}");
+    assert!(proxy.connections.try_recv().is_err());
+    drop(child);
 }

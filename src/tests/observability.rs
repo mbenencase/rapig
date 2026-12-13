@@ -1,13 +1,20 @@
 use super::*;
 
 fn observed(raw_config: &str) -> (Router, Router) {
-    gateway_routers(parse_config_from_str(raw_config).unwrap(), false).unwrap()
+    gateway_routers(parse_config_from_str(raw_config).unwrap(), None).unwrap()
+}
+
+fn exporting(raw_config: &str, collector: &str, limits: export::Limits) -> (Router, Router) {
+    let exporter = export::Exporter::start(otlp_traces_url(collector).unwrap(), limits).unwrap();
+    gateway_routers(parse_config_from_str(raw_config).unwrap(), Some(exporter)).unwrap()
 }
 
 fn traced(raw_config: &str) -> Router {
-    gateway_routers(parse_config_from_str(raw_config).unwrap(), true)
-        .unwrap()
-        .0
+    let limits = export::Limits {
+        interval: Duration::from_secs(3600),
+        ..export::LIMITS
+    };
+    exporting(raw_config, "http://127.0.0.1:1", limits).0
 }
 
 fn traced_with(endpoints: &str) -> Router {
@@ -1158,9 +1165,7 @@ async fn logged_gateway_config() -> String {
 async fn test_every_request_log_line_holds_request_id() {
     captured_logs();
     let config = logged_gateway_config().await;
-    let app = gateway_routers(parse_config_from_str(&config).unwrap(), false)
-        .unwrap()
-        .0;
+    let app = observed(&config).0;
     send(app.clone(), get_request("/open")).await;
 
     for (request_id, request, expected) in refusal_cases("c17-off") {
@@ -1280,4 +1285,857 @@ async fn test_with_tracing_the_request_id_is_kept_as_before() {
         assert_eq!(status, expected);
         assert_eq!(request_ids(&headers), ["c19-refused"]);
     }
+}
+
+#[derive(Clone)]
+enum Answer {
+    Raw(String),
+    Silent,
+    Endless,
+}
+
+fn collector_ok() -> Answer {
+    collector_json(r#"{}"#)
+}
+
+fn collector_json(body: &str) -> Answer {
+    Answer::Raw(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
+fn collector_status(code: u16, location: &str) -> Answer {
+    Answer::Raw(format!(
+        "HTTP/1.1 {code} Answer\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+    ))
+}
+
+struct Received {
+    at: Instant,
+    path: String,
+    head: String,
+    body: String,
+}
+
+#[derive(Clone)]
+struct MockCollector {
+    addr: SocketAddr,
+    received: Arc<Mutex<Vec<Received>>>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl MockCollector {
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn count(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|received| received.body.clone())
+            .collect()
+    }
+
+    fn spans(&self) -> Vec<serde_json::Value> {
+        self.bodies()
+            .iter()
+            .flat_map(|body| spans_of(body))
+            .collect()
+    }
+
+    async fn wait_for_spans(&self, count: usize) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let spans = self.spans();
+            if spans.len() >= count {
+                return spans;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} of {count} spans",
+                spans.len()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+fn spans_of(body: &str) -> Vec<serde_json::Value> {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["resourceSpans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|resource| resource["scopeSpans"].as_array().unwrap().clone())
+        .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
+        .collect()
+}
+
+async fn spawn_collector(
+    answer: impl Fn(usize) -> Answer + Send + Sync + 'static,
+) -> MockCollector {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    captured_logs();
+    let answer = Arc::new(answer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let collector = MockCollector {
+        addr: listener.local_addr().unwrap(),
+        received: Arc::default(),
+        connections: Arc::default(),
+    };
+    let (received, connections) = (collector.received.clone(), collector.connections.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            connections.fetch_add(1, Ordering::SeqCst);
+            let (received, answer) = (received.clone(), answer.clone());
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let head_end = loop {
+                        if let Some(end) = seen.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            break end;
+                        }
+                        match stream.read(&mut chunk).await {
+                            Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                            _ => return,
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    while seen.len() < head_end + 4 + length {
+                        match stream.read(&mut chunk).await {
+                            Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                            _ => return,
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&seen[head_end + 4..head_end + 4 + length])
+                        .into_owned();
+                    seen.drain(..head_end + 4 + length);
+                    let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                    let index = {
+                        let mut received = received.lock().unwrap();
+                        received.push(Received {
+                            at: Instant::now(),
+                            path,
+                            head,
+                            body,
+                        });
+                        received.len() - 1
+                    };
+                    match answer(index) {
+                        Answer::Raw(text) => {
+                            if stream.write_all(text.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        Answer::Silent => {
+                            std::future::pending::<()>().await;
+                        }
+                        Answer::Endless => {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            if stream.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let piece = format!("1000\r\n{}\r\n", " ".repeat(4096));
+                            while stream.write_all(piece.as_bytes()).await.is_ok() {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    collector
+}
+
+fn fast(batch: usize, interval_ms: u64) -> export::Limits {
+    export::Limits {
+        queue: 2048,
+        batch,
+        interval: Duration::from_millis(interval_ms),
+        call: Duration::from_secs(2),
+    }
+}
+
+static EXPORT_LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn log_mark() -> usize {
+    captured_logs().0.lock().unwrap().len()
+}
+
+fn lines_since(mark: usize, message: &str) -> Vec<String> {
+    let message = format!(r#""message":"{message}""#);
+    let logs = captured_logs().0.lock().unwrap();
+    String::from_utf8_lossy(&logs[mark..])
+        .lines()
+        .filter(|line| line.contains(&message))
+        .map(str::to_string)
+        .collect()
+}
+
+async fn wait_for_line(mark: usize, message: &str, parts: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(line) = lines_since(mark, message)
+            .into_iter()
+            .find(|line| parts.iter().all(|part| line.contains(part)))
+        {
+            return line;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {message} line with {parts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn attribute<'a>(span: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    span["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|attribute| attribute["key"] == key)
+        .map(|attribute| &attribute["value"])
+}
+
+fn upstream_saw_traceparent(head: &str) -> String {
+    head.to_ascii_lowercase()
+        .lines()
+        .find_map(|line| line.strip_prefix("traceparent: "))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn keys_of(value: &serde_json::Value, keys: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map {
+                keys.push(key.clone());
+                keys_of(inner, keys);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| keys_of(item, keys)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn test_a_span_is_exported_for_a_continued_trace() {
+    let collector = spawn_collector(|_| collector_ok()).await;
+    let upstream = spawn_mock_answering(
+        ANSWERING,
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (app, _) = exporting(
+        &format!(
+            r#"{{ "endpoints": [
+                {{ "base": "{}", "path": "/todos" }},
+                {{ "base": "http://127.0.0.1:1", "path": "/closed" }}
+            ] }}"#,
+            upstream.url()
+        ),
+        &collector.url(),
+        fast(512, 100),
+    );
+
+    let (status, _, _) = send(
+        app.clone(),
+        with_headers("/todos", &[("traceparent", &w3c_traceparent("01"))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let spans = collector.wait_for_spans(1).await;
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    {
+        let received = collector.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].path, "/v1/traces");
+        assert!(
+            received[0].head.starts_with("post "),
+            "{}",
+            received[0].head
+        );
+        assert!(
+            received[0].head.contains("content-type: application/json"),
+            "{}",
+            received[0].head
+        );
+        let body: serde_json::Value = serde_json::from_str(&received[0].body).unwrap();
+        let resource = &body["resourceSpans"][0];
+        assert_eq!(
+            resource["resource"]["attributes"],
+            serde_json::json!([{ "key": "service.name", "value": { "stringValue": "rapig" } }])
+        );
+        assert_eq!(resource["scopeSpans"][0]["scope"]["name"], "rapig");
+        assert_eq!(
+            resource["scopeSpans"][0]["scope"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    let span = &spans[0];
+    let sent = upstream_saw_traceparent(&last_head(&upstream));
+    assert_eq!(span["traceId"], W3C_TRACE);
+    assert_eq!(span["parentSpanId"], W3C_PARENT);
+    assert_eq!(span["spanId"], span_id_of(&sent));
+    assert_eq!(span["name"], "GET /todos");
+    assert_eq!(span["kind"], 2);
+    assert_eq!(span["status"], serde_json::json!({ "code": 2 }));
+    assert_eq!(
+        attribute(span, "http.response.status_code"),
+        Some(&serde_json::json!({ "intValue": "502" }))
+    );
+
+    let (status, _, _) = send(app, get_request("/closed")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let spans = collector.wait_for_spans(2).await;
+    assert_eq!(spans[1]["status"], serde_json::json!({ "code": 2 }));
+    assert_eq!(spans[1]["name"], "GET /closed");
+    assert_eq!(
+        attribute(&spans[1], "http.response.status_code"),
+        Some(&serde_json::json!({ "intValue": "502" }))
+    );
+}
+
+#[tokio::test]
+async fn test_a_span_of_a_new_trace_joins_the_logs_and_the_upstream() {
+    let collector = spawn_collector(|_| collector_ok()).await;
+    let echo = spawn_echo_upstream().await;
+    let slow = spawn_delayed_upstream(Duration::from_millis(300)).await;
+    let (app, _) = exporting(
+        &format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{echo}", "path": "/up" }},
+                {{ "base": "http://{slow}", "path": "/slow" }}
+            ] }}"#
+        ),
+        &collector.url(),
+        fast(512, 100),
+    );
+
+    let (status, _, upstream_saw) = send(app.clone(), get_with_id("/up", "c21-new-trace")).await;
+    assert_eq!(status, StatusCode::OK);
+    let spans = collector.wait_for_spans(1).await;
+    let span = &spans[0];
+    let object = span.as_object().unwrap();
+    assert!(!object.contains_key("parentSpanId"), "{span}");
+    assert!(!object.contains_key("status"), "{span}");
+    let sent = header_values(&upstream_saw, "traceparent");
+    assert_eq!(span["traceId"], trace_id_of(&sent[0]));
+    let lines = lines_with_request_id("c21-new-trace");
+    assert!(
+        lines[0].contains(&format!(
+            r#""trace_id":"{}""#,
+            span["traceId"].as_str().unwrap()
+        )),
+        "{lines:?}"
+    );
+
+    let (status, _, _) = send(app, get_request("/slow")).await;
+    assert_eq!(status, StatusCode::OK);
+    let spans = collector.wait_for_spans(2).await;
+    let time = |span: &serde_json::Value, key: &str| -> u128 {
+        span[key].as_str().unwrap().parse().unwrap()
+    };
+    for span in &spans {
+        assert!(
+            time(span, "endTimeUnixNano") >= time(span, "startTimeUnixNano"),
+            "{span}"
+        );
+    }
+    let slow_span = &spans[1];
+    assert!(
+        time(slow_span, "endTimeUnixNano") - time(slow_span, "startTimeUnixNano") >= 300_000_000,
+        "{slow_span}"
+    );
+
+    let mut keys = Vec::new();
+    for body in collector.bodies() {
+        keys_of(&serde_json::from_str(&body).unwrap(), &mut keys);
+    }
+    for key in [
+        "resourceSpans",
+        "scopeSpans",
+        "traceId",
+        "spanId",
+        "startTimeUnixNano",
+        "endTimeUnixNano",
+    ] {
+        assert!(keys.iter().any(|seen| seen == key), "{key} in {keys:?}");
+    }
+    assert!(!keys.iter().any(|key| key.contains('_')), "{keys:?}");
+}
+
+#[tokio::test]
+async fn test_spans_go_to_v1_traces_under_the_base_address() {
+    let echo = spawn_echo_upstream().await;
+    let config = format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#);
+    for (suffix, path) in [("/", "/v1/traces"), ("/otlp", "/otlp/v1/traces")] {
+        let collector = spawn_collector(|_| collector_ok()).await;
+        let (app, _) = exporting(
+            &config,
+            &format!("{}{suffix}", collector.url()),
+            fast(1, 50),
+        );
+        send(app, get_request("/up")).await;
+        collector.wait_for_spans(1).await;
+        assert_eq!(collector.received.lock().unwrap()[0].path, path);
+    }
+}
+
+#[tokio::test]
+async fn test_a_span_holds_nothing_from_the_request_but_method_route_and_status() {
+    let collector = spawn_collector(|_| collector_ok()).await;
+    let echo = spawn_echo_upstream().await;
+    let (app, _) = exporting(
+        &format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{echo}", "path": "/todos" }},
+                {{ "base": "http://user:hunter13@127.0.0.1:1", "path": "/dead" }}
+            ] }}"#
+        ),
+        &collector.url(),
+        fast(512, 50),
+    );
+
+    send(app.clone(), get_request("/todos/1")).await;
+    send(app.clone(), get_request("/nope")).await;
+    send(app.clone(), with_method("PURGE", "/todos")).await;
+    send(
+        app.clone(),
+        with_headers(
+            "/todos/hunter7?token=hunter8",
+            &[
+                ("authorization", "Bearer hunter9"),
+                ("cookie", "hunter10"),
+                ("x-request-id", "hunter11"),
+                ("tracestate", "hunter12=1"),
+            ],
+        ),
+    )
+    .await;
+    send(app.clone(), get_request("/dead")).await;
+    let spans = collector.wait_for_spans(5).await;
+
+    let by_name = |name: &str| -> Vec<&serde_json::Value> {
+        spans.iter().filter(|span| span["name"] == name).collect()
+    };
+    assert_eq!(by_name("GET /todos").len(), 2, "{spans:?}");
+    assert_eq!(
+        attribute(by_name("GET /todos")[0], "http.route"),
+        Some(&serde_json::json!({ "stringValue": "/todos" }))
+    );
+    let unmatched = by_name("GET");
+    assert_eq!(unmatched.len(), 1, "{spans:?}");
+    assert_eq!(attribute(unmatched[0], "http.route"), None);
+    assert_eq!(
+        attribute(unmatched[0], "http.response.status_code"),
+        Some(&serde_json::json!({ "intValue": "404" }))
+    );
+    let other = by_name("HTTP /todos");
+    assert_eq!(other.len(), 1, "{spans:?}");
+    assert_eq!(
+        attribute(other[0], "http.request.method"),
+        Some(&serde_json::json!({ "stringValue": "_OTHER" }))
+    );
+    assert_eq!(
+        attribute(by_name("GET /todos")[0], "http.request.method"),
+        Some(&serde_json::json!({ "stringValue": "GET" }))
+    );
+    for span in &spans {
+        for attribute in span["attributes"].as_array().unwrap() {
+            assert!(
+                [
+                    "http.request.method",
+                    "http.route",
+                    "http.response.status_code"
+                ]
+                .contains(&attribute["key"].as_str().unwrap()),
+                "{span}"
+            );
+        }
+    }
+    for body in collector.bodies() {
+        for marker in [
+            "hunter7", "hunter8", "hunter9", "hunter10", "hunter11", "hunter12", "hunter13",
+        ] {
+            assert!(!body.contains(marker), "{marker} is in {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_an_unsampled_trace_is_not_exported() {
+    let collector = spawn_collector(|_| collector_ok()).await;
+    let echo = spawn_echo_upstream().await;
+    let (app, _) = exporting(
+        &format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#),
+        &collector.url(),
+        fast(1, 50),
+    );
+    let sampled = format!("00-{}-{W3C_PARENT}-01", "2".repeat(32));
+
+    send(
+        app.clone(),
+        with_headers("/up", &[("traceparent", &w3c_traceparent("00"))]),
+    )
+    .await;
+    send(app, with_headers("/up", &[("traceparent", &sampled)])).await;
+    collector.wait_for_spans(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let spans = collector.spans();
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0]["traceId"], "2".repeat(32));
+}
+
+#[tokio::test]
+async fn test_gateway_routes_and_scrapes_make_no_span() {
+    let collector = spawn_collector(|_| collector_ok()).await;
+    let (app, metrics) = exporting(
+        r#"{ "endpoints": [{ "base": "http://127.0.0.1:1", "path": "/a" }] }"#,
+        &collector.url(),
+        fast(512, 100),
+    );
+    for _ in 0..3 {
+        for uri in ["/healthz", "/readyz"] {
+            let (status, _, _) = send(app.clone(), get_request(uri)).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        scrape(&metrics).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(collector.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(collector.count(), 0);
+}
+
+#[test]
+fn test_export_limits_are_the_production_constants() {
+    assert_eq!(
+        export::LIMITS,
+        export::Limits {
+            queue: 2048,
+            batch: 512,
+            interval: Duration::from_secs(5),
+            call: Duration::from_secs(10),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_spans_are_sent_in_batches_from_one_task() {
+    let collector = spawn_collector(|_| collector_ok()).await;
+    let echo = spawn_echo_upstream().await;
+    let config = format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#);
+    let (app, _) = exporting(&config, &collector.url(), fast(3, 200));
+    let started = Instant::now();
+    for _ in 0..7 {
+        send(app.clone(), get_request("/up")).await;
+    }
+    collector.wait_for_spans(7).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let sizes: Vec<usize> = collector
+        .bodies()
+        .iter()
+        .map(|body| spans_of(body).len())
+        .collect();
+    assert!(sizes.len() >= 3, "{sizes:?}");
+    assert!(sizes.iter().all(|size| *size <= 3), "{sizes:?}");
+    assert_eq!(sizes.iter().sum::<usize>(), 7);
+
+    let collector = spawn_collector(|_| collector_ok()).await;
+    let (app, _) = exporting(&config, &collector.url(), fast(512, 300));
+    send(app.clone(), get_request("/up")).await;
+    let answered = Instant::now();
+    collector.wait_for_spans(1).await;
+    let waited = collector.received.lock().unwrap()[0].at - answered;
+    assert!(waited >= Duration::from_millis(200), "{waited:?}");
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+}
+
+#[tokio::test]
+async fn test_a_collector_that_is_away_never_delays_or_changes_a_request() {
+    let _logs = EXPORT_LOGS.lock().await;
+    let echo = spawn_echo_upstream().await;
+    let config = format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#);
+
+    let mark = log_mark();
+    let (app, _) = exporting(&config, "http://127.0.0.1:1", fast(512, 100));
+    for _ in 0..20 {
+        let started = Instant::now();
+        let (status, _, body) = send(app.clone(), get_request("/up")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("body: \n"), "{body}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    wait_for_line(
+        mark,
+        "Trace export failed",
+        &[r#""gateway.spans_dropped":"#],
+    )
+    .await;
+
+    let silent = spawn_collector(|_| Answer::Silent).await;
+    let limits = export::Limits {
+        queue: 4,
+        batch: 512,
+        interval: Duration::from_millis(50),
+        call: Duration::from_millis(300),
+    };
+    let mark = log_mark();
+    let (app, _) = exporting(&config, &silent.url(), limits);
+    for _ in 0..20 {
+        let started = Instant::now();
+        let (status, _, _) = send(app.clone(), get_request("/up")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+    let line = wait_for_line(mark, "Trace export failed", &["error sending request"]).await;
+    for line in lines_since(mark, "Trace export failed") {
+        assert!(!line.contains("/v1/traces"), "{line}");
+        assert!(!line.contains(&silent.addr.to_string()), "{line}");
+        assert!(!line.contains("127.0.0.1"), "{line}");
+    }
+    assert!(line.contains(r#""level":"WARN""#), "{line}");
+
+    let (counting, _) = spawn_counting_upstream().await;
+    let config =
+        format!(r#"{{ "endpoints": [{{ "base": "http://{counting}", "path": "/up" }}] }}"#);
+    let (traced_app, _) = exporting(&config, "http://127.0.0.1:1", fast(512, 50));
+    let (plain_app, _) = observed(&config);
+    let comparable = |headers: &HeaderMap| -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "x-request-id" | "date"))
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    for index in 0..20 {
+        let uri = format!("/up/{index}");
+        let traced = send(traced_app.clone(), get_request(&uri)).await;
+        let plain = send(plain_app.clone(), get_request(&uri)).await;
+        assert_eq!(traced.0, plain.0);
+        assert_eq!(comparable(&traced.1), comparable(&plain.1));
+        assert_eq!(traced.2, plain.2);
+    }
+}
+
+#[tokio::test]
+async fn test_a_failed_call_drops_its_batch_and_follows_no_redirect() {
+    let _logs = EXPORT_LOGS.lock().await;
+    let echo = spawn_echo_upstream().await;
+    let config = format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#);
+
+    let failing = spawn_collector(|_| collector_status(500, "/")).await;
+    let mark = log_mark();
+    let (app, _) = exporting(&config, &failing.url(), fast(3, 5000));
+    for _ in 0..3 {
+        send(app.clone(), get_request("/up")).await;
+    }
+    wait_for_line(
+        mark,
+        "Trace export failed",
+        &[
+            r#""gateway.collector_status":500"#,
+            r#""gateway.spans_dropped":3"#,
+        ],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(failing.count(), 1);
+    assert_eq!(failing.spans().len(), 3);
+
+    for code in [307, 308, 301, 302] {
+        let elsewhere = spawn_collector(|_| collector_ok()).await;
+        let location = format!("{}/v1/traces", elsewhere.url());
+        let redirecting = spawn_collector(move |_| collector_status(code, &location)).await;
+        let mark = log_mark();
+        let (app, _) = exporting(&config, &redirecting.url(), fast(1, 50));
+        send(app, get_request("/up")).await;
+        let line = wait_for_line(
+            mark,
+            "Trace export failed",
+            &[&format!(r#""gateway.collector_status":{code}"#)],
+        )
+        .await;
+        assert!(line.contains(r#""gateway.spans_dropped":1"#), "{line}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(redirecting.count(), 1, "{code}");
+        assert_eq!(elsewhere.connections.load(Ordering::SeqCst), 0, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn test_a_full_queue_drops_spans_and_counts_them() {
+    let _logs = EXPORT_LOGS.lock().await;
+    let echo = spawn_echo_upstream().await;
+    let silent = spawn_collector(|_| Answer::Silent).await;
+    let limits = export::Limits {
+        queue: 4,
+        batch: 2,
+        interval: Duration::from_millis(50),
+        call: Duration::from_secs(2),
+    };
+    let mark = log_mark();
+    let (app, _) = exporting(
+        &format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#),
+        &silent.url(),
+        limits,
+    );
+    let started = Instant::now();
+    for _ in 0..30 {
+        let sent = Instant::now();
+        let (status, _, _) = send(app.clone(), get_request("/up")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(sent.elapsed() < Duration::from_secs(1));
+    }
+
+    let dropped = || -> u64 {
+        lines_since(mark, "Trace queue is full")
+            .iter()
+            .map(|line| {
+                line.split(r#""gateway.spans_dropped":"#)
+                    .nth(1)
+                    .unwrap()
+                    .split([',', '}'])
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum()
+    };
+    while dropped() < 20 && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let total = dropped();
+    assert!((20..=26).contains(&total), "{total}");
+    for line in lines_since(mark, "Trace queue is full") {
+        assert!(line.contains(r#""level":"WARN""#), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn test_spans_queued_after_a_failure_are_sent() {
+    let _logs = EXPORT_LOGS.lock().await;
+    let echo = spawn_echo_upstream().await;
+    let collector = spawn_collector(|index| {
+        if index == 0 {
+            collector_status(500, "/")
+        } else {
+            collector_ok()
+        }
+    })
+    .await;
+    let mark = log_mark();
+    let (app, _) = exporting(
+        &format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#),
+        &collector.url(),
+        fast(1, 50),
+    );
+
+    let (_, _, first) = send(app.clone(), get_request("/up")).await;
+    wait_for_line(
+        mark,
+        "Trace export failed",
+        &[
+            r#""gateway.collector_status":500"#,
+            r#""gateway.spans_dropped":1"#,
+        ],
+    )
+    .await;
+    let (_, _, second) = send(app, get_request("/up")).await;
+    collector.wait_for_spans(2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let bodies = collector.bodies();
+    assert_eq!(bodies.len(), 2);
+    let first_trace = trace_id_of(&header_values(&first, "traceparent")[0]);
+    let second_trace = trace_id_of(&header_values(&second, "traceparent")[0]);
+    assert!(bodies[1].contains(&second_trace), "{}", bodies[1]);
+    assert!(!bodies[1].contains(&first_trace), "{}", bodies[1]);
+}
+
+#[tokio::test]
+async fn test_a_partly_rejected_batch_is_reported_once() {
+    let _logs = EXPORT_LOGS.lock().await;
+    let echo = spawn_echo_upstream().await;
+    let config = format!(r#"{{ "endpoints": [{{ "base": "http://{echo}", "path": "/up" }}] }}"#);
+
+    for answer in [
+        r#"{"partialSuccess":{"rejectedSpans":"3","errorMessage":"hunter7"}}"#,
+        r#"{"partialSuccess":{"rejectedSpans":3,"errorMessage":"hunter7"}}"#,
+    ] {
+        let collector = spawn_collector(move |_| collector_json(answer)).await;
+        let mark = log_mark();
+        let (app, _) = exporting(&config, &collector.url(), fast(1, 50));
+        send(app, get_request("/up")).await;
+        wait_for_line(
+            mark,
+            "Trace export was partly rejected",
+            &[r#""gateway.spans_rejected":3"#],
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let lines = lines_since(mark, "Trace export was partly rejected");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].contains("hunter7"), "{lines:?}");
+        assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+        assert_eq!(collector.count(), 1);
+    }
+
+    for answer in [r#"{"partialSuccess":{}}"#, "{}", "", "not json"] {
+        let collector = spawn_collector(move |_| collector_json(answer)).await;
+        let mark = log_mark();
+        let (app, _) = exporting(&config, &collector.url(), fast(1, 50));
+        send(app, get_request("/up")).await;
+        collector.wait_for_spans(1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            lines_since(mark, "Trace export was partly rejected").is_empty(),
+            "{answer}"
+        );
+        assert!(
+            lines_since(mark, "Trace export failed").is_empty(),
+            "{answer}"
+        );
+    }
+
+    let collector = spawn_collector(|index| {
+        if index == 0 {
+            Answer::Endless
+        } else {
+            collector_ok()
+        }
+    })
+    .await;
+    let limits = export::Limits {
+        call: Duration::from_secs(30),
+        ..fast(1, 50)
+    };
+    let (app, _) = exporting(&config, &collector.url(), limits);
+    send(app.clone(), get_request("/up")).await;
+    collector.wait_for_spans(1).await;
+    send(app, get_request("/up")).await;
+    collector.wait_for_spans(2).await;
 }

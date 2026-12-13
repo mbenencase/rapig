@@ -1316,6 +1316,8 @@ mod tests {
             "RAPIG_OTLP_ENDPOINT",
             "request_id",
             "traceparent",
+            "/v1/traces",
+            "Trace export failed",
         ] {
             assert!(readme.contains(part), "{part} is missing in the README");
         }
