@@ -66,7 +66,11 @@ The config file is a JSON document. This example uses every field:
                 "response_ms": 10000,
                 "total_ms": 30000
             },
-            "max_concurrent_requests": 100
+            "max_concurrent_requests": 100,
+            "rate_limit": {
+                "requests": 100,
+                "per_seconds": 60
+            }
         }
     ]
 }
@@ -96,8 +100,11 @@ Endpoint fields:
 | `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
 | `timeouts.total_ms` | integer, at least `1` | no | `60000` | Milliseconds until the last byte of the upstream response body. |
 | `max_concurrent_requests` | integer from `1` to `1000000` | no | no limit | The most requests to this endpoint in flight at once. A request over the limit gets `503` at once. |
+| `rate_limit` | object | no | no rate limit | Limits how often one client may call this endpoint. A client over the limit gets `429` with `Retry-After`. |
+| `rate_limit.requests` | integer from `1` to `1000000` | yes, inside `rate_limit` | none | The number of requests a client may make in `per_seconds` seconds, and the largest burst it may send at once. |
+| `rate_limit.per_seconds` | integer from `1` to `86400` | yes, inside `rate_limit` | none | The number of seconds in which a client's allowance of `requests` refills. |
 
-The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a bad `methods` list, a timeout of `0` or a `max_concurrent_requests` out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests` or `rate_limit` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
 
 ### Timeouts
 
@@ -108,6 +115,14 @@ The request body is sent inside the upstream call, and the upstream answers only
 ### Concurrency limits
 
 A request that passes the path, method and `auth` checks takes a slot in the top-level limit first, then a slot in its endpoint's limit. When a limit is full, the request gets `503` with an empty body at once: there is no queue and the upstream is not called. A request counts as in flight from the moment it takes its slots until its response body is fully sent to the client or the client goes away, whatever the answer.
+
+### Rate limits
+
+Each endpoint with `rate_limit` keeps one token bucket per client. A bucket starts with `requests` tokens, never holds more, and gains `requests` tokens every `per_seconds` seconds at an even rate. Every request that passes the path and method checks takes one token. When the bucket holds less than one token, the request gets `429` with an empty body and a `Retry-After` header that holds the whole number of seconds, rounded up, until the bucket holds one token again. A rejected request takes no token and does not reach the upstream.
+
+The rate limit is checked before `auth`, so a request with a wrong secret takes a token too and a client cannot guess secrets faster than its limit. It is also checked before the concurrency limits.
+
+The client is the peer address of the connection. An IPv4-mapped IPv6 address counts as its IPv4 address, and an IPv6 address counts by its first 64 bits. The gateway does not read `X-Forwarded-For`, `Forwarded` or `X-Real-IP` for this, so every client behind one proxy, load balancer or NAT address shares one bucket. Each endpoint tracks at most 100000 clients; when that many are tracked, the buckets that are full again are dropped, and a new client that still does not fit is forwarded without being counted.
 
 ### Upgrade note
 

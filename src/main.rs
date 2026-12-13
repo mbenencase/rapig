@@ -10,11 +10,12 @@ use axum::{
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use parser::Config;
 use std::{
+    collections::HashMap,
     io::Write,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -30,6 +31,8 @@ const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_LOG_LEVEL: &str = "info";
 const DEFAULT_SHUTDOWN_TIMEOUT: &str = "25";
 const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 3600;
+const MAX_TRACKED_CLIENTS: usize = 100_000;
+const NANOS_PER_SECOND: u128 = 1_000_000_000;
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -51,6 +54,73 @@ struct AppState {
 struct Route {
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
+    limiter: Option<RateLimiter>,
+}
+
+struct RateLimiter {
+    requests: u128,
+    period_ns: u128,
+    max_clients: usize,
+    epoch: Instant,
+    buckets: Mutex<Buckets>,
+}
+
+#[derive(Default)]
+struct Buckets {
+    full_at: HashMap<Option<IpAddr>, u128>,
+    last_sweep: Option<Instant>,
+}
+
+impl RateLimiter {
+    fn new(rate_limit: &parser::RateLimit, max_clients: usize) -> Self {
+        Self {
+            requests: u128::from(rate_limit.requests),
+            period_ns: u128::from(rate_limit.per_seconds) * NANOS_PER_SECOND,
+            max_clients,
+            epoch: Instant::now(),
+            buckets: Mutex::default(),
+        }
+    }
+
+    fn take(&self, client: Option<IpAddr>, now: Instant) -> Result<(), u64> {
+        let now_scaled = now.saturating_duration_since(self.epoch).as_nanos() * self.requests;
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+
+        if !buckets.full_at.contains_key(&client) && buckets.full_at.len() >= self.max_clients {
+            let may_sweep = buckets
+                .last_sweep
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1));
+            if may_sweep {
+                buckets.full_at.retain(|_, full_at| *full_at > now_scaled);
+                buckets.last_sweep = Some(now);
+            }
+            if buckets.full_at.len() >= self.max_clients {
+                return Ok(());
+            }
+        }
+
+        let full_at = buckets
+            .full_at
+            .get(&client)
+            .copied()
+            .unwrap_or(0)
+            .max(now_scaled);
+        let next = full_at + self.period_ns;
+        let window = self.period_ns * self.requests;
+        if next - now_scaled > window {
+            let wait = (next - now_scaled - window).div_ceil(self.requests * NANOS_PER_SECOND);
+            return Err(u64::try_from(wait).unwrap_or(u64::MAX));
+        }
+        buckets.full_at.insert(client, next);
+        Ok(())
+    }
+}
+
+fn rate_limit_client(peer: Option<IpAddr>) -> Option<IpAddr> {
+    peer.map(|ip| match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64))),
+        ip => ip,
+    })
 }
 
 struct Settings {
@@ -336,7 +406,15 @@ fn app_router(config: Config) -> Result<Router, String> {
         let limit = endpoint
             .max_concurrent_requests
             .map(|limit| Arc::new(Semaphore::new(limit)));
-        routes.push(Route { client, limit });
+        let limiter = endpoint
+            .rate_limit
+            .as_ref()
+            .map(|rate_limit| RateLimiter::new(rate_limit, MAX_TRACKED_CLIENTS));
+        routes.push(Route {
+            client,
+            limit,
+            limiter,
+        });
     }
     let global_limit = config
         .max_concurrent_requests
@@ -511,6 +589,31 @@ async fn proxy_handler(
         return Ok(response);
     }
 
+    let route = &state.routes[index];
+    let client_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip().to_canonical());
+
+    if let Some(limiter) = &route.limiter
+        && let Err(retry_after) = limiter.take(rate_limit_client(client_ip), Instant::now())
+    {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "gateway.retry_after_s" = retry_after,
+            "http.status_code" = 429,
+            "Rate limit exceeded"
+        );
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+        return Ok(response);
+    }
+
     if let Some(auth) = &endpoint.auth {
         let header_value = req.headers().get(&auth.header_name);
         let is_authorized = match header_value {
@@ -531,7 +634,6 @@ async fn proxy_handler(
         }
     }
 
-    let route = &state.routes[index];
     let shed = |limit: &str| {
         tracing::warn!(
             "trace_id" = %trace_id,
@@ -570,10 +672,6 @@ async fn proxy_handler(
     let downstream_url = upstream_url(endpoint, &path, &query);
 
     let request_id = req.headers().get(&REQUEST_ID).cloned();
-    let client_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_canonical());
     let forwarded_host = req.headers().get(header::HOST).cloned().or_else(|| {
         req.uri()
             .authority()
@@ -2117,5 +2215,273 @@ mod tests {
         while let Some(answered) = held.join_next().await {
             assert_eq!(answered.unwrap().0, StatusCode::OK);
         }
+    }
+
+    fn limiter(requests: u64, per_seconds: u64, max_clients: usize) -> RateLimiter {
+        RateLimiter::new(
+            &parser::RateLimit {
+                requests,
+                per_seconds,
+            },
+            max_clients,
+        )
+    }
+
+    fn ip(text: &str) -> Option<IpAddr> {
+        Some(text.parse().unwrap())
+    }
+
+    fn after(start: Instant, millis: u64) -> Instant {
+        start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn test_bucket_holds_requests_and_refills_evenly() {
+        let bucket = limiter(2, 10, MAX_TRACKED_CLIENTS);
+        let t0 = Instant::now();
+        let client = ip("192.0.2.7");
+
+        assert_eq!(bucket.take(client, t0), Ok(()));
+        assert_eq!(bucket.take(client, t0), Ok(()));
+        assert_eq!(bucket.take(client, t0), Err(5));
+        assert_eq!(bucket.take(client, after(t0, 4500)), Err(1));
+        assert_eq!(bucket.take(client, after(t0, 5000)), Ok(()));
+        assert_eq!(bucket.take(client, after(t0, 5000)), Err(5));
+
+        let idle = after(t0, 3_600_000);
+        assert_eq!(bucket.take(client, idle), Ok(()));
+        assert_eq!(bucket.take(client, idle), Ok(()));
+        assert_eq!(bucket.take(client, idle), Err(5));
+    }
+
+    #[test]
+    fn test_retry_after_rounds_up_to_whole_seconds() {
+        let bucket = limiter(1, 60, MAX_TRACKED_CLIENTS);
+        let t0 = Instant::now();
+        let client = ip("192.0.2.7");
+
+        assert_eq!(bucket.take(client, t0), Ok(()));
+        assert_eq!(bucket.take(client, after(t0, 30_500)), Err(30));
+        assert_eq!(bucket.take(client, after(t0, 59_999)), Err(1));
+        assert_eq!(bucket.take(client, after(t0, 60_000)), Ok(()));
+    }
+
+    #[test]
+    fn test_rejected_requests_do_not_push_the_recovery_back() {
+        let bucket = limiter(2, 10, MAX_TRACKED_CLIENTS);
+        let t0 = Instant::now();
+        let client = ip("192.0.2.7");
+
+        assert_eq!(bucket.take(client, t0), Ok(()));
+        assert_eq!(bucket.take(client, t0), Ok(()));
+        for i in 0..100 {
+            assert!(bucket.take(client, after(t0, i * 10)).is_err());
+        }
+        assert_eq!(bucket.take(client, after(t0, 5000)), Ok(()));
+    }
+
+    #[test]
+    fn test_client_is_the_peer_address_with_ipv6_by_its_first_64_bits() {
+        let same = [
+            ("192.0.2.7", "::ffff:192.0.2.7"),
+            ("2001:db8:1:2::1", "2001:db8:1:2:ffff::9"),
+        ];
+        for (first, second) in same {
+            let bucket = limiter(1, 10, MAX_TRACKED_CLIENTS);
+            let t0 = Instant::now();
+            assert_eq!(bucket.take(rate_limit_client(ip(first)), t0), Ok(()));
+            assert!(
+                bucket.take(rate_limit_client(ip(second)), t0).is_err(),
+                "{first} and {second} must share a bucket"
+            );
+        }
+
+        let apart = [
+            ("192.0.2.7", "192.0.2.8"),
+            ("2001:db8:1:2::1", "2001:db8:1:3::1"),
+        ];
+        for (first, second) in apart {
+            let bucket = limiter(1, 10, MAX_TRACKED_CLIENTS);
+            let t0 = Instant::now();
+            assert_eq!(bucket.take(rate_limit_client(ip(first)), t0), Ok(()));
+            assert_eq!(
+                bucket.take(rate_limit_client(ip(second)), t0),
+                Ok(()),
+                "{first} and {second} must not share a bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tracked_clients_are_capped() {
+        let bucket = limiter(1, 10, 3);
+        let t0 = Instant::now();
+        for client in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+            assert_eq!(bucket.take(ip(client), t0), Ok(()));
+        }
+
+        let newcomer = ip("192.0.2.4");
+        for _ in 0..5 {
+            assert_eq!(bucket.take(newcomer, t0), Ok(()));
+        }
+        assert!(
+            !bucket
+                .buckets
+                .lock()
+                .unwrap()
+                .full_at
+                .contains_key(&newcomer)
+        );
+
+        let later = after(t0, 10_000);
+        assert_eq!(bucket.take(newcomer, later), Ok(()));
+        assert_eq!(bucket.take(newcomer, later), Err(10));
+        let tracked = bucket.buckets.lock().unwrap().full_at.len();
+        assert_eq!(tracked, 1);
+    }
+
+    fn from_peer(method: &str, uri: &str, peer: &str) -> Request<Body> {
+        let mut request = with_method(method, uri);
+        let addr = SocketAddr::new(peer.parse().unwrap(), 40000);
+        request.extensions_mut().insert(ConnectInfo(addr));
+        request
+    }
+
+    fn rate_limited_gateway(upstream: SocketAddr) -> Router {
+        let raw_config = format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/a",
+                   "rate_limit": {{ "requests": 2, "per_seconds": 10 }} }},
+                {{ "base": "http://{upstream}", "path": "/b",
+                   "rate_limit": {{ "requests": 2, "per_seconds": 10 }} }},
+                {{ "base": "http://{upstream}", "path": "/locked", "methods": ["GET"],
+                   "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                   "rate_limit": {{ "requests": 2, "per_seconds": 10 }} }},
+                {{ "base": "http://{upstream}", "path": "/free" }}
+            ] }}"#
+        );
+        app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_empty_bucket_answers_429_with_retry_after() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = rate_limited_gateway(upstream);
+
+        for _ in 0..2 {
+            let (status, _, _) = send(app.clone(), from_peer("GET", "/a", "192.0.2.7")).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let mut request = from_peer("GET", "/a", "192.0.2.7");
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static("rate-limited"));
+        let (status, headers, body) = send(app.clone(), request).await;
+
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(headers[header::RETRY_AFTER], "5");
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers), ["rate-limited"]);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let lines = captured_logs().lines_for("rate-limited");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+        assert!(lines[0].contains(r#""http.status_code":429"#), "{lines:?}");
+
+        let mut spoofed = from_peer("GET", "/a", "192.0.2.7");
+        spoofed
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        let (status, _, _) = send(app.clone(), spoofed).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let (status, _, _) = send(app.clone(), from_peer("GET", "/a", "::ffff:192.0.2.7")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+        let (status, _, _) = send(app.clone(), from_peer("GET", "/a", "192.0.2.8")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(app, from_peer("GET", "/b", "192.0.2.7")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_requests_without_a_peer_share_one_bucket() {
+        let (upstream, _) = spawn_counting_upstream().await;
+        let app = rate_limited_gateway(upstream);
+
+        let statuses = [
+            send(app.clone(), with_method("GET", "/a")).await.0,
+            send(app.clone(), with_method("GET", "/a")).await.0,
+            send(app, with_method("GET", "/a")).await.0,
+        ];
+
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::TOO_MANY_REQUESTS
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_runs_after_the_method_and_before_auth() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = rate_limited_gateway(upstream);
+
+        for _ in 0..3 {
+            let (status, _, _) = send(app.clone(), from_peer("POST", "/locked", "192.0.2.9")).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        }
+        for _ in 0..2 {
+            let mut request = from_peer("GET", "/locked", "192.0.2.9");
+            request
+                .headers_mut()
+                .insert("x-key", HeaderValue::from_static("guess"));
+            let (status, _, _) = send(app.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let mut request = from_peer("GET", "/locked", "192.0.2.9");
+        request
+            .headers_mut()
+            .insert("x-key", HeaderValue::from_static("open"));
+        let (status, _, _) = send(app, request).await;
+
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_runs_before_the_concurrency_limits() {
+        let upstream = spawn_gated_upstream().await;
+        let raw_config = format!(
+            r#"{{ "endpoints": [{{ "base": "http://{}", "path": "/a",
+                 "max_concurrent_requests": 1,
+                 "rate_limit": {{ "requests": 2, "per_seconds": 10 }} }}] }}"#,
+            upstream.addr
+        );
+        let app = app_router(parse_config_from_str(&raw_config).unwrap()).unwrap();
+
+        let held = tokio::spawn(send(app.clone(), from_peer("GET", "/a/hold", "192.0.2.10")));
+        upstream.wait_for_hits(1).await;
+        let (status, _, _) = send(app.clone(), from_peer("GET", "/a", "192.0.2.10")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        upstream.gate.add_permits(1);
+        assert_eq!(held.await.unwrap().0, StatusCode::OK);
+
+        let (status, _, _) = send(app, from_peer("GET", "/a", "192.0.2.10")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_without_rate_limit_never_answers_429() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = rate_limited_gateway(upstream);
+
+        for _ in 0..1000 {
+            let (status, _, _) = send(app.clone(), from_peer("GET", "/free", "192.0.2.11")).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1000);
     }
 }

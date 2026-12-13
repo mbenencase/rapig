@@ -24,6 +24,15 @@ pub struct Endpoint {
     pub timeouts: Timeouts,
 
     pub max_concurrent_requests: Option<usize>,
+
+    pub rate_limit: Option<RateLimit>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    pub requests: u64,
+    pub per_seconds: u64,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -60,6 +69,8 @@ const METHODS: [&str; 9] = [
 ];
 
 const MAX_CONCURRENT_REQUESTS: usize = 1_000_000;
+const MAX_RATE_LIMIT_REQUESTS: u64 = 1_000_000;
+const MAX_RATE_LIMIT_PER_SECONDS: u64 = 86_400;
 
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
     limit
@@ -133,6 +144,22 @@ fn validate(config: &Config) -> Result<(), String> {
             problems.push(format!(
                 "endpoints[{index}].max_concurrent_requests {cause}"
             ));
+        }
+        if let Some(rate_limit) = &endpoint.rate_limit {
+            for (field, value, max) in [
+                ("requests", rate_limit.requests, MAX_RATE_LIMIT_REQUESTS),
+                (
+                    "per_seconds",
+                    rate_limit.per_seconds,
+                    MAX_RATE_LIMIT_PER_SECONDS,
+                ),
+            ] {
+                if !(1..=max).contains(&value) {
+                    problems.push(format!(
+                        "endpoints[{index}].rate_limit.{field} must be from 1 to {max}"
+                    ));
+                }
+            }
         }
         let timeouts = &endpoint.timeouts;
         for (field, value) in [
@@ -495,12 +522,22 @@ mod tests {
             "response_ms",
             "total_ms",
             "max_concurrent_requests",
+            "rate_limit",
+            "requests",
+            "per_seconds",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
         assert_eq!(config.max_body_bytes, 1048576);
         assert_eq!(config.max_concurrent_requests, Some(1000));
         assert_eq!(config.endpoints[1].max_concurrent_requests, Some(100));
+        assert_eq!(
+            config.endpoints[1].rate_limit,
+            Some(RateLimit {
+                requests: 100,
+                per_seconds: 60
+            })
+        );
         assert_eq!(
             config.endpoints[0].methods,
             Some(vec!["GET".to_string(), "HEAD".to_string()])
@@ -616,6 +653,63 @@ mod tests {
                 .unwrap();
         assert_eq!(config.max_concurrent_requests, None);
         assert_eq!(config.endpoints[0].max_concurrent_requests, None);
+    }
+
+    #[test]
+    fn test_rate_limit_must_be_in_range() {
+        let cases = [
+            (
+                r#""requests": 0, "per_seconds": 1"#,
+                "rate_limit.requests must be from 1 to 1000000",
+            ),
+            (
+                r#""requests": 1000001, "per_seconds": 1"#,
+                "rate_limit.requests must be from 1 to 1000000",
+            ),
+            (
+                r#""requests": 1, "per_seconds": 0"#,
+                "rate_limit.per_seconds must be from 1 to 86400",
+            ),
+            (
+                r#""requests": 1, "per_seconds": 86401"#,
+                "rate_limit.per_seconds must be from 1 to 86400",
+            ),
+        ];
+        for (rate_limit, problem) in cases {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "rate_limit": {{ {rate_limit} }} }}"#
+            ));
+            assert_eq!(problems, format!("endpoints[1].{problem}"));
+        }
+
+        for (requests, per_seconds) in [(1, 1), (1000000, 86400)] {
+            let raw = format!(
+                r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                     "rate_limit": {{ "requests": {requests}, "per_seconds": {per_seconds} }} }}] }}"#
+            );
+            let config = parse_config_from_str(&raw).unwrap();
+            assert_eq!(
+                config.endpoints[0].rate_limit,
+                Some(RateLimit {
+                    requests,
+                    per_seconds
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn test_rate_limit_needs_both_fields_and_no_other() {
+        let raw = "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\",\n\"rate_limit\": { \"requests\": 5 } }\n] }";
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("missing field `per_seconds`"), "{error}");
+        assert!(error.contains("line 3 column"), "{error}");
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a",
+            "rate_limit": { "requests": 5, "per_seconds": 1, "burst": 9 } }] }"#;
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("unknown field `burst`"), "{error}");
     }
 
     #[test]
