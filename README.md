@@ -199,6 +199,51 @@ Each proxied request of a sampled trace makes one span, sent to the collector:
 - Tracing never delays or fails a request: a span is handed to the queue without waiting, and a request is answered the same whether the collector is up, slow or down.
 - On `SIGTERM` or `SIGINT`, once the drain has ended, the gateway sends every waiting span to the collector before it exits. This ends at the shutdown timeout, counted from the signal, with the `Trace flush did not finish` warning, or at once on a second signal. The exit code is `0` either way. A shutdown timeout of `0` sends nothing, and the span of a request cut by the shutdown timeout is lost.
 
+## Running in a container
+
+Build the image from the repository:
+
+```sh
+docker build --tag rapig .
+```
+
+Run it with the directory that holds `config.json` mounted read-only at `/etc/rapig`, so the gateway reads `/etc/rapig/config.json`, and port `3000` published:
+
+```sh
+docker run --rm --name rapig \
+  --volume "$PWD/config:/etc/rapig:ro" \
+  --publish 3000:3000 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  rapig --log-level warn
+```
+
+- The image holds the gateway, the C libraries it links and the CA certificates its HTTPS upstream calls need, on the distroless `gcr.io/distroless/cc-debian12:nonroot` base, and no shell or package manager. Both base images are pinned by digest in the `Dockerfile`.
+- The gateway runs as UID and GID `65532`, not as root. The config, the secret and key files and the TLS files must be readable by that user, and the gateway cannot bind a port below `1024`.
+- `RAPIG_CONFIG` is set to `/etc/rapig/config.json`. Every other setting is a flag after the image name, as `--log-level warn` above, or a variable given with `--env`.
+- Mount the directory that holds the config, not the single file, when the file will be replaced: a file mount keeps pointing at the old file after a rename or a ConfigMap update, so a reload would not see the new one.
+- The image has no health check command, because it holds no program that could make the request. The orchestrator probes `/healthz` and `/readyz` over HTTP instead, for example in Kubernetes:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 3000
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 3000
+```
+
+- `docker stop` sends `SIGTERM` and waits 10 seconds by default before it kills the gateway, which is shorter than the default shutdown timeout of 25 seconds. Give `docker stop --time 30`, or lower `--shutdown-timeout`, so the drain can end by itself. The exit code is `0`.
+- `docker kill --signal HUP rapig` reloads the config, see [Reloading the config](#reloading-the-config).
+- The image also runs with a read-only root file system, without capabilities and with `no-new-privileges`, as in the run command above; the gateway writes nothing to disk.
+
+`scripts/check-container.sh` builds the image and checks it on a machine with Docker and `curl`: the image user, the version it prints, that it holds no shell, that it answers `/healthz` with the flags above, that it runs as UID `65532`, that `SIGHUP` reloads, and that `docker stop` ends it with code `0` within 5 seconds. It prints `container check passed`, and it removes its container, its image tag and its temporary directory when it ends.
+
+```sh
+./scripts/check-container.sh
+```
+
 ## Configuration
 
 The config file is a JSON document. This example uses every field:

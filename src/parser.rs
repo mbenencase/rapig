@@ -1403,6 +1403,7 @@ mod tests {
             ),
             ("tests/reload.rs", include_str!("tests/reload.rs")),
             ("startup.rs", include_str!("../tests/startup.rs")),
+            ("structure.rs", include_str!("../tests/structure.rs")),
         ] {
             assert!(
                 !source
@@ -1447,6 +1448,31 @@ mod tests {
         let (_, upgrade) = readme.split_once("### Upgrade note").unwrap();
         assert!(upgrade.contains("`SIGHUP` no longer ends the gateway"));
         assert!(upgrade.contains("must send `SIGTERM`"));
+    }
+
+    #[test]
+    fn test_readme_documents_the_container() {
+        let readme = include_str!("../README.md");
+        let (_, container) = readme
+            .split_once("## Running in a container")
+            .expect("the README must hold the section Running in a container");
+        let (container, _) = container.split_once("\n## ").unwrap();
+        for part in [
+            "docker build",
+            "/etc/rapig/config.json",
+            "65532",
+            "RAPIG_CONFIG",
+            "no shell",
+            "/healthz",
+            "/readyz",
+            "livenessProbe",
+            "--time 30",
+            "docker kill --signal HUP",
+            "--read-only",
+            "scripts/check-container.sh",
+        ] {
+            assert!(container.contains(part), "{part} is missing in the section");
+        }
     }
 
     #[test]
