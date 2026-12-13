@@ -1,6 +1,6 @@
 use super::*;
 
-fn observed(raw_config: &str) -> (Router, Router) {
+pub(super) fn observed(raw_config: &str) -> (Router, Router) {
     gateway_routers(parse_config_from_str(raw_config).unwrap(), None).unwrap()
 }
 
@@ -30,20 +30,20 @@ fn get_request(uri: &str) -> Request<Body> {
     with_method("GET", uri)
 }
 
-async fn scrape(metrics: &Router) -> String {
+pub(super) async fn scrape(metrics: &Router) -> String {
     let (status, headers, body) = send(metrics.clone(), get_request("/metrics")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/plain; version=0.0.4");
     body
 }
 
-fn value(body: &str, series: &str) -> Option<String> {
+pub(super) fn value(body: &str, series: &str) -> Option<String> {
     body.lines()
         .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
         .map(str::to_string)
 }
 
-fn series<'a>(body: &'a str, family: &str) -> Vec<&'a str> {
+pub(super) fn series<'a>(body: &'a str, family: &str) -> Vec<&'a str> {
     body.lines()
         .filter(|line| {
             line.strip_prefix(family)
@@ -52,7 +52,7 @@ fn series<'a>(body: &'a str, family: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn requests_total(endpoint: &str, status: u16) -> String {
+pub(super) fn requests_total(endpoint: &str, status: u16) -> String {
     format!(r#"rapig_http_requests_total{{endpoint="{endpoint}",status="{status}"}}"#)
 }
 
@@ -605,15 +605,15 @@ async fn test_metrics_path_on_the_listen_address_is_an_ordinary_path() {
     }
 }
 
-fn in_flight_line(endpoint: &str) -> String {
+pub(super) fn in_flight_line(endpoint: &str) -> String {
     format!(r#"rapig_http_requests_in_flight{{endpoint="{endpoint}"}}"#)
 }
 
-fn upstream_errors(endpoint: &str, error: &str) -> String {
+pub(super) fn upstream_errors(endpoint: &str, error: &str) -> String {
     format!(r#"rapig_upstream_errors_total{{endpoint="{endpoint}",error="{error}"}}"#)
 }
 
-async fn wait_for_value(metrics: &Router, series: &str, expected: &str) {
+pub(super) async fn wait_for_value(metrics: &Router, series: &str, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let body = scrape(metrics).await;

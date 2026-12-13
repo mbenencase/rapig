@@ -1397,6 +1397,7 @@ mod tests {
             ("trace.rs", include_str!("trace.rs")),
             ("export.rs", include_str!("export.rs")),
             ("reload.rs", include_str!("reload.rs")),
+            ("tests/failures.rs", include_str!("tests/failures.rs")),
             (
                 "tests/observability.rs",
                 include_str!("tests/observability.rs"),
@@ -1404,6 +1405,10 @@ mod tests {
             ("tests/reload.rs", include_str!("tests/reload.rs")),
             ("startup.rs", include_str!("../tests/startup.rs")),
             ("structure.rs", include_str!("../tests/structure.rs")),
+            (
+                "examples/bench_upstream.rs",
+                include_str!("../examples/bench_upstream.rs"),
+            ),
         ] {
             assert!(
                 !source
@@ -1581,6 +1586,143 @@ mod tests {
         for name in ["notify", "arc-swap"] {
             assert!(!manifest.contains(name), "{name}");
         }
+    }
+
+    #[test]
+    fn test_roadmap_and_decisions_name_the_battle_testing_work() {
+        let roadmap = include_str!("../ROADMAP.md");
+        let (current, milestones) = roadmap.split_once("## Milestone 0").unwrap();
+        for part in ["redirect", "docs/battle-testing.md", "`body`"] {
+            assert!(
+                current.contains(part),
+                "{part} is missing in the current state"
+            );
+        }
+        let (_, battle) = milestones.split_once("## Milestone 6").unwrap();
+        let (battle, _) = battle.split_once("\n## ").unwrap();
+        assert!(battle.contains("Required before `main` is created and `v0.0.1` is released."));
+        assert!(!battle.contains("There is one handler test today."));
+        assert!(battle.matches("- [x]").count() >= 2, "{battle}");
+        for item in [
+            "- [ ] Soak test to detect memory growth and connection leaks.",
+            "- [ ] Run the gateway in front of a real service for a sustained period.",
+        ] {
+            assert!(battle.contains(item), "{item}");
+        }
+        assert!(battle.contains("a run of at least 24 hours by the owner"));
+        assert!(battle.contains("a run of at least 7 days by the owner"));
+
+        let state = include_str!("../.specs/STATE.md");
+        for id in ["AD-028", "AD-029", "AD-030"] {
+            let row = state
+                .lines()
+                .find(|line| line.starts_with(&format!("| {id} |")))
+                .unwrap_or_else(|| panic!("{id} is missing"));
+            assert!(row.ends_with("| active | 2026-12-13 |"), "{id}");
+        }
+
+        let readme = include_str!("../README.md");
+        let (_, metrics) = readme.split_once("### Metrics").unwrap();
+        let (metrics, _) = metrics.split_once("### Tracing").unwrap();
+        assert!(metrics.contains("`error`: `body`"));
+        let (_, answers) = readme.split_once("## Gateway answers").unwrap();
+        let (answers, _) = answers.split_once("\n## ").unwrap();
+        assert!(answers.contains("Upstream response body ended early"));
+        assert!(answers.contains("never followed"));
+        let (_, upgrade) = readme.split_once("### Upgrade note").unwrap();
+        let (upgrade, _) = upgrade.split_once("\n## ").unwrap();
+        assert!(upgrade.contains("never followed"));
+        assert!(upgrade.contains("an API key among them"));
+    }
+
+    #[test]
+    fn test_battle_testing_page_holds_its_sections_and_no_placeholder() {
+        let page = include_str!("../docs/battle-testing.md");
+        let mut at = 0;
+        for heading in [
+            "## Load test",
+            "## Soak test",
+            "## Failure tests",
+            "## Sustained run",
+            "## Known limits",
+        ] {
+            let found = page[at..]
+                .find(&format!("\n{heading}\n"))
+                .unwrap_or_else(|| panic!("{heading} is missing or out of order"));
+            at += found + heading.len();
+        }
+        let section = |heading: &str| {
+            let (_, rest) = page.split_once(&format!("\n{heading}\n")).unwrap();
+            rest.split("\n## ").next().unwrap()
+        };
+        let sustained = section("## Sustained run");
+        let row = sustained
+            .lines()
+            .find(|line| line.starts_with("| not run yet |"))
+            .expect("the sustained run table must read not run yet");
+        assert_eq!(row.matches("not run yet").count(), 8, "{row}");
+        assert!(sustained.contains("| Started | Ended | Commit | Service | Requests | Answers by class | Memory first and last | Verdict |"));
+
+        let load = section("## Load test");
+        if !load.contains("Result: not run yet.") {
+            for field in [
+                "Date (UTC):",
+                "Commit: `",
+                "CPU:",
+                "CPU lists:",
+                "Kernel:",
+                "Frequency governor:",
+                "rustc:",
+                "cargo:",
+                "k6:",
+                "Build profile: release, `--locked`",
+                "Duration:",
+                "Closed loop:",
+                "Open loop rate:",
+                "configs/gateway.json",
+                "The load generator, the gateway and the upstream ran on one machine.",
+            ] {
+                assert!(
+                    load.contains(field),
+                    "{field} is missing under the load test"
+                );
+            }
+        }
+        for line in page.lines().filter(|line| line.contains("Commit: `")) {
+            let commit = line.split('`').nth(1).unwrap();
+            assert!(
+                commit.len() >= 7 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{line}"
+            );
+        }
+        for line in page.lines().filter(|line| line.starts_with('|')) {
+            for word in ["TODO", "TBD", "expected"] {
+                assert!(!line.contains(word), "{line}");
+            }
+            assert!(
+                !line
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| pair[0] == b'<' && pair[1].is_ascii_alphabetic()),
+                "{line}"
+            );
+        }
+
+        let readme = include_str!("../README.md");
+        let (_, battle) = readme.split_once("\n## Battle testing\n").unwrap();
+        let battle = battle.split("\n## ").next().unwrap();
+        assert!(battle.contains("(./docs/battle-testing.md)"));
+        for command in [
+            "scripts/load-test.sh",
+            "scripts/soak-test.sh",
+            "scripts/sustained-run.sh",
+        ] {
+            assert!(battle.contains(command), "{command}");
+        }
+        assert!(
+            !battle.bytes().any(|byte| byte.is_ascii_digit()),
+            "{battle}"
+        );
     }
 
     #[test]

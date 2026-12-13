@@ -541,3 +541,154 @@ fn test_release_publishes_the_image_once_and_then_the_release() {
         assert!(!RELEASE.contains(word), "{word}");
     }
 }
+
+fn files_under(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_under(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn test_every_script_is_strict_and_holds_no_comment() {
+    let mut files = Vec::new();
+    files_under(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"),
+        &mut files,
+    );
+    let names: Vec<String> = files
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"load-test.sh".to_string()), "{names:?}");
+    assert!(names.contains(&"load.js".to_string()), "{names:?}");
+    for path in &files {
+        let name = path.display().to_string();
+        let text = std::fs::read_to_string(path).unwrap();
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("sh") => assert_script(&name, &text),
+            Some("js") => assert!(
+                !text.lines().any(|line| {
+                    let line = line.trim_start();
+                    line.starts_with("//") || line.starts_with("/*")
+                }),
+                "{name} holds a comment line"
+            ),
+            _ => panic!("{name} is neither a shell script nor a k6 file"),
+        }
+    }
+}
+
+#[test]
+fn test_no_workflow_runs_the_battle_scripts() {
+    for (name, text) in workflow_files() {
+        for word in ["load-test", "soak-test", "sustained-run", "k6"] {
+            assert!(!text.contains(word), "{name} names {word}");
+        }
+    }
+}
+
+const SAMPLE_HEADER: &str = "time_s,rss_kb,fds,threads,client_conns,upstream_conns,in_flight,requests_total,responses_5xx,upstream_errors";
+
+fn samples(lines: usize, row: impl Fn(usize) -> (String, String, String)) -> String {
+    let mut text = format!("{SAMPLE_HEADER}\n");
+    for index in 0..lines {
+        let (rss, fds, threads) = row(index);
+        text.push_str(&format!(
+            "{},{rss},{fds},{threads},3,2,0,{},0,0\n",
+            index * 10,
+            index * 100
+        ));
+    }
+    text
+}
+
+fn level(rss: u64, fds: &str) -> impl Fn(usize) -> (String, String, String) + '_ {
+    move |_| (rss.to_string(), fds.to_string(), "10".to_string())
+}
+
+fn grown(column: usize, from: u64, to: u64) -> impl Fn(usize) -> (String, String, String) {
+    move |index| {
+        let value = if index < 40 { from } else { to };
+        let mut row = [20000, 40, 10];
+        row[column] = value;
+        (row[0].to_string(), row[1].to_string(), row[2].to_string())
+    }
+}
+
+fn check_samples(name: &str, text: &str) -> (i32, String) {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("check-samples");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{name}.csv"));
+    std::fs::write(&file, text).unwrap();
+    let output = std::process::Command::new("bash")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/check-samples.sh"
+        ))
+        .arg(&file)
+        .output()
+        .unwrap();
+    let mut printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    printed.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.code().unwrap(), printed)
+}
+
+#[test]
+fn test_check_samples_applies_the_growth_rule() {
+    let cases: Vec<(&str, String, i32, Option<&str>)> = vec![
+        ("level", samples(50, level(20000, "40")), 0, None),
+        (
+            "rss-4200",
+            samples(50, grown(0, 20000, 24200)),
+            1,
+            Some("rss_kb"),
+        ),
+        ("rss-3000", samples(50, grown(0, 20000, 23000)), 0, None),
+        ("rss-4096", samples(50, grown(0, 20000, 24096)), 0, None),
+        (
+            "rss-large-4200",
+            samples(50, grown(0, 100000, 104200)),
+            0,
+            None,
+        ),
+        (
+            "rss-large-10100",
+            samples(50, grown(0, 100000, 110100)),
+            1,
+            Some("rss_kb"),
+        ),
+        ("fds-9", samples(50, grown(1, 40, 49)), 1, Some("fds")),
+        ("fds-8", samples(50, grown(1, 40, 48)), 0, None),
+        (
+            "threads-3",
+            samples(50, grown(2, 10, 13)),
+            1,
+            Some("threads"),
+        ),
+        ("threads-2", samples(50, grown(2, 10, 12)), 0, None),
+        ("nine", samples(9, level(20000, "40")), 2, None),
+        (
+            "fds-na",
+            samples(50, level(20000, "NA")),
+            0,
+            Some("skipped"),
+        ),
+    ];
+    for (name, text, expected, word) in cases {
+        let (code, printed) = check_samples(name, &text);
+        assert_eq!(code, expected, "{name}: {printed}");
+        if let Some(word) = word {
+            assert!(printed.contains(word), "{name}: {printed}");
+        }
+        if expected == 0 && word.is_none() {
+            assert!(printed.contains("rss_kb: median"), "{name}: {printed}");
+        }
+    }
+    let (code, printed) = check_samples("missing", "");
+    assert_eq!(code, 2, "{printed}");
+}

@@ -44,6 +44,9 @@ What works today:
 - Container image: the `Dockerfile` builds the gateway in `rust:1.92.0-bookworm` and runs it on `gcr.io/distroless/cc-debian12:nonroot`, both pinned by digest, as user `65532:65532`, with no shell and `SIGTERM` as the stop signal.
 - Release workflow: a pushed tag `v<version>` that equals the crate version, on a commit of `development` or `main`, is tested and audited and then publishes a release with the `x86_64-unknown-linux-gnu` archive and its `SHA256SUMS`, and the image `ghcr.io/mbenencase/rapig:<version>`.
 - CI runs formatter, linter and tests on pull requests and pushes to `development`, and a `cargo audit` job fails on a dependency with a known vulnerability; the auto-merge of a pull request waits for both, and is followed by a run of the checks on `development`.
+- Upstream redirects are relayed to the client and never followed, so an upstream is called once and a host named in `Location` receives nothing.
+- A response body that fails after its headers writes `Upstream response body ended early` and counts under the `body` value of `rapig_upstream_errors_total`.
+- Battle tooling: `scripts/load-test.sh`, `scripts/soak-test.sh` and `scripts/sustained-run.sh`, with the results and the runbook in `docs/battle-testing.md`.
 
 ## Milestone 0: Correctness Fixes
 
@@ -109,11 +112,13 @@ Defects in the existing code. These come first because every later feature build
 
 Required before `main` is created and `v0.0.1` is released.
 
-- [ ] Integration tests against a mock upstream covering routing, authentication, prefix stripping, timeouts and error paths. There is one handler test today.
-- [ ] Load test with published throughput and latency numbers.
+- [x] Integration tests against a mock upstream covering routing, authentication, prefix stripping, timeouts and error paths.
+- [x] Load test with published throughput and latency numbers.
 - [ ] Soak test to detect memory growth and connection leaks.
-- [ ] Failure tests: slow upstream, upstream that resets connections, upstream that is down.
+  `scripts/soak-test.sh` exists. After the fix pass the 10 minute soak over TLS passed, and the 30 minute soak over plain HTTP still fails its memory rule on memory the allocator keeps (see `docs/battle-testing.md`). This closes with a run of at least 24 hours by the owner that passes.
+- [x] Failure tests: slow upstream, upstream that resets connections, upstream that is down.
 - [ ] Run the gateway in front of a real service for a sustained period.
+  `scripts/sustained-run.sh` and the runbook in `docs/battle-testing.md` exist. This closes with a run of at least 7 days by the owner.
 
 ## Out of Scope for v0.0.1
 

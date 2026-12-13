@@ -129,7 +129,7 @@ rapig --metrics-addr 127.0.0.1:9100
 | `rapig_http_requests_total` | counter | `endpoint`, `status` | Proxied requests answered. |
 | `rapig_http_request_duration_seconds` | histogram | `endpoint`, `status_class` | Seconds from the moment the gateway received a request to the moment the status of its answer is known. |
 | `rapig_http_requests_in_flight` | gauge | `endpoint` | Requests of the endpoint in flight now. |
-| `rapig_upstream_errors_total` | counter | `endpoint`, `error` | Upstream attempts that ended without a response. |
+| `rapig_upstream_errors_total` | counter | `endpoint`, `error` | Upstream attempts that ended without a response, and responses whose body failed after the headers. |
 
 - `endpoint` is the `path` of the endpoint the request matched, as the config writes it. `unmatched` stands for a request that was answered before an endpoint was matched, such as a `414`, `431` or `400` of [Request limits](#request-limits), or that matched no endpoint, a `404`. No label ever holds the request path, the query string or a header.
 - `status` is the three digit status code the client got. `status_class` is `1xx`, `2xx`, `3xx`, `4xx` or `5xx` by the first digit of the status code, and `other` for any other code.
@@ -138,7 +138,7 @@ rapig --metrics-addr 127.0.0.1:9100
 - The counts live in memory and start at zero with each start of the gateway.
 - `rapig_http_requests_total` has one line per endpoint and status code seen, so an upstream that answers with many different status codes makes many lines. The histogram has one series per endpoint and status class.
 - `rapig_http_requests_in_flight` has one series per configured endpoint from the start. A request is in flight from the moment it matched its endpoint and passed the path prefix check, a CORS preflight excluded, until its response body has been sent in full, its refusal, such as a `401`, `405` or `429`, has been given, or its client went away. A request whose client goes away leaves the gauge at once.
-- `rapig_upstream_errors_total` counts each upstream attempt that ended without response headers, under `error`: `connect` when the connection to the upstream could not be opened, in time or at all; `timeout` when `response_ms` or `total_ms` passed first; and `failed` for any other end, such as an upstream that closed the connection without answering. The count is per attempt, so a retried request can add more than one. An attempt cut because the request body is over `max_body_bytes`, or because another request took the trial of a target, is not counted. A status the upstream answers, a `500` or a `503` included, is counted in `rapig_http_requests_total` and never as an upstream error.
+- `rapig_upstream_errors_total` counts each upstream attempt that ended without response headers, under `error`: `connect` when the connection to the upstream could not be opened, in time or at all; `timeout` when `response_ms` or `total_ms` passed first; and `failed` for any other end, such as an upstream that closed the connection without answering. The count is per attempt, so a retried request can add more than one. An attempt cut because the request body is over `max_body_bytes`, or because another request took the trial of a target, is not counted. A status the upstream answers, a `500` or a `503` included, is counted in `rapig_http_requests_total` and never as an upstream error. A response whose body fails after its headers, because the upstream cut it or `total_ms` passed, adds one under `error`: `body`, once per response; the breaker is not told. A client that goes away, during its upload or during the response, is never counted.
 
 A scrape looks like this, shortened:
 
@@ -413,6 +413,8 @@ An endpoint with `retries` makes another attempt for a request that is safe to r
 
 `retries` works best together with `circuit_breaker`: every failed attempt counts for the breaker of its target, and the breaker takes a dead target out of the rotation, so later requests need no retry at all.
 
+A request can meet an upstream connection at the moment the upstream closes it. The gateway keeps an idle upstream connection for 90 seconds, so an upstream whose keep-alive time is shorter than that closes idle connections the gateway may still pick. A request written to such a connection gets `502` when the endpoint has no `retries`, and always when the request has a body or a method that is not retried. What an operator can do today: set `retries` on the endpoint, which sends an idempotent request without a body again on a new connection, to the same target when it is the only one; and set the upstream's keep-alive time above 90 seconds for the requests that are never retried.
+
 ### Timeouts
 
 A timeout that passes before the upstream sends its response headers gets the client `504` with an empty body. A `total_ms` that passes after the headers were sent closes the client connection in the middle of the body, because the status is already on its way. An HTTP/1.1 client, or any client of a response with `Content-Length`, sees that the body is incomplete. An HTTP/1.0 client of a response without `Content-Length` cannot tell the cut body from a complete one, so a proxy in front of the gateway must speak HTTP/1.1 to it (for nginx, `proxy_http_version 1.1`).
@@ -515,6 +517,8 @@ Every request log line now carries `request_id`, which holds the value of `x-req
 
 `SIGHUP` no longer ends the gateway: it reloads the config. A supervisor that sent `SIGHUP` to stop the gateway must send `SIGTERM` instead, and a gateway started from a terminal keeps running when the terminal closes.
 
+An upstream redirect is now relayed and never followed. Until now the gateway followed a `301` or `302` answered to a `POST`, and any `303`, by sending a `GET` to the `Location` and handing the client that second answer; a client that relied on it now receives the redirect itself and must follow it. This also closes a leak: a redirect the gateway followed sent the client's request headers, an API key among them, to the host the `Location` named. A response body the upstream cuts after its headers now writes the `ERROR` line `Upstream response body ended early` and counts under `rapig_upstream_errors_total{error="body"}`.
+
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
 ## Gateway answers
@@ -540,7 +544,7 @@ The gateway checks each proxied request in this order, and the first check that 
 | 15 | upstream | `502` | The last upstream attempt failed for a reason other than a timeout, such as a refused connection. |
 | 15 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
 
-A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
+A `total_ms` that passes after the headers closes the connection in the middle of the body instead. A body that the upstream cuts after the headers also ends the client connection in the middle of the body, with one `ERROR` line `Upstream response body ended early` and a count under `error="body"`. An upstream redirect, `301`, `302`, `303`, `307` or `308`, is relayed to the client with its `Location` and never followed: the upstream is called once. `/healthz` and `/readyz` are answered before every check above.
 
 ## Development
 
@@ -580,6 +584,16 @@ There is no `latest` image tag and no other platform yet.
 The workflow has not run on GitHub yet, so the first release is the first real test of the push to the registry. A new package in the registry starts private. Before it pushes, the workflow asks the registry whether the tag exists and stops unless the answer is that it does not; a first release that stops there with `denied` needs the package created or linked to the repository by hand.
 
 A tag is never published twice: the workflow stops when the release or the image tag exists already. A release that failed half way is repeated under a new version, not under the same tag.
+
+## Battle testing
+
+What was measured and tested before the first release, with the machine, the commit and the date of each run, is in [docs/battle-testing.md](./docs/battle-testing.md). The three commands that produce it:
+
+- `scripts/load-test.sh` (`make load`): throughput and latency of the gateway against an upstream that answers from memory.
+- `scripts/soak-test.sh --duration <seconds>` (`make soak DURATION=<seconds>`): a mixed load with reloads and an upstream that comes and goes, judged on memory, descriptors and threads.
+- `scripts/sustained-run.sh --config-dir <directory>`: the image in front of a real service, sampled until it is stopped.
+
+Each script refuses a tree with uncommitted changes and writes a report only when its checks pass. None of them runs in `cargo test` or CI.
 
 ## Roadmap
 
