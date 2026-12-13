@@ -401,3 +401,143 @@ fn test_workflow_check_script_runs_actionlint_from_the_path_or_its_image() {
     assert!(CHECK_WORKFLOWS.contains("command -v actionlint"));
     assert!(CHECK_WORKFLOWS.contains("rhysd/actionlint:1.7.12"));
 }
+
+const RELEASE: &str = include_str!("../.github/workflows/release.yml");
+
+fn in_order(text: &str, parts: &[&str]) {
+    let mut from = 0;
+    for part in parts {
+        let at = text[from..]
+            .find(part)
+            .unwrap_or_else(|| panic!("{part} is missing after the parts before it"));
+        from += at + part.len();
+    }
+}
+
+#[test]
+fn test_release_runs_only_for_a_pushed_version_tag() {
+    let release = workflow(RELEASE);
+    assert_eq!(keys(&release["on"]), ["push"]);
+    assert_eq!(keys(&release["on"]["push"]), ["tags"]);
+    assert_eq!(strings(&release["on"]["push"]["tags"]), ["v*"]);
+    for word in ["workflow_dispatch", "pull_request", "schedule", "branches"] {
+        assert!(!RELEASE.contains(word), "{word}");
+    }
+    let jobs = &release["jobs"];
+    assert_eq!(keys(jobs), ["verify", "publish"]);
+    for job in ["verify", "publish"] {
+        assert_eq!(
+            jobs[job]["if"].as_str(),
+            Some("github.ref_type == 'tag'"),
+            "{job}"
+        );
+    }
+}
+
+#[test]
+fn test_release_token_holds_only_what_each_job_uses() {
+    let release = workflow(RELEASE);
+    assert!(release["permissions"].as_hash().unwrap().is_empty());
+    assert_eq!(
+        release["jobs"]["verify"]["permissions"],
+        map(&[("contents", "read")])
+    );
+    assert_eq!(
+        release["jobs"]["publish"]["permissions"],
+        map(&[("contents", "write"), ("packages", "write")])
+    );
+    for word in ["id-token", "secrets.", "pull-requests"] {
+        assert!(!RELEASE.contains(word), "{word}");
+    }
+    assert_eq!(
+        release["concurrency"]["group"].as_str(),
+        Some("release-${{ github.ref }}")
+    );
+    assert_eq!(
+        release["concurrency"]["cancel-in-progress"].as_bool(),
+        Some(false)
+    );
+    let tokens = found(&release, "GH_TOKEN");
+    assert!(!tokens.is_empty());
+    for token in tokens {
+        assert_eq!(token.as_str(), Some("${{ github.token }}"));
+    }
+}
+
+#[test]
+fn test_release_verifies_the_tag_the_branch_the_release_the_tests_and_the_audit() {
+    let release = workflow(RELEASE);
+    let verify = &release["jobs"]["verify"];
+    let checkout = &verify["steps"][0];
+    assert_eq!(checkout["uses"].as_str(), Some("actions/checkout@v4"));
+    assert_eq!(checkout["with"]["fetch-depth"].as_i64(), Some(0));
+    in_order(
+        &runs(verify).join("\n"),
+        &[
+            r#"test "$GITHUB_REF_NAME" = "v$version""#,
+            r#"git branch -r --format='%(refname:short)' --contains "$GITHUB_SHA""#,
+            "grep -qxE 'origin/(development|main)'",
+            r#"gh release view "$GITHUB_REF_NAME""#,
+            "cargo test --locked",
+            "cargo install cargo-audit --locked --version 0.23.0",
+            "cargo audit",
+        ],
+    );
+    assert_eq!(release["jobs"]["publish"]["needs"].as_str(), Some("verify"));
+}
+
+#[test]
+fn test_release_publishes_the_image_once_and_then_the_release() {
+    let release = workflow(RELEASE);
+    let publish = runs(&release["jobs"]["publish"]).join("\n");
+    for part in [
+        "${GITHUB_REPOSITORY,,}",
+        "${GITHUB_REF_NAME#v}",
+        "org.opencontainers.image.source",
+        "org.opencontainers.image.revision",
+        "org.opencontainers.image.version",
+        "--verify-tag",
+        "--generate-notes",
+    ] {
+        assert!(publish.contains(part), "{part}");
+    }
+    in_order(
+        &publish,
+        &[
+            "docker build",
+            "docker create",
+            "docker cp",
+            "README.md",
+            "tar -czf",
+            "sha256sum",
+            "--version",
+            "docker login",
+            r#"docker manifest inspect "$IMAGE""#,
+            "exit 1",
+            "grep -qE 'manifest unknown|name unknown'",
+            "docker push",
+            r#"gh release create "$GITHUB_REF_NAME""#,
+        ],
+    );
+    let push = release["jobs"]["publish"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step["run"].as_str())
+        .find(|run| run.contains("docker push"))
+        .unwrap();
+    in_order(
+        push,
+        &[
+            "docker login",
+            r#"docker manifest inspect "$IMAGE""#,
+            "2> manifest.txt",
+            "exit 1",
+            "grep -qE 'manifest unknown|name unknown' manifest.txt",
+            "docker push",
+        ],
+    );
+    for word in ["latest", "--platform"] {
+        assert!(!RELEASE.contains(word), "{word}");
+    }
+}

@@ -560,6 +560,27 @@ Update dependencies one crate at a time with `cargo update -p <crate>`, and run 
 
 `scripts/check-workflows.sh` runs `actionlint` on the workflow files, from the path or from the image `rhysd/actionlint:1.7.12`, and exits with its code. Run it after a change to `.github/workflows/`.
 
+## Releases
+
+No release exists yet. The first one, `v0.0.1`, comes after Milestone 6 of the roadmap.
+
+A release is made from a tag:
+
+1. Set `version` in `Cargo.toml`, such as `0.0.1`, and merge the change to `development`.
+2. Tag that commit `v<version>`, such as `v0.0.1`, and push the tag: `git tag v0.0.1 && git push origin v0.0.1`.
+
+The `Release` workflow runs only for a pushed tag that starts with `v`. Its `verify` job refuses, before anything is built, a tag that differs from `v` followed by the `version` of `Cargo.toml`, a commit that is on neither `development` nor `main`, a tag that has a release already, failing tests and a failing `cargo audit`. Its `publish` job then builds the image from the `Dockerfile` and takes the binary out of it, and publishes:
+
+- `rapig-v<version>-x86_64-unknown-linux-gnu.tar.gz`, which holds the directory `rapig-v<version>-x86_64-unknown-linux-gnu` with `rapig` and `README.md`. The binary is the same as in the image, and needs Linux on `x86_64` with glibc 2.34 or newer.
+- `SHA256SUMS`, which holds the SHA-256 digest of the archive. Check a download with `sha256sum -c SHA256SUMS`.
+- The image `ghcr.io/mbenencase/rapig:<version>` for `linux/amd64`, such as `ghcr.io/mbenencase/rapig:0.0.1`.
+
+There is no `latest` image tag and no other platform yet.
+
+The workflow has not run on GitHub yet, so the first release is the first real test of the push to the registry. A new package in the registry starts private. Before it pushes, the workflow asks the registry whether the tag exists and stops unless the answer is that it does not; a first release that stops there with `denied` needs the package created or linked to the repository by hand.
+
+A tag is never published twice: the workflow stops when the release or the image tag exists already. A release that failed half way is repeated under a new version, not under the same tag.
+
 ## Roadmap
 
 See [ROADMAP.md](./ROADMAP.md).

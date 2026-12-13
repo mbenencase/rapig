@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag against the crate version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test "$GITHUB_REF_NAME" = "v$version"
+
+      - name: Check that the commit is on development or main
+        run: |
+          git branch -r --format='%(refname:short)' --contains "$GITHUB_SHA" > refs.txt
+          grep -qxE 'origin/(development|main)' refs.txt
+
+      - name: Check that the tag has no release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "The release $GITHUB_REF_NAME exists already" >&2
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Run Tests
+        run: cargo test --locked
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      - name: Audit dependencies
+        run: cargo audit
+
+  publish:
+    needs: verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build the image and the archive
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          archive="rapig-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu"
+          docker build --tag "$image" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$version" \
+            .
+          container="$(docker create "$image")"
+          mkdir "$archive"
+          docker cp "$container:/usr/local/bin/rapig" "$archive/rapig"
+          docker rm "$container"
+          cp README.md "$archive/README.md"
+          tar -czf "$archive.tar.gz" "$archive"
+          sha256sum "$archive.tar.gz" > SHA256SUMS
+          test "$("$archive/rapig" --version)" = "rapig $version"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "ARCHIVE=$archive.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Push the image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE" > /dev/null 2> manifest.txt; then
+            echo "The image $IMAGE exists already" >&2
+            exit 1
+          fi
+          grep -qE 'manifest unknown|name unknown' manifest.txt
+          docker push "$IMAGE"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Create the release
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "$ARCHIVE" SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

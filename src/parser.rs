@@ -1505,6 +1505,38 @@ mod tests {
     }
 
     #[test]
+    fn test_readme_documents_the_releases() {
+        let readme = include_str!("../README.md");
+        let (_, releases) = readme
+            .split_once("## Releases")
+            .expect("the README must hold the section Releases");
+        let (releases, _) = releases.split_once("\n## ").unwrap();
+        for part in [
+            "No release exists yet",
+            "`v0.0.1`",
+            "Milestone 6",
+            "Cargo.toml",
+            "development",
+            "`main`",
+            "has a release already",
+            "cargo audit",
+            "x86_64-unknown-linux-gnu",
+            "glibc 2.34",
+            "SHA256SUMS",
+            "sha256sum -c SHA256SUMS",
+            "ghcr.io/mbenencase/rapig",
+            "linux/amd64",
+            "no `latest` image tag",
+            "has not run on GitHub yet",
+            "starts private",
+            "`denied`",
+            "never published twice",
+        ] {
+            assert!(releases.contains(part), "{part} is missing in the section");
+        }
+    }
+
+    #[test]
     fn test_readme_lists_every_gateway_answer_in_check_order() {
         let readme = include_str!("../README.md");
         let (_, answers) = readme
