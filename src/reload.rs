@@ -1,5 +1,70 @@
 use crate::{Current, build_state, export, metrics, parser};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+pub struct Reading {
+    pub config: Result<parser::Config, String>,
+    pub digest: Vec<u8>,
+}
+
+pub fn read(path: &str) -> Reading {
+    let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut add = |bytes: &[u8]| {
+        context.update(&(bytes.len() as u64).to_le_bytes());
+        context.update(bytes);
+    };
+    let config = parser::load_config_file(path, &mut |file, read| {
+        add(file.as_bytes());
+        match read {
+            Ok(bytes) => {
+                add(b"bytes");
+                add(bytes);
+            }
+            Err(e) => {
+                add(b"error");
+                add(e.to_string().as_bytes());
+            }
+        }
+    });
+    Reading {
+        config,
+        digest: context.finish().as_ref().to_vec(),
+    }
+}
+
+pub struct Poll {
+    attempted: Vec<u8>,
+    seen: Option<Vec<u8>>,
+}
+
+impl Poll {
+    pub fn new(attempted: Vec<u8>) -> Self {
+        Self {
+            attempted,
+            seen: None,
+        }
+    }
+
+    pub fn step(&mut self, reading: &[u8]) -> bool {
+        if reading == self.attempted {
+            self.seen = None;
+            return false;
+        }
+        if self.seen.as_deref() == Some(reading) {
+            self.attempted(reading);
+            return true;
+        }
+        self.seen = Some(reading.to_vec());
+        false
+    }
+
+    pub fn attempted(&mut self, reading: &[u8]) {
+        self.attempted = reading.to_vec();
+        self.seen = None;
+    }
+}
 
 pub struct Reloader {
     current: Arc<Current>,
@@ -107,14 +172,32 @@ impl Hangup {
     }
 }
 
-pub async fn watch(reloader: Arc<Reloader>, path: String, mut hangup: Hangup) {
+pub async fn watch(
+    reloader: Arc<Reloader>,
+    path: String,
+    mut hangup: Hangup,
+    mut poll: Poll,
+    interval: Duration,
+) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        hangup.recv().await;
+        let trigger = tokio::select! {
+            () = hangup.recv() => "SIGHUP",
+            _ = ticks.tick() => "file change",
+        };
+        let read_path = path.clone();
+        let Ok(reading) = tokio::task::spawn_blocking(move || read(&read_path)).await else {
+            continue;
+        };
+        if trigger == "SIGHUP" {
+            poll.attempted(&reading.digest);
+        } else if !poll.step(&reading.digest) {
+            continue;
+        }
         let (reloader, path) = (reloader.clone(), path.clone());
-        let _ = tokio::task::spawn_blocking(move || {
-            let config = parser::load_config_file(&path, &mut |_, _| {});
-            reloader.attempt(config, &path, "SIGHUP")
-        })
-        .await;
+        let _ =
+            tokio::task::spawn_blocking(move || reloader.attempt(reading.config, &path, trigger))
+                .await;
     }
 }

@@ -849,7 +849,8 @@ async fn run() -> ExitCode {
     };
     init_logging(settings.log_level);
 
-    let config = match parser::load_config_file(&settings.config_path, &mut |_, _| {}) {
+    let reload::Reading { config, digest } = reload::read(&settings.config_path);
+    let config = match config {
         Ok(config) => config,
         Err(e) => {
             tracing::error!(
@@ -961,6 +962,8 @@ async fn run() -> ExitCode {
         reloader.clone(),
         settings.config_path.clone(),
         hangup,
+        reload::Poll::new(digest),
+        reload::POLL_INTERVAL,
     ));
 
     let (drain, draining) = tokio::sync::oneshot::channel::<()>();

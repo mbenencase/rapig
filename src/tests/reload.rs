@@ -905,3 +905,127 @@ async fn test_state_lives_until_the_last_request_on_it_ends() {
     assert_eq!(held.await.unwrap().2, "released");
     wait_until(Duration::from_secs(2), || old.strong_count() == 0).await;
 }
+
+fn poll_attempts(readings: &str) -> String {
+    let mut poll = crate::reload::Poll::new(b"A".to_vec());
+    readings
+        .chars()
+        .map(|reading| {
+            if poll.step(reading.to_string().as_bytes()) {
+                reading
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn test_poll_attempts_once_two_equal_readings_differ_from_the_last_attempt() {
+    assert_eq!(poll_attempts("AA"), "--");
+    assert_eq!(poll_attempts("B"), "-");
+    assert_eq!(poll_attempts("BB"), "-B");
+    assert_eq!(poll_attempts("BBB"), "-B-");
+    assert_eq!(poll_attempts("BCC"), "--C");
+    assert_eq!(poll_attempts("BA"), "--");
+    assert_eq!(poll_attempts("BAB"), "---");
+    assert_eq!(poll_attempts("BBBCC"), "-B--C");
+    assert_eq!(poll_attempts("BCBC"), "----");
+    assert_eq!(poll_attempts("BBAA"), "-B-A");
+
+    let mut poll = crate::reload::Poll::new(b"A".to_vec());
+    assert!(!poll.step(b"B"));
+    poll.attempted(b"B");
+    assert!(!poll.step(b"B"));
+    assert!(!poll.step(b"B"));
+    poll.attempted(b"C");
+    assert!(!poll.step(b"B"));
+    assert!(poll.step(b"B"));
+}
+
+#[test]
+fn test_poll_interval_is_two_seconds() {
+    assert_eq!(crate::reload::POLL_INTERVAL, Duration::from_secs(2));
+}
+
+#[test]
+fn test_reading_covers_the_config_and_the_files_it_names() {
+    let dir = std::env::temp_dir().join(format!("rapig-reading-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (config, secret, other) = (
+        dir.join("config.json"),
+        dir.join("key.txt"),
+        dir.join("other.txt"),
+    );
+    let path = config.to_string_lossy().into_owned();
+    let naming = |file: &std::path::Path| {
+        format!(
+            r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                "auth": {{ "header_name": "x-key", "expected_value_file": "{}" }} }}] }}"#,
+            file.display()
+        )
+    };
+    std::fs::write(&config, naming(&secret)).unwrap();
+    std::fs::write(&secret, "first").unwrap();
+    std::fs::write(&other, "first").unwrap();
+    let digest = || crate::reload::read(&path).digest;
+
+    let first = digest();
+    assert_eq!(digest(), first);
+    std::fs::write(&secret, "second").unwrap();
+    let second = digest();
+    assert_ne!(second, first);
+    std::fs::remove_file(&secret).unwrap();
+    let missing = digest();
+    assert!(crate::reload::read(&path).config.is_err());
+    assert_ne!(missing, second);
+    std::fs::write(&secret, "second").unwrap();
+    assert_eq!(digest(), second);
+
+    std::fs::write(&config, naming(&other)).unwrap();
+    let renamed = digest();
+    std::fs::write(&secret, "third").unwrap();
+    assert_eq!(digest(), renamed);
+    std::fs::write(&config, "not json").unwrap();
+    let broken = digest();
+    std::fs::remove_file(&config).unwrap();
+    assert_ne!(digest(), broken);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_watch_loads_a_changed_file_by_itself() {
+    let upstream = spawn_echo_upstream().await;
+    let dir = std::env::temp_dir().join(format!("rapig-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.json");
+    let path = file.to_string_lossy().into_owned();
+    std::fs::write(&file, config_of(&[endpoint(upstream, "/a", "")])).unwrap();
+    let crate::reload::Reading { config, digest } = crate::reload::read(&path);
+    let (app, _, reloader) = gateway(config.unwrap(), None).unwrap();
+    let watch = tokio::spawn(crate::reload::watch(
+        reloader.clone(),
+        path,
+        crate::reload::Hangup::install().unwrap(),
+        crate::reload::Poll::new(digest),
+        Duration::from_millis(20),
+    ));
+
+    std::fs::write(&file, config_of(&[endpoint(upstream, "/b", "")])).unwrap();
+    let current = reloader.clone();
+    wait_until(Duration::from_secs(2), move || {
+        current.current().config.endpoints[0].path == "/b"
+    })
+    .await;
+    assert_eq!(status_of(&app, "/b").await, StatusCode::OK);
+    assert_eq!(status_of(&app, "/a").await, StatusCode::NOT_FOUND);
+
+    let loaded = reloader.current();
+    std::fs::write(&file, "not json").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(Arc::ptr_eq(&loaded, &reloader.current()));
+    watch.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

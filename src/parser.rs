@@ -1434,6 +1434,12 @@ mod tests {
             "old requests in flight plus its new limit",
             "global `max_concurrent_requests`",
             "metric series",
+            "file change",
+            "2 seconds",
+            "2 to 4 seconds",
+            "ConfigMap",
+            "not watched",
+            "always on",
         ] {
             assert!(reloading.contains(part), "{part} is missing in the section");
         }

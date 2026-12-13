@@ -3171,3 +3171,393 @@ fn test_many_reloads_leak_no_file_descriptor() {
     assert_answers(&addr, "/healthz", &[], 200);
     assert!(!child.exited());
 }
+
+const FILE_CHANGE: &str = r#""gateway.reload_trigger":"file change""#;
+
+fn assert_no_reload_line(child: &Gateway, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        match child.lines.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) => assert!(!line.contains(RELOAD_LINE), "{line}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the gateway exited"),
+        }
+    }
+}
+
+fn file_change(child: &Gateway, message: &str) -> String {
+    let line = wait_for_line(child, RELOAD_LINE, Duration::from_secs(10));
+    assert!(line.contains(message), "{line}");
+    assert!(line.contains(FILE_CHANGE), "{line}");
+    line
+}
+
+fn assert_one_file_change(dir: &Path, change: impl FnOnce(&Path, &str)) {
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/a", &[], 200);
+
+    change(dir, &upstream);
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/b", &[], 200);
+    assert_answers(&addr, "/a", &[], 404);
+    assert_no_reload_line(&child, Duration::from_secs(5));
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOAD_LINE), 1, "{output}");
+}
+
+#[test]
+fn test_file_rewritten_in_place_is_loaded() {
+    let dir = work_dir("watch-in-place");
+    assert_one_file_change(&dir, |dir, upstream| {
+        sleep(Duration::from_millis(500));
+        routes_to(dir, upstream, &["/b", "/c"]);
+    });
+}
+
+#[test]
+fn test_file_rewritten_at_once_after_the_start_is_loaded() {
+    let dir = work_dir("watch-at-once");
+    assert_one_file_change(&dir, |dir, upstream| routes_to(dir, upstream, &["/b"]));
+}
+
+#[test]
+fn test_file_rewritten_with_the_same_length_is_loaded() {
+    let dir = work_dir("watch-same-length");
+    assert_one_file_change(&dir, |dir, _| {
+        let config = dir.join("config.json");
+        let before = fs::read_to_string(&config).unwrap();
+        let after = before.replace(r#""/a""#, r#""/b""#);
+        assert_eq!(before.len(), after.len());
+        fs::write(&config, after).unwrap();
+    });
+}
+
+#[test]
+fn test_file_renamed_over_the_config_is_loaded() {
+    let dir = work_dir("watch-rename");
+    assert_one_file_change(&dir, |dir, upstream| {
+        let staged = work_dir("watch-rename-staged");
+        routes_to(&staged, upstream, &["/b"]);
+        fs::rename(staged.join("config.json"), dir.join("config.json")).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_map_update_is_loaded() {
+    use std::os::unix::fs::symlink;
+
+    let dir = work_dir("watch-config-map");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    for (version, path) in [("..v1", "/a"), ("..v2", "/b")] {
+        let versioned = dir.join(version);
+        fs::create_dir_all(&versioned).unwrap();
+        routes_to(&versioned, &upstream, &[path]);
+    }
+    symlink("..v1", dir.join("..data")).unwrap();
+    symlink("..data/config.json", dir.join("config.json")).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/a", &[], 200);
+
+    symlink("..v2", dir.join("..data_tmp")).unwrap();
+    fs::rename(dir.join("..data_tmp"), dir.join("..data")).unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/b", &[], 200);
+    assert_answers(&addr, "/a", &[], 404);
+    assert_no_reload_line(&child, Duration::from_secs(5));
+}
+
+#[test]
+fn test_new_modification_time_alone_is_not_a_change() {
+    let dir = work_dir("watch-touch");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.join("config.json"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    drop(file);
+    assert_no_reload_line(&child, Duration::from_secs(6));
+}
+
+#[test]
+fn test_file_caught_half_written_is_not_attempted() {
+    let dir = work_dir("watch-half-written");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let staged = work_dir("watch-half-written-staged");
+    routes_to(&staged, &upstream, &["/b"]);
+    let whole = fs::read(staged.join("config.json")).unwrap();
+    sleep(Duration::from_millis(1900));
+    fs::write(dir.join("config.json"), &whole[..whole.len() / 2]).unwrap();
+    sleep(Duration::from_millis(300));
+    fs::write(dir.join("config.json"), &whole).unwrap();
+
+    file_change(&child, RELOADED);
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    assert_answers(&addr, "/b", &[], 200);
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOAD_FAILED), 0, "{output}");
+    assert_eq!(count_lines(&output, RELOADED), 1, "{output}");
+}
+
+#[test]
+fn test_file_that_does_not_load_is_reported_once() {
+    let dir = work_dir("watch-invalid");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    fs::write(dir.join("config.json"), "not json").unwrap();
+    let line = file_change(&child, RELOAD_FAILED);
+    assert!(line.contains("line 1 column"), "{line}");
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    assert_answers(&addr, "/a", &[], 200);
+
+    routes_to(&dir, &upstream, &["/b"]);
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/b", &[], 200);
+}
+
+#[test]
+fn test_file_removed_and_written_again_unchanged_is_not_a_change() {
+    let dir = work_dir("watch-recreated");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let config = dir.join("config.json");
+    let bytes = fs::read(&config).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    for _ in 0..2 {
+        sleep(Duration::from_millis(1000));
+        fs::remove_file(&config).unwrap();
+        sleep(Duration::from_millis(300));
+        fs::write(&config, &bytes).unwrap();
+    }
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    assert_answers(&addr, "/a", &[], 200);
+}
+
+fn secret_file_gateway(dir: &Path, upstream: &str) -> (Gateway, String) {
+    locked_config(dir, upstream, r#""expected_value_file": "key.txt""#);
+    fs::write(dir.join("key.txt"), "first\n").unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/up", &["x-key: first"], 200);
+    (child, addr)
+}
+
+#[test]
+fn test_changed_secret_file_is_loaded_by_itself() {
+    let dir = work_dir("watch-secret");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = secret_file_gateway(&dir, &upstream);
+
+    fs::write(dir.join("key.txt"), "second\n").unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/up", &["x-key: second"], 200);
+    assert_answers(&addr, "/up", &["x-key: first"], 401);
+}
+
+#[test]
+fn test_removed_secret_file_is_reported_once() {
+    let dir = work_dir("watch-secret-removed");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = secret_file_gateway(&dir, &upstream);
+
+    fs::remove_file(dir.join("key.txt")).unwrap();
+    let line = file_change(&child, RELOAD_FAILED);
+    assert!(
+        line.contains("endpoints[0].auth.expected_value_file names the file `key.txt`"),
+        "{line}"
+    );
+    assert_answers(&addr, "/up", &["x-key: first"], 200);
+    assert_no_reload_line(&child, Duration::from_secs(6));
+
+    fs::write(dir.join("key.txt"), "second\n").unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/up", &["x-key: second"], 200);
+}
+
+#[test]
+fn test_replaced_jwt_key_file_is_loaded_by_itself() {
+    let dir = work_dir("watch-jwt-key");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (pem, key) = generated_es256_key();
+    fs::write(dir.join("jwt.pem"), pem).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/jwt",
+                 "auth": {{ "jwt": {{ "algorithm": "ES256", "key_file": "jwt.pem" }} }} }}] }}"#
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    let token = es256_bearer(&key);
+    assert_answers(&addr, "/jwt", &[&token], 200);
+
+    fs::copy(fixture("jwt-es256-public.pem"), dir.join("jwt.pem")).unwrap();
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/jwt", &[&token], 401);
+    assert_answers(&addr, "/jwt", &[&es256_bearer(&fixture_es256_key())], 200);
+}
+
+#[test]
+fn test_files_the_config_no_longer_names_are_not_watched() {
+    let dir = work_dir("watch-unnamed");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = secret_file_gateway(&dir, &upstream);
+
+    fs::write(dir.join("other.txt"), "other\n").unwrap();
+    locked_config(&dir, &upstream, r#""expected_value_file": "other.txt""#);
+    file_change(&child, RELOADED);
+    assert_answers(&addr, "/up", &["x-key: other"], 200);
+
+    fs::write(dir.join("key.txt"), "changed\n").unwrap();
+    assert_no_reload_line(&child, Duration::from_secs(6));
+}
+
+#[test]
+fn test_tls_files_are_not_watched() {
+    let dir = work_dir("watch-tls");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    fs::copy(fixture("tls-cert.pem"), dir.join("cert.pem")).unwrap();
+    fs::copy(fixture("tls-key.pem"), dir.join("key.pem")).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &tls_args(&addr, "cert.pem", "key.pem"), &[], &addr);
+
+    sleep(Duration::from_millis(500));
+    fs::write(dir.join("cert.pem"), "garbage").unwrap();
+    assert_no_reload_line(&child, Duration::from_secs(6));
+}
+
+#[test]
+fn test_sighup_attempts_at_once_and_the_poll_does_not_repeat_it() {
+    let dir = work_dir("watch-sighup");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    routes_to(&dir, &upstream, &["/a"]);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    routes_to(&dir, &upstream, &["/b"]);
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOADED), "{line}");
+    assert!(
+        line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+        "{line}"
+    );
+    assert_no_reload_line(&child, Duration::from_secs(6));
+
+    fs::write(dir.join("config.json"), "not json").unwrap();
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert_no_reload_line(&child, Duration::from_secs(6));
+    let line = signal_reload(&child);
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert!(
+        line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+        "{line}"
+    );
+
+    let output = output_of(child);
+    assert_eq!(count_lines(&output, RELOADED), 1, "{output}");
+    assert_eq!(count_lines(&output, RELOAD_FAILED), 2, "{output}");
+}
+
+#[cfg(unix)]
+fn named_pipe(path: &Path) {
+    let _ = fs::remove_file(path);
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+fn assert_pipe_delays_nothing(dir: &Path, pipe: &str, field: &str) {
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let (child, addr) = if pipe == "key.txt" {
+        secret_file_gateway(dir, &upstream)
+    } else {
+        routes_to(dir, &upstream, &["/a"]);
+        let addr = free_addr();
+        let child = serving_gateway(dir, &["--listen-addr", &addr], &[], &addr);
+        (child, addr)
+    };
+
+    named_pipe(&dir.join(pipe));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut failed = None;
+    while Instant::now() < deadline {
+        let asked = Instant::now();
+        assert_answers(&addr, "/healthz", &[], 200);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        while let Ok(line) = child.lines.try_recv() {
+            if line.contains(RELOAD_LINE) {
+                assert!(failed.is_none(), "{line}");
+                failed = Some(line);
+            }
+        }
+        sleep(Duration::from_millis(200));
+    }
+    let line = failed.expect("no reload line");
+    assert!(line.contains(RELOAD_FAILED), "{line}");
+    assert!(line.contains(FILE_CHANGE), "{line}");
+    assert!(line.contains(field), "{line}");
+    assert!(line.contains("not a regular file"), "{line}");
+
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(2));
+    assert_eq!(code, Some(0), "{output}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_replaced_by_a_named_pipe_delays_nothing() {
+    let dir = work_dir("watch-pipe-config");
+    assert_pipe_delays_nothing(
+        &dir,
+        "config.json",
+        r#""gateway.config_path":"./config.json""#,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_secret_replaced_by_a_named_pipe_delays_nothing() {
+    let dir = work_dir("watch-pipe-secret");
+    assert_pipe_delays_nothing(&dir, "key.txt", "endpoints[0].auth.expected_value_file");
+}
+
+#[test]
+fn test_file_changed_during_the_drain_is_not_loaded() {
+    let dir = work_dir("watch-drain");
+    let (slow, accepted) = upstream(Some(Duration::from_secs(5)));
+    config_to(&dir, &slow);
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    sleep(Duration::from_millis(500));
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let response = client.join().unwrap();
+    let (code, _, output) = exit_within(child, Duration::from_secs(10));
+    assert!(response.ends_with("slow ok"), "{response}{output}");
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(count_lines(&output, RELOAD_LINE), 0, "{output}");
+}
