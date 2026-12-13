@@ -11,9 +11,10 @@ RAPIG is a single-binary reverse proxy built on `axum` and `reqwest`.
 What works today:
 
 - Loads a list of endpoints from `config.json`.
-- Routes a request to the first endpoint whose `path` is a prefix of the request path.
+- Routes a request to the endpoint with the longest `path` that matches the request path on segment boundaries.
 - Optional per-endpoint authentication by comparing one header against a static value.
-- Forwards method, headers, query string and body to the upstream and returns the upstream response.
+- Forwards method, headers, query string and body to the upstream and returns the upstream response, streaming both bodies.
+- Rejects request bodies larger than `max_body_bytes` with `413`.
 - Emits JSON logs with trace ID, method, path, status code, latency and upstream URL.
 - CI runs formatter, linter and tests on pull requests to `development`.
 
@@ -21,11 +22,11 @@ What works today:
 
 Defects in the existing code. These come first because every later feature builds on the proxy path.
 
-- [ ] Apply `strip_prefix`. The field is parsed but never read, so the `/secure-users` example in `config.json` is forwarded to `/users/secure-users`. (#2)
+- [x] Apply `strip_prefix` when building the upstream URL. (#2)
 - [ ] Use or remove `port`. The field is required in the config but never read.
-- [ ] Match routes on path segments and pick the longest prefix. Today `/todos` also matches `/todos-anything`, and the first match in file order wins. (#3)
+- [x] Match routes on path segments and pick the longest prefix. (#3)
 - [x] Limit the request body size with `max_body_bytes`, returning `413` when a body is larger. (#4, #11)
-- [ ] Stream request and response bodies instead of buffering them fully in memory.
+- [x] Stream request and response bodies instead of buffering them fully in memory. (#4)
 - [ ] Remove hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Keep-Alive`, `Upgrade` and others) in both directions.
 - [ ] Add `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` to upstream requests.
 - [ ] Generate a request ID when `x-request-id` is missing, forward it upstream and return it to the client. Today the logs record `unknown`.
