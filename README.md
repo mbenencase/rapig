@@ -46,6 +46,7 @@ The config file is a JSON document. This example uses every field:
 ```json
 {
     "max_body_bytes": 1048576,
+    "max_concurrent_requests": 1000,
     "endpoints": [
         {
             "base": "https://jsonplaceholder.typicode.com",
@@ -64,7 +65,8 @@ The config file is a JSON document. This example uses every field:
                 "connect_ms": 2000,
                 "response_ms": 10000,
                 "total_ms": 30000
-            }
+            },
+            "max_concurrent_requests": 100
         }
     ]
 }
@@ -76,6 +78,7 @@ Top-level fields:
 | --- | --- | --- | --- | --- |
 | `endpoints` | list of endpoints | yes | none | The routes the gateway serves. A request goes to the endpoint with the longest `path` that matches the request path on segment boundaries. A request that matches no endpoint gets `404`. A request path that holds a `.` or `..` segment, also when written as `%2e`, gets `400`, so a request cannot leave the endpoint it matched. The list may be empty. |
 | `max_body_bytes` | integer | no | `10485760` (10 MiB) | The largest request body the gateway forwards. A larger body gets `413`. |
+| `max_concurrent_requests` | integer from `1` to `1000000` | no | no limit | The most proxied requests in flight at once across every endpoint. A request over the limit gets `503` at once. |
 
 Endpoint fields:
 
@@ -92,14 +95,19 @@ Endpoint fields:
 | `timeouts.connect_ms` | integer, at least `1` | no | `5000` | Milliseconds to open the connection to the upstream. |
 | `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
 | `timeouts.total_ms` | integer, at least `1` | no | `60000` | Milliseconds until the last byte of the upstream response body. |
+| `max_concurrent_requests` | integer from `1` to `1000000` | no | no limit | The most requests to this endpoint in flight at once. A request over the limit gets `503` at once. |
 
-The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a bad `methods` list or a timeout of `0` stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a bad `methods` list, a timeout of `0` or a `max_concurrent_requests` out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
 
 ### Timeouts
 
 A timeout that passes before the upstream sends its response headers gets the client `504` with an empty body. A `total_ms` that passes after the headers were sent closes the client connection in the middle of the body, because the status is already on its way. An HTTP/1.1 client, or any client of a response with `Content-Length`, sees that the body is incomplete. An HTTP/1.0 client of a response without `Content-Length` cannot tell the cut body from a complete one, so a proxy in front of the gateway must speak HTTP/1.1 to it (for nginx, `proxy_http_version 1.1`).
 
 The request body is sent inside the upstream call, and the upstream answers only after it has the whole body. The time a client takes to upload its request body therefore counts against `response_ms` and `total_ms`.
+
+### Concurrency limits
+
+A request that passes the path, method and `auth` checks takes a slot in the top-level limit first, then a slot in its endpoint's limit. When a limit is full, the request gets `503` with an empty body at once: there is no queue and the upstream is not called. A request counts as in flight from the moment it takes its slots until its response body is fully sent to the client or the client goes away, whatever the answer.
 
 ### Upgrade note
 

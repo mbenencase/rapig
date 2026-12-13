@@ -19,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 use tower::util::MapRequestLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
@@ -43,11 +44,13 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 
 struct AppState {
     config: Config,
+    global_limit: Option<Arc<Semaphore>>,
     routes: Vec<Route>,
 }
 
 struct Route {
     client: reqwest::Client,
+    limit: Option<Arc<Semaphore>>,
 }
 
 struct Settings {
@@ -330,9 +333,19 @@ fn app_router(config: Config) -> Result<Router, String> {
             .connect_timeout(Duration::from_millis(endpoint.timeouts.connect_ms))
             .build()
             .map_err(|e| format!("endpoints[{index}] upstream client: {e}"))?;
-        routes.push(Route { client });
+        let limit = endpoint
+            .max_concurrent_requests
+            .map(|limit| Arc::new(Semaphore::new(limit)));
+        routes.push(Route { client, limit });
     }
-    let state = Arc::new(AppState { config, routes });
+    let global_limit = config
+        .max_concurrent_requests
+        .map(|limit| Arc::new(Semaphore::new(limit)));
+    let state = Arc::new(AppState {
+        config,
+        global_limit,
+        routes,
+    });
 
     Ok(Router::new()
         .fallback(proxy_handler)
@@ -518,6 +531,25 @@ async fn proxy_handler(
         }
     }
 
+    let route = &state.routes[index];
+    let shed = |limit: &str| {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "gateway.limit" = limit,
+            "http.status_code" = 503,
+            "Concurrency limit is full"
+        );
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let take_slot = |limit: &Option<Arc<Semaphore>>| {
+        limit.clone().map(Semaphore::try_acquire_owned).transpose()
+    };
+    let global_slot = take_slot(&state.global_limit).map_err(|_| shed("global"))?;
+    let endpoint_slot = take_slot(&route.limit).map_err(|_| shed("endpoint"))?;
+    let slots = (global_slot, endpoint_slot);
+
     let max_body_bytes = state.config.max_body_bytes;
     let reject_too_large = || {
         tracing::warn!(
@@ -581,7 +613,7 @@ async fn proxy_handler(
     let timeouts = &endpoint.timeouts;
     let start = Instant::now();
 
-    let upstream_call = state.routes[index]
+    let upstream_call = route
         .client
         .request(method.clone(), &downstream_url)
         .headers(headers)
@@ -629,6 +661,7 @@ async fn proxy_handler(
 
     let body_trace_id = trace_id.clone();
     let body = upstream_body.map_err(move |e| {
+        let _slots = &slots;
         if e.is_timeout() {
             tracing::error!(
                 "trace_id" = %body_trace_id,
@@ -1785,5 +1818,304 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("x-request-id: largest\n"), "{body}");
+    }
+
+    struct Gated {
+        addr: SocketAddr,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<Semaphore>,
+    }
+
+    impl Gated {
+        async fn wait_for_hits(&self, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.hits.load(Ordering::SeqCst) < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "the upstream never saw {expected} requests"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    async fn spawn_gated_upstream() -> Gated {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, held) = (hits.clone(), gate.clone());
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let (seen, held) = (seen.clone(), held.clone());
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if uri.path().ends_with("/hold") {
+                    held.acquire().await.unwrap().forget();
+                }
+                "released"
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Gated { addr, hits, gate }
+    }
+
+    fn in_flight(
+        app: &Router,
+        uri: &str,
+    ) -> tokio::task::JoinHandle<(StatusCode, HeaderMap, String)> {
+        tokio::spawn(send(app.clone(), with_method("GET", uri)))
+    }
+
+    async fn assert_shed(app: &Router, uri: &str, request_id: &str, limit: &str) {
+        let started = Instant::now();
+        let (status, headers, body) =
+            send(app.clone(), get_with_request_id(uri, request_id.as_bytes())).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers), [request_id]);
+        let lines = captured_logs().lines_for(request_id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+        assert!(lines[0].contains(r#""http.status_code":503"#), "{lines:?}");
+        assert!(
+            lines[0].contains(&format!(r#""gateway.limit":"{limit}""#)),
+            "{lines:?}"
+        );
+    }
+
+    fn limited_gateway(global: &str, upstream: SocketAddr, a_limit: &str) -> Router {
+        let raw_config = format!(
+            r#"{{ {global} "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/a" {a_limit} }},
+                {{ "base": "http://{upstream}", "path": "/b" }}
+            ] }}"#
+        );
+        app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_global_limit_sheds_with_503() {
+        let upstream = spawn_gated_upstream().await;
+        let app = limited_gateway(r#""max_concurrent_requests": 2,"#, upstream.addr, "");
+
+        let mut held = tokio::task::JoinSet::new();
+        held.spawn(send(app.clone(), with_method("GET", "/a/hold")));
+        held.spawn(send(app.clone(), with_method("GET", "/a/hold")));
+        upstream.wait_for_hits(2).await;
+
+        assert_shed(&app, "/a", "global-full", "global").await;
+        assert_eq!(upstream.hits.load(Ordering::SeqCst), 2);
+
+        upstream.gate.add_permits(1);
+        let (status, _, _) = held.join_next().await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = send(app.clone(), with_method("GET", "/a")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "released");
+
+        let b = in_flight(&app, "/b/hold");
+        upstream.wait_for_hits(4).await;
+        assert_shed(&app, "/a", "global-across-a", "global").await;
+        assert_shed(&app, "/b", "global-across-b", "global").await;
+        upstream.gate.add_permits(2);
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+        assert_eq!(held.join_next().await.unwrap().unwrap().0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_limit_sheds_only_its_endpoint() {
+        let upstream = spawn_gated_upstream().await;
+        let app = limited_gateway("", upstream.addr, r#", "max_concurrent_requests": 1"#);
+
+        let a = in_flight(&app, "/a/hold");
+        upstream.wait_for_hits(1).await;
+        assert_shed(&app, "/a", "endpoint-full", "endpoint").await;
+        let (status, _, _) = send(app.clone(), with_method("GET", "/b")).await;
+        assert_eq!(status, StatusCode::OK);
+        upstream.gate.add_permits(1);
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_global_slot_is_checked_first_and_a_shed_request_keeps_none() {
+        let upstream = spawn_gated_upstream().await;
+        let app = limited_gateway(
+            r#""max_concurrent_requests": 2,"#,
+            upstream.addr,
+            r#", "max_concurrent_requests": 1"#,
+        );
+
+        let a = in_flight(&app, "/a/hold");
+        upstream.wait_for_hits(1).await;
+        assert_shed(&app, "/a", "first-endpoint", "endpoint").await;
+        let (status, _, _) = send(app.clone(), with_method("GET", "/b")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let b = in_flight(&app, "/b/hold");
+        upstream.wait_for_hits(3).await;
+        assert_shed(&app, "/a", "first-global", "global").await;
+        upstream.gate.add_permits(2);
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+    }
+
+    async fn spawn_half_body_upstream() -> (SocketAddr, Arc<Semaphore>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gate = Arc::new(Semaphore::new(0));
+        let held = gate.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let held = held.clone();
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut chunk).await.unwrap();
+                        if read == 0 {
+                            return;
+                        }
+                        seen.extend_from_slice(&chunk[..read]);
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n",
+                        )
+                        .await;
+                    held.acquire().await.unwrap().forget();
+                    let _ = stream.write_all(b"4\r\nrest\r\n0\r\n\r\n").await;
+                    let _ = stream.read(&mut chunk).await;
+                });
+            }
+        });
+        (addr, gate)
+    }
+
+    fn half_body_gateway(half: SocketAddr, upstream: SocketAddr) -> Router {
+        let raw_config = format!(
+            r#"{{ "max_concurrent_requests": 1, "endpoints": [
+                {{ "base": "http://{half}", "path": "/half" }},
+                {{ "base": "http://{upstream}", "path": "/up" }}
+            ] }}"#
+        );
+        app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_slot_is_held_until_the_body_ends() {
+        let (half, gate) = spawn_half_body_upstream().await;
+        let app = half_body_gateway(half, spawn_echo_upstream().await);
+
+        let response = app
+            .clone()
+            .oneshot(with_method("GET", "/half"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_shed(&app, "/up", "body-open", "global").await;
+
+        gate.add_permits(1);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"halfrest");
+        let (status, _, _) = send(app, with_method("GET", "/up")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_slot_is_returned_when_the_client_goes_away() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (half, _gate) = spawn_half_body_upstream().await;
+        let gateway = serve_gateway(half_body_gateway(half, spawn_echo_upstream().await)).await;
+
+        let mut client = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        client
+            .write_all(b"GET /half HTTP/1.1\r\nHost: gateway\r\n\r\n")
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !seen.windows(4).any(|window| window == b"half") {
+            let read = client.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "the gateway closed the connection");
+            seen.extend_from_slice(&chunk[..read]);
+        }
+        let probe = "GET /up HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n";
+        assert!(
+            raw_request(gateway, probe)
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        drop(client);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let response = raw_request(gateway, probe).await;
+            if response.starts_with("HTTP/1.1 200") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the slot was not returned: {response}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_slot_is_returned_after_a_gateway_error() {
+        let (silent, _closed) = spawn_silent_upstream().await;
+        let raw_config = format!(
+            r#"{{ "max_concurrent_requests": 1, "max_body_bytes": 8, "endpoints": [
+                {{ "base": "http://127.0.0.1:1", "path": "/dead" }},
+                {{ "base": "http://{silent}", "path": "/silent",
+                   "timeouts": {{ "response_ms": 100 }} }}
+            ] }}"#
+        );
+        let app = app_router(parse_config_from_str(&raw_config).unwrap()).unwrap();
+        let too_large = || {
+            Request::builder()
+                .method("POST")
+                .uri("/dead")
+                .body(Body::from("123456789"))
+                .unwrap()
+        };
+
+        for _ in 0..2 {
+            let (status, _, _) = send(app.clone(), with_method("GET", "/dead")).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+        }
+        for _ in 0..2 {
+            let (status, _, _) = send(app.clone(), with_method("GET", "/silent")).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        }
+        for _ in 0..2 {
+            let (status, _, _) = send(app.clone(), too_large()).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_no_limit_means_no_shedding() {
+        let upstream = spawn_gated_upstream().await;
+        let app = limited_gateway("", upstream.addr, "");
+
+        let mut held = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            held.spawn(send(app.clone(), with_method("GET", "/a/hold")));
+        }
+        upstream.wait_for_hits(50).await;
+        upstream.gate.add_permits(50);
+
+        while let Some(answered) = held.join_next().await {
+            assert_eq!(answered.unwrap().0, StatusCode::OK);
+        }
     }
 }

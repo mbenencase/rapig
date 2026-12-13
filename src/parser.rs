@@ -22,6 +22,8 @@ pub struct Endpoint {
 
     #[serde(default)]
     pub timeouts: Timeouts,
+
+    pub max_concurrent_requests: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -49,11 +51,21 @@ pub struct Config {
 
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+
+    pub max_concurrent_requests: Option<usize>,
 }
 
 const METHODS: [&str; 9] = [
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
 ];
+
+const MAX_CONCURRENT_REQUESTS: usize = 1_000_000;
+
+fn concurrency_problem(limit: Option<usize>) -> Option<String> {
+    limit
+        .filter(|limit| !(1..=MAX_CONCURRENT_REQUESTS).contains(limit))
+        .map(|_| format!("must be from 1 to {MAX_CONCURRENT_REQUESTS}"))
+}
 
 fn default_max_body_bytes() -> usize {
     10 * 1024 * 1024
@@ -104,6 +116,9 @@ fn methods_problem(methods: &[String]) -> Option<String> {
 
 fn validate(config: &Config) -> Result<(), String> {
     let mut problems = Vec::new();
+    if let Some(cause) = concurrency_problem(config.max_concurrent_requests) {
+        problems.push(format!("max_concurrent_requests {cause}"));
+    }
     for (index, endpoint) in config.endpoints.iter().enumerate() {
         if let Some(cause) = base_problem(&endpoint.base) {
             problems.push(format!("endpoints[{index}].base {cause}"));
@@ -113,6 +128,11 @@ fn validate(config: &Config) -> Result<(), String> {
         }
         if let Some(cause) = endpoint.methods.as_deref().and_then(methods_problem) {
             problems.push(format!("endpoints[{index}].methods {cause}"));
+        }
+        if let Some(cause) = concurrency_problem(endpoint.max_concurrent_requests) {
+            problems.push(format!(
+                "endpoints[{index}].max_concurrent_requests {cause}"
+            ));
         }
         let timeouts = &endpoint.timeouts;
         for (field, value) in [
@@ -474,10 +494,13 @@ mod tests {
             "connect_ms",
             "response_ms",
             "total_ms",
+            "max_concurrent_requests",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
         assert_eq!(config.max_body_bytes, 1048576);
+        assert_eq!(config.max_concurrent_requests, Some(1000));
+        assert_eq!(config.endpoints[1].max_concurrent_requests, Some(100));
         assert_eq!(
             config.endpoints[0].methods,
             Some(vec!["GET".to_string(), "HEAD".to_string()])
@@ -548,6 +571,51 @@ mod tests {
         let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a", "timeouts": { "connect": 5 } }] }"#;
         let error = parse_config_from_str(raw).expect_err("the config must not load");
         assert!(error.contains("unknown field `connect`"), "{error}");
+    }
+
+    #[test]
+    fn test_concurrency_limits_must_be_in_range() {
+        let raw = r#"{ "max_concurrent_requests": 0, "endpoints": [] }"#;
+        let problems = parse_config_from_str(raw).expect_err("the config must not load");
+        assert_eq!(
+            problems,
+            "max_concurrent_requests must be from 1 to 1000000"
+        );
+
+        let raw = r#"{ "max_concurrent_requests": 1000001, "endpoints": [] }"#;
+        let problems = parse_config_from_str(raw).expect_err("the config must not load");
+        assert_eq!(
+            problems,
+            "max_concurrent_requests must be from 1 to 1000000"
+        );
+
+        for value in [0, 1000001] {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }}, {{ "base": "http://a", "path": "/b" }},
+                   {{ "base": "http://a", "path": "/c", "max_concurrent_requests": {value} }}"#
+            ));
+            assert_eq!(
+                problems,
+                "endpoints[2].max_concurrent_requests must be from 1 to 1000000"
+            );
+        }
+
+        for value in [1, 1000000] {
+            let raw = format!(
+                r#"{{ "max_concurrent_requests": {value}, "endpoints": [
+                    {{ "base": "http://a", "path": "/a", "max_concurrent_requests": {value} }}
+                ] }}"#
+            );
+            let config = parse_config_from_str(&raw).unwrap();
+            assert_eq!(config.max_concurrent_requests, Some(value));
+            assert_eq!(config.endpoints[0].max_concurrent_requests, Some(value));
+        }
+
+        let config =
+            parse_config_from_str(r#"{ "endpoints": [{ "base": "http://a", "path": "/a" }] }"#)
+                .unwrap();
+        assert_eq!(config.max_concurrent_requests, None);
+        assert_eq!(config.endpoints[0].max_concurrent_requests, None);
     }
 
     #[test]
