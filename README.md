@@ -542,6 +542,24 @@ The gateway checks each proxied request in this order, and the first check that 
 
 A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
 
+## Development
+
+Three commands check the code, and CI runs them for every pull request to `development` and every push to it:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+```
+
+The `audit` job of CI runs `cargo audit`, which checks `Cargo.lock` against the RustSec advisory database. It fails when the lock file holds a crate with a known vulnerability, and only prints warnings, such as a yanked or unmaintained crate. A new advisory therefore fails the job on every pull request and every push from the day it is published, whatever they change, and no pull request is merged by itself until the crate is updated on `development`. There is no ignore list.
+
+A pull request to `development` is merged by the `auto-merge` job once `ci` and `audit` pass. GitHub starts no workflow for a merge made with the token of a workflow, so the same job then starts a `workflow_dispatch` run of CI on `development`, which runs the same checks on the branch as merged. A failure of that run shows as a failed CI run on `development`; it reverts nothing and blocks nothing. When a branch protection rule makes the merge wait, the pull request is not merged yet when the job looks, no run is started, and the later merge is not checked again.
+
+Update dependencies one crate at a time with `cargo update -p <crate>`, and run the tests after each. Never run a plain `cargo update`: it moves `hyper` to 1.13, which lets a request with both `Content-Length` and `Transfer-Encoding` through instead of refusing it with `400`, so `hyper` is held at `1.10.1` until that check is rebuilt for a newer version.
+
+`scripts/check-workflows.sh` runs `actionlint` on the workflow files, from the path or from the image `rhysd/actionlint:1.7.12`, and exits with its code. Run it after a change to `.github/workflows/`.
+
 ## Roadmap
 
 See [ROADMAP.md](./ROADMAP.md).

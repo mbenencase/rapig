@@ -1476,6 +1476,35 @@ mod tests {
     }
 
     #[test]
+    fn test_readme_documents_the_development_checks() {
+        let readme = include_str!("../README.md");
+        let (_, development) = readme
+            .split_once("## Development")
+            .expect("the README must hold the section Development");
+        let (development, _) = development.split_once("\n## ").unwrap();
+        for part in [
+            "cargo fmt --all -- --check",
+            "cargo clippy --all-targets --all-features -- -D warnings",
+            "cargo test",
+            "every push",
+            "cargo audit",
+            "RustSec",
+            "warnings",
+            "auto-merge",
+            "workflow_dispatch",
+            "branch protection",
+            "cargo update -p",
+            "`1.10.1`",
+            "scripts/check-workflows.sh",
+        ] {
+            assert!(
+                development.contains(part),
+                "{part} is missing in the section"
+            );
+        }
+    }
+
+    #[test]
     fn test_readme_lists_every_gateway_answer_in_check_order() {
         let readme = include_str!("../README.md");
         let (_, answers) = readme

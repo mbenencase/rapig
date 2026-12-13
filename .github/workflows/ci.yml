@@ -3,10 +3,12 @@ name: CI
 on:
   pull_request:
     branches: [development]
+  push:
+    branches: [development]
+  workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   ci:
@@ -32,13 +34,44 @@ jobs:
       - name: Run Tests
         run: cargo test --verbose
 
-  auto-merge:
-    needs: ci
+  audit:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.base.ref == 'development'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      - name: Audit dependencies
+        run: cargo audit
+
+  auto-merge:
+    needs: [ci, audit]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'development'
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     steps:
       - name: Enable auto-merge
         run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check development after the merge
+        run: |
+          if [ "$(gh pr view "$PR_URL" --json state --jq .state)" = "MERGED" ]; then
+            gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref development
+          fi
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
