@@ -10,6 +10,7 @@ use axum::{
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use parser::Config;
 use std::{
+    io::Write,
     net::{IpAddr, SocketAddr},
     process::ExitCode,
     sync::{
@@ -23,8 +24,9 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
-const CONFIG_PATH: &str = "./config.json";
-const LISTEN_ADDR: &str = "0.0.0.0:3000";
+const DEFAULT_CONFIG_PATH: &str = "./config.json";
+const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
+const DEFAULT_LOG_LEVEL: &str = "info";
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -42,19 +44,125 @@ struct AppState {
     http_client: reqwest::Client,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+struct Settings {
+    listen_addr: String,
+    config_path: String,
+    log_level: tracing::Level,
+}
+
+enum Startup {
+    Run(Settings),
+    Print(String),
+}
+
+fn usage() -> String {
+    format!(
+        "Usage: rapig [OPTIONS]
+
+Options:
+  --listen-addr <addr>  Address to listen on [env: RAPIG_LISTEN_ADDR] [default: {DEFAULT_LISTEN_ADDR}]
+  --config <path>       Config file to read [env: RAPIG_CONFIG] [default: {DEFAULT_CONFIG_PATH}]
+  --log-level <level>   One of trace, debug, info, warn, error [env: RAPIG_LOG_LEVEL] [default: {DEFAULT_LOG_LEVEL}]
+  --help                Print this help
+  --version             Print the version"
+    )
+}
+
+fn parse_log_level(value: &str) -> Result<tracing::Level, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "trace" => Ok(tracing::Level::TRACE),
+        "debug" => Ok(tracing::Level::DEBUG),
+        "info" => Ok(tracing::Level::INFO),
+        "warn" => Ok(tracing::Level::WARN),
+        "error" => Ok(tracing::Level::ERROR),
+        _ => Err(format!(
+            "invalid log level `{value}`: expected one of trace, debug, info, warn, error"
+        )),
+    }
+}
+
+fn resolve_settings() -> Result<Startup, String> {
+    let mut listen_addr = None;
+    let mut config_path = None;
+    let mut log_level = None;
+
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned());
+    while let Some(arg) = args.next() {
+        let (name, inline_value) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let setting = match name {
+            "--help" => return Ok(Startup::Print(usage())),
+            "--version" => {
+                return Ok(Startup::Print(format!(
+                    "rapig {}",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            "--listen-addr" => &mut listen_addr,
+            "--config" => &mut config_path,
+            "--log-level" => &mut log_level,
+            _ => return Err(format!("unknown argument `{name}`")),
+        };
+        let value = inline_value.or_else(|| args.next().filter(|next| !next.starts_with("--")));
+        let Some(value) = value else {
+            return Err(format!("flag `{name}` needs a value"));
+        };
+        *setting = Some(value);
+    }
+
+    let or_variable = |flag: Option<String>, variable: &str, default: &str| {
+        flag.or_else(|| {
+            std::env::var_os(variable)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| default.to_string())
+    };
+
+    Ok(Startup::Run(Settings {
+        listen_addr: or_variable(listen_addr, "RAPIG_LISTEN_ADDR", DEFAULT_LISTEN_ADDR),
+        config_path: or_variable(config_path, "RAPIG_CONFIG", DEFAULT_CONFIG_PATH),
+        log_level: parse_log_level(&or_variable(
+            log_level,
+            "RAPIG_LOG_LEVEL",
+            DEFAULT_LOG_LEVEL,
+        ))?,
+    }))
+}
+
+fn init_logging(level: tracing::Level) {
     tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(level)
         .init();
+}
 
-    let config = match parser::parse_config_from_file(CONFIG_PATH) {
+#[tokio::main]
+async fn main() -> ExitCode {
+    let settings = match resolve_settings() {
+        Ok(Startup::Run(settings)) => settings,
+        Ok(Startup::Print(text)) => {
+            let _ = writeln!(std::io::stdout(), "{text}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            init_logging(tracing::Level::INFO);
+            tracing::error!("error" = %e, "Failed to read the startup settings");
+            return ExitCode::FAILURE;
+        }
+    };
+    init_logging(settings.log_level);
+
+    let config = match parser::parse_config_from_file(&settings.config_path) {
         Ok(config) => config,
         Err(e) => {
             tracing::error!(
-                "gateway.config_path" = CONFIG_PATH,
+                "gateway.config_path" = %settings.config_path,
                 "error" = %e,
                 "Failed to load the config file"
             );
@@ -64,11 +172,11 @@ async fn main() -> ExitCode {
 
     let app = app_router(config);
 
-    let listener = match tokio::net::TcpListener::bind(LISTEN_ADDR).await {
+    let listener = match tokio::net::TcpListener::bind(&settings.listen_addr).await {
         Ok(listener) => listener,
         Err(e) => {
             tracing::error!(
-                "gateway.listen_addr" = LISTEN_ADDR,
+                "gateway.listen_addr" = %settings.listen_addr,
                 "error" = %e,
                 "Failed to bind the listen address"
             );
@@ -76,7 +184,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    tracing::info!("Gateway listening on {}", LISTEN_ADDR);
+    tracing::info!("Gateway listening on {}", settings.listen_addr);
 
     let served = axum::serve(
         listener,
@@ -86,7 +194,7 @@ async fn main() -> ExitCode {
 
     if let Err(e) = served {
         tracing::error!(
-            "gateway.listen_addr" = LISTEN_ADDR,
+            "gateway.listen_addr" = %settings.listen_addr,
             "error" = %e,
             "Gateway stopped serving"
         );
@@ -201,6 +309,13 @@ fn match_endpoint<'a>(
         .min_by_key(|e| std::cmp::Reverse(e.path.len()))
 }
 
+fn has_dot_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        segment == "." || segment == ".."
+    })
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -216,6 +331,17 @@ async fn proxy_handler(
         .unwrap_or_default()
         .to_string();
 
+    if has_dot_segment(&path) {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 400,
+            "Request path holds a dot segment"
+        );
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
     let endpoint = match_endpoint(&state.config.endpoints, &path);
 
     let Some(endpoint) = endpoint else {
@@ -228,6 +354,24 @@ async fn proxy_handler(
         );
         return Err(StatusCode::NOT_FOUND);
     };
+
+    if let Some(methods) = &endpoint.methods
+        && !methods.iter().any(|allowed| allowed == method.as_str())
+    {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 405,
+            "Method not allowed for endpoint"
+        );
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        if let Ok(allow) = HeaderValue::from_str(&methods.join(", ")) {
+            response.headers_mut().insert(header::ALLOW, allow);
+        }
+        return Ok(response);
+    }
 
     if let Some(auth) = &endpoint.auth {
         let header_value = req.headers().get(&auth.header_name);
@@ -593,6 +737,46 @@ mod tests {
         assert_eq!(upstream_saw.matches("x-request-id: ").count(), 1);
     }
 
+    #[test]
+    fn test_dot_segments_are_detected() {
+        for path in [
+            "/up/../locked",
+            "/up/%2e%2E/locked",
+            "/up/.%2e/locked",
+            "/up\\..\\locked",
+            "/up/./x",
+            "/up/..",
+        ] {
+            assert!(has_dot_segment(path), "{path} was let through");
+        }
+        for path in ["/up", "/up/..x", "/up/a.b/c", "/up/.../x", "/"] {
+            assert!(!has_dot_segment(path), "{path} was refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dot_segment_path_cannot_reach_another_endpoint() {
+        let upstream = spawn_echo_upstream().await;
+        let logs = captured_logs();
+        for uri in ["/up/../locked", "/up/%2e%2E/locked"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+
+            let (status, headers, body) = send(gateway_to(upstream), request).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(body.is_empty(), "{uri} reached the upstream: {body}");
+            let ids = request_ids(&headers);
+            assert_eq!(ids.len(), 1);
+            let lines = logs.lines_for(&ids[0]);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains(r#""http.status_code":400"#));
+        }
+    }
+
     #[tokio::test]
     async fn test_gateway_errors_carry_request_id() {
         let upstream = spawn_echo_upstream().await;
@@ -709,6 +893,147 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn spawn_counting_upstream() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(move |method: axum::http::Method| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            async move { format!("upstream saw {method}") }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, hits)
+    }
+
+    fn gateway_with_methods(upstream: SocketAddr) -> Router {
+        let raw_config = format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/some", "methods": ["GET", "POST"] }},
+                {{ "base": "http://{upstream}", "path": "/read", "methods": ["GET"] }},
+                {{ "base": "http://{upstream}", "path": "/any" }},
+                {{ "base": "http://{upstream}", "path": "/locked", "methods": ["GET"],
+                   "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}
+            ] }}"#
+        );
+        app_router(parse_config_from_str(&raw_config).unwrap())
+    }
+
+    fn with_method(method: &str, uri: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_listed_methods_are_proxied() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+
+        for (method, uri) in [("GET", "/some"), ("POST", "/some/1"), ("GET", "/read")] {
+            let (status, headers, body) =
+                send(gateway_with_methods(upstream), with_method(method, uri)).await;
+
+            assert_eq!(status, StatusCode::OK, "{method} {uri}");
+            assert_eq!(body, format!("upstream saw {method}"));
+            assert!(!headers.contains_key(header::ALLOW));
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_without_methods_forwards_every_method() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let methods = [
+            "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "PROPFIND",
+        ];
+
+        for method in methods {
+            let (status, _, body) =
+                send(gateway_with_methods(upstream), with_method(method, "/any")).await;
+
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(body, format!("upstream saw {method}"));
+        }
+        let (status, _, _) =
+            send(gateway_with_methods(upstream), with_method("HEAD", "/any")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::Relaxed), methods.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn test_unlisted_method_gets_405_with_allow() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let logs = captured_logs();
+        let cases = [
+            ("DELETE", "/some", "GET, POST"),
+            ("PUT", "/some/1", "GET, POST"),
+            ("get", "/some", "GET, POST"),
+            ("HEAD", "/read", "GET"),
+            ("POST", "/read", "GET"),
+            ("PROPFIND", "/read", "GET"),
+        ];
+
+        for (method, uri, allow) in cases {
+            let (status, headers, body) =
+                send(gateway_with_methods(upstream), with_method(method, uri)).await;
+
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+            assert_eq!(headers[header::ALLOW], allow);
+            assert_eq!(body, "");
+            let ids = request_ids(&headers);
+            assert_eq!(ids.len(), 1);
+            assert!(is_uuid_v4(&ids[0]));
+            let lines = logs.lines_for(&ids[0]);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+            assert!(lines[0].contains(r#""http.status_code":405"#), "{lines:?}");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_method_check_runs_after_matching_and_before_auth() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+
+        let (status, headers, _) = send(
+            gateway_with_methods(upstream),
+            with_method("POST", "/locked"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers[header::ALLOW], "GET");
+
+        let (status, headers, _) = send(
+            gateway_with_methods(upstream),
+            with_method("GET", "/locked"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!headers.contains_key(header::ALLOW));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let request = Request::builder()
+            .uri("/locked")
+            .header("x-key", "open")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(gateway_with_methods(upstream), request).await;
+        assert_eq!(status, StatusCode::OK);
+
+        for method in ["GET", "HEAD", "POST", "DELETE", "PROPFIND"] {
+            let (status, headers, _) = send(
+                gateway_with_methods(upstream),
+                with_method(method, "/missing"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            assert!(!headers.contains_key(header::ALLOW));
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     async fn post_chunked(max_body_bytes: usize, body_len: usize) -> String {

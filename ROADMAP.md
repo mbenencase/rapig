@@ -10,7 +10,12 @@ RAPIG is a single-binary reverse proxy built on `axum` and `reqwest`.
 
 What works today:
 
-- Loads a list of endpoints from `config.json`.
+- Reads the listen address, the config file path and the log level from `--listen-addr`, `--config` and `--log-level`, or from `RAPIG_LISTEN_ADDR`, `RAPIG_CONFIG` and `RAPIG_LOG_LEVEL`.
+- Loads a list of endpoints from the config file, `./config.json` by default.
+- Config validation at startup: every upstream URL is an absolute `http` or `https` URL, every path starts with `/` and no path appears twice.
+- Unknown field rejection: a config field the gateway does not read stops it at startup.
+- Method restriction: an endpoint with `methods` answers `405` with `Allow` to every other method.
+- Rejects a request path that holds a `.` or `..` segment with `400`, so a request cannot leave the endpoint it matched.
 - Routes a request to the endpoint with the longest `path` that matches the request path on segment boundaries.
 - Optional per-endpoint authentication by comparing one header against a static value.
 - Forwards method, headers, query string and body to the upstream and returns the upstream response, streaming both bodies.
@@ -40,11 +45,11 @@ Defects in the existing code. These come first because every later feature build
 
 ## Milestone 1: Configuration
 
-- [ ] Read the listen address, config file path and log level from CLI arguments or environment variables. All three are hard-coded today.
-- [ ] Validate the config at startup: upstream URLs parse, paths start with `/`, no duplicate paths.
-- [ ] Reject unknown config fields so typos fail loudly.
-- [ ] Restrict endpoints by HTTP method.
-- [ ] Document every config field in the README with a full example.
+- [x] Read the listen address, config file path and log level from CLI arguments or environment variables.
+- [x] Validate the config at startup: upstream URLs parse, paths start with `/`, no duplicate paths.
+- [x] Reject unknown config fields so typos fail loudly.
+- [x] Restrict endpoints by HTTP method.
+- [x] Document every config field in the README with a full example.
 
 ## Milestone 2: Resilience
 

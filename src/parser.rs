@@ -1,15 +1,14 @@
 use serde::Deserialize;
-use std::error::Error;
-use std::fs::File;
-use std::io::BufReader;
 
 #[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     pub header_name: String,
     pub expected_value: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub base: String,
     pub path: String,
@@ -17,10 +16,13 @@ pub struct Endpoint {
     #[serde(default)]
     pub strip_prefix: bool,
 
+    pub methods: Option<Vec<String>>,
+
     pub auth: Option<AuthConfig>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub endpoints: Vec<Endpoint>,
 
@@ -28,20 +30,95 @@ pub struct Config {
     pub max_body_bytes: usize,
 }
 
+const METHODS: [&str; 9] = [
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+];
+
 fn default_max_body_bytes() -> usize {
     10 * 1024 * 1024
 }
 
-#[cfg(test)]
-pub fn parse_config_from_str(json_str: &str) -> Result<Config, serde_json::Error> {
-    serde_json::from_str(json_str)
+fn describe_parse_error(error: serde_json::Error) -> String {
+    let message = error.to_string();
+    for kind in ["invalid type", "invalid value", "invalid length"] {
+        if let Some(rest) = message.strip_prefix(kind) {
+            return match rest.rfind(", expected ") {
+                Some(expected) => format!("{kind}{}", &rest[expected..]),
+                None => format!("{kind} at line {} column {}", error.line(), error.column()),
+            };
+        }
+    }
+    message
 }
 
-pub fn parse_config_from_file(file_path: &str) -> Result<Config, Box<dyn Error>> {
-    let file = File::open(file_path)?;
-    let reader = BufReader::new(file);
-    let config = serde_json::from_reader(reader)?;
+fn base_problem(base: &str) -> Option<String> {
+    let url = match reqwest::Url::parse(base) {
+        Ok(url) => url,
+        Err(e) => return Some(format!("is not an absolute URL: {e}")),
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        Some("must use the http or https scheme".to_string())
+    } else if url.host_str().is_none_or(str::is_empty) {
+        Some("must have a host".to_string())
+    } else if url.query().is_some() {
+        Some("must not hold a query string".to_string())
+    } else if url.fragment().is_some() {
+        Some("must not hold a fragment".to_string())
+    } else {
+        None
+    }
+}
+
+fn methods_problem(methods: &[String]) -> Option<String> {
+    if methods.is_empty() {
+        Some("must not be empty".to_string())
+    } else if methods.iter().any(|m| !METHODS.contains(&m.as_str())) {
+        Some(format!("must hold only {}", METHODS.join(", ")))
+    } else if (1..methods.len()).any(|i| methods[..i].contains(&methods[i])) {
+        Some("must not hold a method twice".to_string())
+    } else {
+        None
+    }
+}
+
+fn validate(config: &Config) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for (index, endpoint) in config.endpoints.iter().enumerate() {
+        if let Some(cause) = base_problem(&endpoint.base) {
+            problems.push(format!("endpoints[{index}].base {cause}"));
+        }
+        if !endpoint.path.starts_with('/') {
+            problems.push(format!("endpoints[{index}].path must start with `/`"));
+        }
+        if let Some(cause) = endpoint.methods.as_deref().and_then(methods_problem) {
+            problems.push(format!("endpoints[{index}].methods {cause}"));
+        }
+        let same_path = config.endpoints[..index]
+            .iter()
+            .position(|earlier| earlier.path == endpoint.path);
+        if let Some(earlier) = same_path {
+            problems.push(format!(
+                "endpoints[{earlier}].path and endpoints[{index}].path are the same"
+            ));
+        }
+    }
+
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
+    let config = serde_json::from_str(json_str).map_err(describe_parse_error)?;
+    validate(&config)?;
     Ok(config)
+}
+
+pub fn parse_config_from_file(file_path: &str) -> Result<Config, String> {
+    let raw = std::fs::read_to_string(file_path).map_err(|e| e.to_string())?;
+    parse_config_from_str(&raw)
 }
 
 #[cfg(test)]
@@ -82,20 +159,300 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ignores_port() {
-        let raw_json = r#"
-        {
-            "endpoints": [
-                { "base": "https://host:8443", "path": "/todos", "port": 443 },
-                { "base": "https://host:8443", "path": "/users", "port": "443" }
-            ]
-        }
-        "#;
+    fn test_parse_rejects_port() {
+        for port in ["443", "\"443\""] {
+            let raw_json = format!(
+                "{{ \"endpoints\": [\n{{ \"base\": \"https://host:8443\", \"path\": \"/todos\" }},\n{{ \"base\": \"https://host:8443\", \"path\": \"/users\", \"port\": {port} }}\n] }}"
+            );
 
-        let config = parse_config_from_str(raw_json).expect("Failed to parse a config with port");
+            let error = parse_config_from_str(&raw_json).expect_err("port must not load");
+
+            assert!(error.contains("unknown field `port`"), "{error}");
+            assert!(error.contains("line 3 column 55"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_fields_are_rejected_at_every_level() {
+        let cases = [
+            (
+                "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\",\n  \"strip_prefx\": true }\n] }",
+                "unknown field `strip_prefx`",
+                "line 3 column 15",
+            ),
+            (
+                "{ \"endpoints\": [],\n\"max_body_byte\": 1 }",
+                "unknown field `max_body_byte`",
+                "line 2 column 15",
+            ),
+            (
+                "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\", \"auth\": {\n\"header_name\": \"x-key\", \"expected_value\": \"open\",\n\"header\": \"x\" } }\n] }",
+                "unknown field `header`",
+                "line 4 column 8",
+            ),
+        ];
+
+        for (raw_json, field, position) in cases {
+            let error = parse_config_from_str(raw_json).expect_err("the config must not load");
+
+            assert!(error.contains(field), "{error}");
+            assert!(error.contains(position), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_repository_config_loads() {
+        let config = parse_config_from_file(concat!(env!("CARGO_MANIFEST_DIR"), "/config.json"))
+            .expect("the repository config.json must load");
 
         assert_eq!(config.endpoints.len(), 2);
-        assert_eq!(config.endpoints[0].base, "https://host:8443");
-        assert_eq!(config.endpoints[1].path, "/users");
+    }
+
+    fn problems_of(endpoints: &str) -> String {
+        parse_config_from_str(&format!(r#"{{ "endpoints": [{endpoints}] }}"#))
+            .expect_err("the config must not load")
+    }
+
+    #[test]
+    fn test_base_must_be_an_http_url_with_a_host() {
+        let rejected = [
+            "localhost:8000",
+            "ftp://host",
+            "http://",
+            "https://",
+            "http://host?x=1",
+            "http://host/users?",
+            "http://host#top",
+            "/users",
+            "host",
+            "",
+        ];
+        for base in rejected {
+            let problems = problems_of(&format!(r#"{{ "base": "{base}", "path": "/a" }}"#));
+            assert!(
+                problems.starts_with("endpoints[0].base "),
+                "{base}: {problems}"
+            );
+            assert!(problems.len() > "endpoints[0].base ".len(), "{problems}");
+        }
+
+        let accepted = [
+            "http://host/users",
+            "https://host:8443",
+            "HTTP://host",
+            "http://127.0.0.1:8000",
+            "http://[::1]:8000/",
+        ];
+        for base in accepted {
+            let raw = format!(r#"{{ "endpoints": [{{ "base": "{base}", "path": "/a" }}] }}"#);
+            let config = parse_config_from_str(&raw).unwrap_or_else(|e| panic!("{base}: {e}"));
+            assert_eq!(config.endpoints[0].base, base);
+        }
+    }
+
+    #[test]
+    fn test_base_problem_names_the_endpoint_index() {
+        let problems = problems_of(
+            r#"{ "base": "http://host", "path": "/a" }, { "base": "ftp://host", "path": "/b" }"#,
+        );
+
+        assert!(problems.contains("endpoints[1].base"), "{problems}");
+        assert!(!problems.contains("endpoints[0]"), "{problems}");
+    }
+
+    #[test]
+    fn test_path_must_start_with_a_slash() {
+        for path in ["todos", "", " /todos", "todos/"] {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/ok" }}, {{ "base": "http://a", "path": "{path}" }}"#
+            ));
+            assert!(problems.contains("endpoints[1].path"), "{path}: {problems}");
+            assert!(!problems.contains("endpoints[0]"), "{path}: {problems}");
+        }
+
+        let config =
+            parse_config_from_str(r#"{ "endpoints": [{ "base": "http://a", "path": "/" }] }"#)
+                .unwrap();
+        assert_eq!(config.endpoints[0].path, "/");
+    }
+
+    #[test]
+    fn test_duplicate_paths_are_rejected() {
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/todos" }, { "base": "http://b", "path": "/todos" }"#,
+        );
+        assert!(problems.contains("endpoints[0].path"), "{problems}");
+        assert!(problems.contains("endpoints[1].path"), "{problems}");
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a" }, { "base": "http://a", "path": "/b" },
+               { "base": "http://a", "path": "/c" }, { "base": "http://a", "path": "/b" }"#,
+        );
+        assert!(problems.contains("endpoints[1].path"), "{problems}");
+        assert!(problems.contains("endpoints[3].path"), "{problems}");
+        assert!(!problems.contains("endpoints[0]"), "{problems}");
+        assert!(!problems.contains("endpoints[2]"), "{problems}");
+
+        let raw = r#"{ "endpoints": [
+            { "base": "http://a", "path": "/api" }, { "base": "http://a", "path": "/api/" },
+            { "base": "http://a", "path": "/API" }
+        ] }"#;
+        assert_eq!(parse_config_from_str(raw).unwrap().endpoints.len(), 3);
+    }
+
+    #[test]
+    fn test_every_problem_is_reported_at_once() {
+        let problems = problems_of(
+            r#"{ "base": "localhost:8000", "path": "/a" }, { "base": "http://a", "path": "/b" },
+               { "base": "http://a", "path": "c" }, { "base": "ftp://a", "path": "/a" }"#,
+        );
+
+        assert!(!problems.contains('\n'), "{problems}");
+        for part in [
+            "endpoints[0].base",
+            "endpoints[2].path",
+            "endpoints[3].base",
+            "endpoints[0].path and endpoints[3].path",
+        ] {
+            assert!(problems.contains(part), "{part} is missing in {problems}");
+        }
+        assert!(!problems.contains("endpoints[1]"), "{problems}");
+    }
+
+    #[test]
+    fn test_problems_do_not_hold_base_or_secret_values() {
+        let problems = problems_of(
+            r#"{ "base": "ftp://user:hunter2@host", "path": "/a" },
+               { "base": "http://user:hunter3@host?token=hunter4", "path": "/b" },
+               { "base": "hunter5", "path": "/c" },
+               { "base": "http://hunter6 host", "path": "/d",
+                 "auth": { "header_name": "x-key", "expected_value": "hunter7" } }"#,
+        );
+
+        for index in 0..4 {
+            let named = format!("endpoints[{index}].base");
+            assert!(problems.contains(&named), "{problems}");
+        }
+        assert!(!problems.contains("hunter"), "{problems}");
+        assert!(!problems.contains("user"), "{problems}");
+    }
+
+    #[test]
+    fn test_type_errors_do_not_hold_the_value_found() {
+        let cases = [
+            (r#""expected_value": 123456789"#, "123456789"),
+            (r#""expected_value": 1234.56789"#, "1234.56789"),
+            (r#""expected_value": true, "x": "s3cret""#, "s3cret"),
+        ];
+        for (field, secret) in cases {
+            let raw = format!(
+                "{{ \"endpoints\": [\n{{ \"base\": \"http://a\", \"path\": \"/a\",\n\"auth\": {{ \"header_name\": \"x-key\", {field} }} }}\n] }}"
+            );
+            let error = parse_config_from_str(&raw).expect_err("the config must not load");
+            assert!(error.contains("expected a string"), "{error}");
+            assert!(error.contains("line 3 column"), "{error}");
+            assert!(!error.contains(secret), "{error}");
+        }
+
+        let cases = [
+            (r#""auth": "let-me-in-123""#, "let-me-in-123"),
+            (r#""auth": "open, expected sesame""#, "sesame"),
+            (r#""auth": "open\", expected \"sesame""#, "sesame"),
+            (r#""auth": ["let-me-in-123"]"#, "let-me-in-123"),
+            (r#""auth": 123456789"#, "123456789"),
+            (r#""base": 123456789"#, "123456789"),
+            (r#""base": ["http://hunter2"]"#, "hunter2"),
+        ];
+        for (field, secret) in cases {
+            let raw = format!(
+                "{{ \"endpoints\": [\n{{ \"path\": \"/a\", \"base\": \"http://a\",\n{field} }}\n] }}"
+            );
+            let error = parse_config_from_str(&raw).expect_err("the config must not load");
+            assert!(error.contains("line 3 column"), "{field}: {error}");
+            assert!(!error.contains(secret), "{field}: {error}");
+            assert!(!error.contains("open"), "{field}: {error}");
+        }
+
+        let raw = r#"{ "endpoints": [], "max_body_bytes": -123456789 }"#;
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("line 1 column"), "{error}");
+        assert!(!error.contains("123456789"), "{error}");
+    }
+
+    #[test]
+    fn test_methods_must_be_distinct_known_upper_case_methods() {
+        let rejected = [
+            "[]",
+            r#"["get"]"#,
+            r#"["Get"]"#,
+            r#"["GET", "GET"]"#,
+            r#"["GET", "POST", "GET"]"#,
+            r#"["FETCH"]"#,
+            r#"["GET", "PROPFIND"]"#,
+            r#"["GET "]"#,
+            r#"[""]"#,
+        ];
+        for methods in rejected {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "methods": {methods} }}"#
+            ));
+            assert!(
+                problems.starts_with("endpoints[1].methods "),
+                "{methods}: {problems}"
+            );
+        }
+
+        let raw = r#"{ "endpoints": [
+            { "base": "http://a", "path": "/a", "methods":
+              ["TRACE", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT"] },
+            { "base": "http://a", "path": "/b", "methods": ["GET"] },
+            { "base": "http://a", "path": "/c" }
+        ] }"#;
+        let config = parse_config_from_str(raw).unwrap();
+        assert_eq!(config.endpoints[0].methods.as_ref().unwrap().len(), 9);
+        assert_eq!(config.endpoints[0].methods.as_ref().unwrap()[0], "TRACE");
+        assert_eq!(config.endpoints[2].methods, None);
+    }
+
+    #[test]
+    fn test_readme_example_loads_and_uses_every_field() {
+        let readme = include_str!("../README.md");
+        let (_, after_fence) = readme
+            .split_once("```json\n")
+            .expect("the README must hold a json code block");
+        let (example, _) = after_fence
+            .split_once("```")
+            .expect("the json code block must be closed");
+
+        let config = parse_config_from_str(example).expect("the README example must load");
+
+        for field in [
+            "endpoints",
+            "max_body_bytes",
+            "base",
+            "path",
+            "strip_prefix",
+            "methods",
+            "auth",
+            "header_name",
+            "expected_value",
+        ] {
+            assert!(example.contains(&format!("\"{field}\":")), "{field}");
+        }
+        assert_eq!(config.max_body_bytes, 1048576);
+        assert_eq!(
+            config.endpoints[0].methods,
+            Some(vec!["GET".to_string(), "HEAD".to_string()])
+        );
+        assert!(config.endpoints[1].strip_prefix);
+        assert!(config.endpoints[1].auth.is_some());
+    }
+
+    #[test]
+    fn test_empty_endpoints_list_loads() {
+        let config = parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap();
+
+        assert!(config.endpoints.is_empty());
     }
 }
