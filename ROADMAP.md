@@ -14,8 +14,12 @@ What works today:
 - Routes a request to the endpoint with the longest `path` that matches the request path on segment boundaries.
 - Optional per-endpoint authentication by comparing one header against a static value.
 - Forwards method, headers, query string and body to the upstream and returns the upstream response, streaming both bodies.
+- Hop-by-hop filtering: drops `Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`, the other hop-by-hop headers and every header that `Connection` names, in both directions.
+- Forwarded headers: sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` on upstream requests and drops the forwarding headers a client sends.
+- Request IDs: keeps a valid `x-request-id` or generates a UUID v4, forwards it upstream and returns it on every response.
 - Rejects request bodies larger than `max_body_bytes` with `413`.
-- Emits JSON logs with trace ID, method, path, status code, latency and upstream URL.
+- Emits JSON logs with the request ID as `trace_id`, method, path, status code, latency and upstream URL.
+- Reports a startup failure in one error log line and exits with code `1`.
 - CI runs formatter, linter and tests on pull requests to `development`.
 
 ## Milestone 0: Correctness Fixes
@@ -23,16 +27,16 @@ What works today:
 Defects in the existing code. These come first because every later feature builds on the proxy path.
 
 - [x] Apply `strip_prefix` when building the upstream URL. (#2)
-- [ ] Use or remove `port`. The field is required in the config but never read.
+- [x] Use or remove `port`. The field is required in the config but never read.
 - [x] Match routes on path segments and pick the longest prefix. (#3)
 - [x] Limit the request body size with `max_body_bytes`, returning `413` when a body is larger. (#4, #11)
 - [x] Stream request and response bodies instead of buffering them fully in memory. (#4)
-- [ ] Remove hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Keep-Alive`, `Upgrade` and others) in both directions.
-- [ ] Add `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` to upstream requests.
-- [ ] Generate a request ID when `x-request-id` is missing, forward it upstream and return it to the client. Today the logs record `unknown`.
-- [ ] Make `TraceLayer` effective or remove it. It is added before `fallback`, so it does not wrap the proxy handler.
-- [ ] Replace the `unwrap` calls at startup with clear error messages and a non-zero exit code.
-- [ ] Remove code comments to follow the rule in `AGENTS.md`.
+- [x] Remove hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Keep-Alive`, `Upgrade` and others) in both directions.
+- [x] Add `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` to upstream requests.
+- [x] Generate a request ID when `x-request-id` is missing, forward it upstream and return it to the client. Today the logs record `unknown`.
+- [x] Make `TraceLayer` effective or remove it. It is added before `fallback`, so it does not wrap the proxy handler.
+- [x] Replace the `unwrap` calls at startup with clear error messages and a non-zero exit code.
+- [x] Remove code comments to follow the rule in `AGENTS.md`.
 
 ## Milestone 1: Configuration
 

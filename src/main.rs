@@ -19,10 +19,7 @@ use std::{
     time::Instant,
 };
 use tower::util::MapRequestLayer;
-use tower_http::{
-    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
-    trace::TraceLayer,
-};
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
@@ -106,7 +103,6 @@ fn app_router(config: Config) -> Router {
     });
 
     Router::new()
-        .layer(TraceLayer::new_for_http())
         .fallback(proxy_handler)
         .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
         .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
@@ -209,7 +205,6 @@ async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, StatusCode> {
-    // FIX: Convert the borrowed &str into an owned String immediately
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or_default().to_string();
     let method = req.method().clone();
@@ -224,7 +219,6 @@ async fn proxy_handler(
     let endpoint = match_endpoint(&state.config.endpoints, &path);
 
     let Some(endpoint) = endpoint else {
-        // STRUCTURED LOG: 404 Error
         tracing::warn!(
             "trace_id" = %trace_id,
             "http.path" = %path,
@@ -235,9 +229,6 @@ async fn proxy_handler(
         return Err(StatusCode::NOT_FOUND);
     };
 
-    // =======================================
-    // Handling Dynamic Auth Header
-    // =======================================
     if let Some(auth) = &endpoint.auth {
         let header_value = req.headers().get(&auth.header_name);
         let is_authorized = match header_value {
@@ -353,9 +344,6 @@ async fn proxy_handler(
     Ok(response)
 }
 
-// ==========================================
-// TESTS
-// ==========================================
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,9 +423,9 @@ mod tests {
     fn gateway_to(upstream: SocketAddr) -> Router {
         let raw_config = format!(
             r#"{{ "max_body_bytes": 8, "endpoints": [
-                {{ "base": "http://{upstream}", "path": "/up", "port": 80 }},
-                {{ "base": "http://127.0.0.1:1", "path": "/dead", "port": 80 }},
-                {{ "base": "http://{upstream}", "path": "/locked", "port": 80,
+                {{ "base": "http://{upstream}", "path": "/up" }},
+                {{ "base": "http://127.0.0.1:1", "path": "/dead" }},
+                {{ "base": "http://{upstream}", "path": "/locked",
                    "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}
             ] }}"#
         );
@@ -671,8 +659,8 @@ mod tests {
     #[test]
     fn test_upstream_url_applies_strip_prefix() {
         let raw_config = r#"{ "endpoints": [
-            { "base": "http://up/users", "path": "/secure-users", "port": 80, "strip_prefix": true },
-            { "base": "http://up", "path": "/todos", "port": 80 }
+            { "base": "http://up/users", "path": "/secure-users", "strip_prefix": true },
+            { "base": "http://up", "path": "/todos" }
         ] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
         let stripped = &config.endpoints[0];
@@ -692,9 +680,9 @@ mod tests {
     #[test]
     fn test_match_endpoint_uses_segments_and_longest_prefix() {
         let raw_config = r#"{ "endpoints": [
-            { "base": "http://a", "path": "/api", "port": 80 },
-            { "base": "http://b", "path": "/api/v1/users", "port": 80 },
-            { "base": "http://c", "path": "/todos", "port": 80 }
+            { "base": "http://a", "path": "/api" },
+            { "base": "http://b", "path": "/api/v1/users" },
+            { "base": "http://c", "path": "/todos" }
         ] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
         let matched = |path| match_endpoint(&config.endpoints, path).map(|e| e.base.as_str());
@@ -733,7 +721,7 @@ mod tests {
 
         let raw_config = format!(
             r#"{{ "max_body_bytes": {max_body_bytes}, "endpoints": [
-                {{ "base": "http://{upstream_addr}", "path": "/up", "port": 80 }}
+                {{ "base": "http://{upstream_addr}", "path": "/up" }}
             ] }}"#
         );
         let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -963,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn test_body_over_limit_is_rejected() {
         let raw_config = r#"{ "max_body_bytes": 8, "endpoints": [
-            { "base": "http://127.0.0.1:1", "path": "/up", "port": 80 }
+            { "base": "http://127.0.0.1:1", "path": "/up" }
         ] }"#;
         let app = app_router(parse_config_from_str(raw_config).unwrap());
         let request = Request::builder()

@@ -90,8 +90,8 @@ fn test_config_with_a_missing_field_exits_with_one_error_line() {
 }
 
 #[test]
-fn test_busy_port_exits_with_one_error_line() {
-    let dir = work_dir("busy-port");
+fn test_busy_address_exits_with_one_error_line() {
+    let dir = work_dir("busy-address");
     fs::write(dir.join("config.json"), r#"{ "endpoints": [] }"#).unwrap();
     let _held = TcpListener::bind("0.0.0.0:3000");
 
