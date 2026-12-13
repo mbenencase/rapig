@@ -109,6 +109,8 @@ fn pem_cause(error: rustls::pki_types::pem::Error, missing: &str) -> String {
 }
 
 pub fn acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, TlsError> {
+    crate::parser::regular_file(cert_path).map_err(|e| TlsError::Cert(e.to_string()))?;
+    crate::parser::regular_file(key_path).map_err(|e| TlsError::Key(e.to_string()))?;
     let no_certificate = "no certificate found";
     let certs = CertificateDer::pem_file_iter(cert_path)
         .map_err(|e| TlsError::Cert(pem_cause(e, no_certificate)))?

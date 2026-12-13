@@ -1039,18 +1039,41 @@ fn set_forwarded_headers(
     }
 }
 
-fn upstream_url(target: &str, endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
+fn upstream_url(
+    target: &str,
+    endpoint: &parser::Endpoint,
+    path: &str,
+    query: &str,
+) -> Option<String> {
     let path = if endpoint.strip_prefix {
         path.strip_prefix(&endpoint.path).unwrap_or(path)
     } else {
         path
     };
-
-    if query.is_empty() {
-        format!("{target}{path}")
+    let separator = if path.is_empty() || path.starts_with('/') {
+        ""
     } else {
-        format!("{target}{path}?{query}")
-    }
+        "/"
+    };
+    let url = if query.is_empty() {
+        format!("{target}{separator}{path}")
+    } else {
+        format!("{target}{separator}{path}?{query}")
+    };
+    let authority = |url: &str| {
+        reqwest::Url::parse(url).ok().map(|url| {
+            (
+                url.scheme().to_string(),
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+                url.username().to_string(),
+                url.password().map(str::to_string),
+            )
+        })
+    };
+    authority(&url)
+        .filter(|built| authority(target).as_ref() == Some(built))
+        .map(|_| url)
 }
 
 fn log_url(url: &str) -> String {
@@ -1064,21 +1087,23 @@ fn log_url(url: &str) -> String {
     url.to_string()
 }
 
-fn starts_with_endpoint(path: &str, endpoint_path: &str) -> bool {
+fn starts_with_endpoint(path: &[u8], endpoint_path: &[u8]) -> bool {
     path.strip_prefix(endpoint_path).is_some_and(|rest| {
-        rest.is_empty() || rest.starts_with('/') || endpoint_path.ends_with('/')
+        rest.is_empty() || rest.starts_with(b"/") || endpoint_path.ends_with(b"/")
     })
 }
 
 fn match_endpoint<'a>(
     endpoints: &'a [parser::Endpoint],
-    path: &str,
+    path: &[u8],
 ) -> Option<(usize, &'a parser::Endpoint)> {
     endpoints
         .iter()
         .enumerate()
-        .filter(|(_, e)| starts_with_endpoint(path, &e.path))
-        .min_by_key(|(_, e)| std::cmp::Reverse(e.path.len()))
+        .filter_map(|(index, e)| Some((index, e, parser::canonical_path(&e.path)?)))
+        .filter(|(_, _, endpoint_path)| starts_with_endpoint(path, endpoint_path))
+        .max_by_key(|(index, _, endpoint_path)| (endpoint_path.len(), std::cmp::Reverse(*index)))
+        .map(|(index, e, _)| (index, e))
 }
 
 fn has_dot_segment(path: &str) -> bool {
@@ -1179,7 +1204,7 @@ async fn proxy_handler(
         return Err(StatusCode::NOT_FOUND);
     };
 
-    if endpoint.strip_prefix && !starts_with_endpoint(&path, &endpoint.path) {
+    if endpoint.strip_prefix && !starts_with_endpoint(path.as_bytes(), endpoint.path.as_bytes()) {
         tracing::warn!(
             "trace_id" = %trace_id,
             "http.path" = %path,
@@ -1450,8 +1475,18 @@ async fn endpoint_handler(
 
     let (res, downstream_url) = loop {
         tried.push(ticket.index);
-        let downstream_url =
-            upstream_url(&endpoint.targets()[ticket.index], endpoint, &path, &query);
+        let Some(downstream_url) =
+            upstream_url(&endpoint.targets()[ticket.index], endpoint, &path, &query)
+        else {
+            tracing::warn!(
+                "trace_id" = %trace_id,
+                "http.path" = %path,
+                "http.method" = %method,
+                "http.status_code" = 400,
+                "Request path would change the upstream address"
+            );
+            return Err(StatusCode::BAD_REQUEST);
+        };
         let mut upstream_call = route
             .client
             .request(method.clone(), &downstream_url)
@@ -1985,16 +2020,16 @@ mod tests {
         let kept = &config.endpoints[1];
 
         assert_eq!(
-            upstream_url("http://up/users", stripped, "/secure-users", ""),
-            "http://up/users"
+            upstream_url("http://up/users", stripped, "/secure-users", "").as_deref(),
+            Some("http://up/users")
         );
         assert_eq!(
-            upstream_url("http://up/users", stripped, "/secure-users/1", "a=b"),
-            "http://up/users/1?a=b"
+            upstream_url("http://up/users", stripped, "/secure-users/1", "a=b").as_deref(),
+            Some("http://up/users/1?a=b")
         );
         assert_eq!(
-            upstream_url("http://up", kept, "/todos/1", ""),
-            "http://up/todos/1"
+            upstream_url("http://up", kept, "/todos/1", "").as_deref(),
+            Some("http://up/todos/1")
         );
     }
 
@@ -2006,8 +2041,9 @@ mod tests {
             { "base": "http://c", "path": "/todos" }
         ] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
-        let matched =
-            |path| match_endpoint(&config.endpoints, path).and_then(|(_, e)| e.base.as_deref());
+        let matched = |path: &str| {
+            match_endpoint(&config.endpoints, path.as_bytes()).and_then(|(_, e)| e.base.as_deref())
+        };
 
         assert_eq!(matched("/todos"), Some("http://c"));
         assert_eq!(matched("/todos/1"), Some("http://c"));
@@ -6597,6 +6633,176 @@ mod tests {
         let over = format!("/{}", "a".repeat(8192));
         let response = client.get(url(&over)).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::URI_TOO_LONG);
+    }
+
+    #[tokio::test]
+    async fn test_a_backslash_in_the_path_is_refused() {
+        let mock = spawn_mock(ANSWERING).await;
+        let gateway = serve_gateway(admin_gateway(&mock, "/", "")).await;
+
+        for path in [
+            "/api\\admin/x",
+            "/api%5cadmin/x",
+            "/api%5Cadmin/x",
+            "/open/a\\b",
+            "/open/a%5cb",
+        ] {
+            let response = raw_bytes_within(
+                gateway,
+                format!("GET {path} HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 400"), "{path}: {response}");
+            assert!(response.contains("x-request-id: "), "{path}: {response}");
+        }
+        assert_eq!(mock.hits(), 0, "{:?}", mock.heads.lock().unwrap());
+    }
+
+    fn escaped_gateway(mock: &Mock) -> Router {
+        gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/api" }},
+               {{ "base": "{url}", "path": "/api/v1:admin",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "{url}", "path": "/api/a%2Ab",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "{url}", "path": "/api/caf%C3%A9",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#,
+            url = mock.url()
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_every_spelling_of_a_guarded_path_needs_its_auth() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = escaped_gateway(&mock);
+        let spellings = [
+            "/api/v1:admin/x",
+            "/api/v1%3Aadmin/x",
+            "/api/v1%3aadmin/x",
+            "/api/%76%31%3a%61dmin/x",
+            "/api/v1:admin;p=1/x",
+            "/api//v1%3Aadmin//x",
+            "/api/v1:admin%2fx",
+            "/api/a*b/x",
+            "/api/a%2ab/x",
+            "/api/a%2Ab/x",
+            "/api/%61%2a%62",
+            "/api/caf%c3%a9/x",
+            "/api/caf%C3%A9/x",
+            "/api/caf%C3%a9",
+            "/api/%63af%c3%a9;x/y",
+        ];
+        for uri in spellings {
+            let (status, _, _) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        assert_eq!(mock.hits(), 0);
+
+        for uri in spellings {
+            let (status, _, _) = send(app.clone(), with_key(uri, &[b"open"])).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                last_head(&mock).starts_with(&format!("GET {uri} HTTP/1.1\r\n")),
+                "{uri}: {}",
+                last_head(&mock)
+            );
+        }
+
+        for uri in [
+            "/api/v1:adminx",
+            "/api/a%2Abc",
+            "/api/%2561dmin",
+            "/api/caf",
+        ] {
+            let (status, _, _) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_raw_non_ascii_bytes_match_their_escaped_endpoint() {
+        let mock = spawn_mock(ANSWERING).await;
+        let gateway = serve_gateway(escaped_gateway(&mock)).await;
+        let request = |key: &str| {
+            let mut request = b"GET /api/caf\xc3\xa9/x HTTP/1.1\r\nHost: g\r\n".to_vec();
+            request.extend_from_slice(key.as_bytes());
+            request.extend_from_slice(b"Connection: close\r\n\r\n");
+            request
+        };
+
+        let response = raw_bytes_within(gateway, &request("")).await;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        assert_eq!(mock.hits(), 0);
+
+        let response = raw_bytes_within(gateway, &request("x-key: open\r\n")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            last_head(&mock).starts_with("GET /api/caf%C3%A9/x HTTP/1.1\r\n"),
+            "{}",
+            last_head(&mock)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_stripped_path_cannot_change_the_upstream_address() {
+        let chosen = spawn_mock(ANSWERING).await;
+        let other = spawn_mock(ANSWERING).await;
+        let attacks = [
+            format!("@{}/pwn", other.addr),
+            format!("@{}", other.addr),
+            format!("user@{}/pwn", other.addr),
+            format!("/{}/x", other.addr),
+            format!("%40{}/x", other.addr),
+        ];
+        for base in [
+            chosen.url(),
+            format!("{}/", chosen.url()),
+            format!("{}/base", chosen.url()),
+        ] {
+            for endpoint_path in ["/s/", "/"] {
+                let app = gateway_with(&format!(
+                    r#"{{ "base": "{base}", "path": "{endpoint_path}", "strip_prefix": true }}"#
+                ));
+                for attack in &attacks {
+                    let uri = format!("{endpoint_path}{attack}");
+                    let (status, _, _) = send(app.clone(), with_method("GET", &uri)).await;
+                    assert_eq!(status, StatusCode::OK, "{base} {uri}");
+                    let head = last_head(&chosen);
+                    let target = head.lines().next().unwrap_or_default().to_string();
+                    assert!(target.starts_with("GET /"), "{base} {uri}: {head}");
+                }
+                let (status, _, _) = send(
+                    app.clone(),
+                    with_method("GET", &format!("{endpoint_path}\\{}/x", other.addr)),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{base} {endpoint_path}");
+            }
+        }
+        assert_eq!(other.hits(), 0);
+    }
+
+    #[test]
+    fn test_upstream_url_joins_a_stripped_path_with_a_slash() {
+        let config = parse_config_from_str(
+            r#"{ "endpoints": [{ "base": "http://up", "path": "/s/", "strip_prefix": true }] }"#,
+        )
+        .unwrap();
+        let endpoint = &config.endpoints[0];
+
+        assert_eq!(
+            upstream_url("http://up", endpoint, "/s/@evil:1/pwn", "").as_deref(),
+            Some("http://up/@evil:1/pwn")
+        );
+        assert_eq!(
+            upstream_url("http://up/api", endpoint, "/s/x", "q=1").as_deref(),
+            Some("http://up/api/x?q=1")
+        );
+        assert_eq!(
+            upstream_url("http://up/api", endpoint, "/s/", "").as_deref(),
+            Some("http://up/api")
+        );
+        assert_eq!(upstream_url("http://[::1", endpoint, "/s/x", ""), None);
     }
 
     #[tokio::test]

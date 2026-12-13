@@ -180,7 +180,16 @@ pub struct Sources<'a> {
     pub file: &'a dyn Fn(&str) -> std::io::Result<Vec<u8>>,
 }
 
+pub fn regular_file(path: &str) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("it is not a regular file"))
+    }
+}
+
 fn read_secret_file(path: &str) -> std::io::Result<Vec<u8>> {
+    regular_file(path)?;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_SECRET_FILE_BYTES as u64 + 1)
@@ -340,6 +349,10 @@ fn auth_problems(index: usize, auth: &mut AuthConfig, sources: &Sources) -> Vec<
 }
 
 pub fn decode_escapes(path: &str, decode: impl Fn(u8) -> bool) -> Option<String> {
+    String::from_utf8(decode_bytes(path, decode)?).ok()
+}
+
+fn decode_bytes(path: &str, decode: impl Fn(u8) -> bool) -> Option<Vec<u8>> {
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -361,21 +374,37 @@ pub fn decode_escapes(path: &str, decode: impl Fn(u8) -> bool) -> Option<String>
         }
         at += 3;
     }
-    String::from_utf8(decoded).ok()
+    Some(decoded)
 }
 
-pub fn canonical_path(path: &str) -> Option<String> {
-    let decoded = decode_escapes(path, |byte| {
-        byte.is_ascii_alphanumeric() || b"-._~/\\".contains(&byte)
-    })?;
-    let mut canonical = String::with_capacity(decoded.len());
-    for (index, segment) in decoded.split(['/', '\\']).enumerate() {
-        if index > 0 && !canonical.ends_with('/') {
-            canonical.push('/');
+pub fn canonical_path(path: &str) -> Option<Vec<u8>> {
+    let decoded = decode_bytes(path, |_| true)?;
+    if decoded.contains(&b'\\') {
+        return None;
+    }
+    let mut canonical = Vec::with_capacity(decoded.len());
+    for (index, segment) in decoded.split(|byte| *byte == b'/').enumerate() {
+        if index > 0 && canonical.last() != Some(&b'/') {
+            canonical.push(b'/');
         }
-        canonical.push_str(segment.split(';').next().unwrap_or_default());
+        canonical.extend_from_slice(
+            segment
+                .split(|byte| *byte == b';')
+                .next()
+                .unwrap_or_default(),
+        );
     }
     Some(canonical)
+}
+
+fn is_plain_endpoint_path(path: &str) -> bool {
+    !path.contains(['\\', ';'])
+        && !path.contains("//")
+        && decode_escapes(path, |byte| {
+            byte.is_ascii_alphanumeric() || b"-._~/\\;".contains(&byte)
+        })
+        .as_deref()
+            == Some(path)
 }
 
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
@@ -537,9 +566,9 @@ fn validate(config: &mut Config, sources: &Sources) -> Result<(), String> {
         }
         if !endpoint.path.starts_with('/') {
             problems.push(format!("endpoints[{index}].path must start with `/`"));
-        } else if canonical_path(&endpoint.path).as_deref() != Some(endpoint.path.as_str()) {
+        } else if !is_plain_endpoint_path(&endpoint.path) {
             problems.push(format!(
-                "endpoints[{index}].path must be in canonical form: no `//`, `;` or `\\`, and no percent escape of a letter, a digit, `-`, `.`, `_`, `~`, `/` or `\\`, and no invalid one"
+                "endpoints[{index}].path must be in canonical form: no `//`, `;` or `\\`, and no percent escape of a letter, a digit, `-`, `.`, `_`, `~`, `/`, `\\` or `;`, and no invalid one"
             ));
         }
         if GATEWAY_PATHS.contains(&endpoint.path.as_str()) {
@@ -614,9 +643,11 @@ fn validate(config: &mut Config, sources: &Sources) -> Result<(), String> {
                 ));
             }
         }
-        let same_path = config.endpoints[..index]
-            .iter()
-            .position(|earlier| earlier.path == endpoint.path);
+        let same_path = config.endpoints[..index].iter().position(|earlier| {
+            earlier.path == endpoint.path
+                || canonical_path(&earlier.path)
+                    .is_some_and(|earlier| canonical_path(&endpoint.path) == Some(earlier))
+        });
         if let Some(earlier) = same_path {
             problems.push(format!(
                 "endpoints[{earlier}].path and endpoints[{index}].path are the same"
@@ -651,6 +682,7 @@ pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
 }
 
 pub fn parse_config_from_file(file_path: &str) -> Result<Config, String> {
+    regular_file(file_path).map_err(|e| e.to_string())?;
     let raw = std::fs::read_to_string(file_path).map_err(|e| e.to_string())?;
     parse_config_from_str(&raw)
 }
@@ -1269,6 +1301,7 @@ mod tests {
             ("concurrency limits", "503"),
             ("body size", "413"),
             ("target selection", "503"),
+            ("upstream address", "400"),
             ("upstream", "502"),
             ("upstream", "504"),
         ];
@@ -1648,7 +1681,7 @@ mod tests {
                     "endpoints[1].auth.expected_value_file",
                     directory,
                     "cannot be read",
-                    "directory",
+                    "not a regular file",
                 ],
             ),
             (
@@ -1810,30 +1843,42 @@ mod tests {
     }
 
     #[test]
-    fn test_canonical_path_decodes_once_and_cuts_path_parameters() {
-        let cases = [
-            ("/api/%61dmin/x", "/api/admin/x"),
-            ("/api/%41dmin", "/api/Admin"),
-            ("/api/admin;v=1/x", "/api/admin/x"),
-            ("/api/admin%2fx", "/api/admin/x"),
-            ("/api/admin%2Fx", "/api/admin/x"),
-            ("/api/admin%5cx", "/api/admin/x"),
-            ("/api/admin%5Cx", "/api/admin/x"),
-            ("/api/admin\\x", "/api/admin/x"),
-            ("/api//admin///x", "/api/admin/x"),
-            ("/api/%2f/admin", "/api/admin"),
-            ("/api/;x/admin", "/api/admin"),
-            ("/a/b/", "/a/b/"),
-            ("/", "/"),
-            ("/api/%2561dmin", "/api/%2561dmin"),
-            ("/a/%20b", "/a/%20b"),
-            ("/a/%3fb", "/a/%3fb"),
-            ("/a/%7e%2D%5f%2E", "/a/~-_."),
+    fn test_canonical_path_decodes_every_escape_once_and_cuts_path_parameters() {
+        let cases: [(&str, &[u8]); 20] = [
+            ("/api/%61dmin/x", b"/api/admin/x"),
+            ("/api/%41dmin", b"/api/Admin"),
+            ("/api/admin;v=1/x", b"/api/admin/x"),
+            ("/api/admin%2fx", b"/api/admin/x"),
+            ("/api/admin%2Fx", b"/api/admin/x"),
+            ("/api//admin///x", b"/api/admin/x"),
+            ("/api/%2f/admin", b"/api/admin"),
+            ("/api/;x/admin", b"/api/admin"),
+            ("/api/admin%3bv=1/x", b"/api/admin/x"),
+            ("/a/b/", b"/a/b/"),
+            ("/", b"/"),
+            ("/api/%2561dmin", b"/api/%61dmin"),
+            ("/a/%20b", b"/a/ b"),
+            ("/a/%3fb", b"/a/?b"),
+            ("/a/%3Fb", b"/a/?b"),
+            ("/a/%7e%2D%5f%2E", b"/a/~-_."),
+            ("/api/v1%3Aadmin", b"/api/v1:admin"),
+            ("/api/a%2ab", b"/api/a*b"),
+            ("/api/caf%c3%a9", "/api/caf\u{e9}".as_bytes()),
+            ("/api/caf\u{e9}", "/api/caf\u{e9}".as_bytes()),
         ];
         for (path, canonical) in cases {
             assert_eq!(canonical_path(path).as_deref(), Some(canonical), "{path}");
         }
-        for path in ["/a/%zz", "/a/%4", "/a/b%", "/a/%+1", "/a/%%41"] {
+        for path in [
+            "/a/%zz",
+            "/a/%4",
+            "/a/b%",
+            "/a/%+1",
+            "/a/%%41",
+            "/api/admin%5cx",
+            "/api/admin%5Cx",
+            "/api/admin\\x",
+        ] {
             assert_eq!(canonical_path(path), None, "{path}");
         }
     }
@@ -2139,9 +2184,41 @@ mod tests {
     }
 
     #[test]
+    fn test_two_spellings_of_one_endpoint_path_are_the_same_path() {
+        for (first, second) in [
+            ("/api/v1:admin", "/api/v1%3Aadmin"),
+            ("/api/caf%C3%A9", "/api/caf%c3%a9"),
+            ("/api/a*b", "/api/a%2Ab"),
+            ("/api/a%2ab", "/api/a%2Ab"),
+        ] {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "{first}" }}, {{ "base": "http://a", "path": "{second}" }}"#
+            ));
+            assert_eq!(
+                problems, "endpoints[0].path and endpoints[1].path are the same",
+                "{first} {second}"
+            );
+        }
+        for path in ["/a%3bb", "/a%5cb", "/a\\\\b"] {
+            let problems = problems_of(&format!(r#"{{ "base": "http://a", "path": "{path}" }}"#));
+            assert!(
+                problems.starts_with("endpoints[0].path must be in canonical form"),
+                "{path}: {problems}"
+            );
+        }
+    }
+
+    #[test]
     fn test_a_secret_file_is_read_up_to_one_byte_over_the_limit() {
-        let bytes = read_secret_file("/dev/zero").unwrap();
+        let path = std::env::temp_dir().join(format!("rapig-large-secret-{}", std::process::id()));
+        std::fs::write(&path, vec![b'k'; 70000]).unwrap();
+        let bytes = read_secret_file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
 
         assert_eq!(bytes.len(), 65537);
+        for special in ["/dev/zero", "/dev/null", env!("CARGO_MANIFEST_DIR")] {
+            let error = read_secret_file(special).expect_err(special);
+            assert_eq!(error.to_string(), "it is not a regular file", "{special}");
+        }
     }
 }

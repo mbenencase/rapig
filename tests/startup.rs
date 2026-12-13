@@ -1200,7 +1200,7 @@ fn test_endless_secret_file_stops_the_start_at_once() {
         &[
             "endpoints[0].auth.expected_value_file",
             "/dev/zero",
-            "larger than 65536 bytes",
+            "not a regular file",
         ],
     );
 }
@@ -1737,4 +1737,84 @@ fn test_tls_trace_logs_hold_no_marker_and_no_key() {
         "{output}"
     );
     assert!(output.contains(r#""level":"TRACE""#), "{output}");
+}
+
+fn special_file_cases(dir: &Path) -> Vec<String> {
+    let mut paths = vec![dir.join("a-directory").to_string_lossy().into_owned()];
+    fs::create_dir_all(&paths[0]).unwrap();
+    #[cfg(unix)]
+    {
+        let fifo = dir.join("a-fifo");
+        let _ = fs::remove_file(&fifo);
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        paths.push(fifo.to_string_lossy().into_owned());
+    }
+    paths
+}
+
+#[test]
+fn test_files_that_are_not_regular_stop_the_start_at_once() {
+    let dir = work_dir("special-files");
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+
+    for special in special_file_cases(&dir) {
+        let cases: [(String, Vec<String>, &str); 5] = [
+            (
+                format!(
+                    r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                         "auth": {{ "header_name": "x-key", "expected_value_file": "{special}" }} }}] }}"#
+                ),
+                vec![],
+                "endpoints[0].auth.expected_value_file",
+            ),
+            (
+                format!(
+                    r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                         "auth": {{ "jwt": {{ "algorithm": "RS256", "key_file": "{special}" }} }} }}] }}"#
+                ),
+                vec![],
+                "endpoints[0].auth.jwt.key_file",
+            ),
+            (
+                EMPTY_CONFIG.to_string(),
+                vec![
+                    "--tls-cert".into(),
+                    special.clone(),
+                    "--tls-key".into(),
+                    key.clone(),
+                ],
+                "gateway.tls_cert",
+            ),
+            (
+                EMPTY_CONFIG.to_string(),
+                vec![
+                    "--tls-cert".into(),
+                    cert.clone(),
+                    "--tls-key".into(),
+                    special.clone(),
+                ],
+                "gateway.tls_key",
+            ),
+            (
+                EMPTY_CONFIG.to_string(),
+                vec!["--config".into(), special.clone()],
+                "gateway.config_path",
+            ),
+        ];
+        for (config, args, field) in cases {
+            fs::write(dir.join("config.json"), config).unwrap();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+            let started = Instant::now();
+            let (code, output) = run_gateway(&dir, &args, &[]);
+
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{special}: {output}"
+            );
+            assert_eq!(code, Some(1), "{special}: {output}");
+            assert_one_error_line(&output, &[field, "not a regular file"]);
+        }
+    }
 }
