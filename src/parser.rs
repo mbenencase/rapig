@@ -1405,6 +1405,10 @@ mod tests {
             ("tests/reload.rs", include_str!("tests/reload.rs")),
             ("startup.rs", include_str!("../tests/startup.rs")),
             ("structure.rs", include_str!("../tests/structure.rs")),
+            (
+                "examples/bench_upstream.rs",
+                include_str!("../examples/bench_upstream.rs"),
+            ),
         ] {
             assert!(
                 !source

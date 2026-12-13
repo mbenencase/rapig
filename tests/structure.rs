@@ -541,3 +541,53 @@ fn test_release_publishes_the_image_once_and_then_the_release() {
         assert!(!RELEASE.contains(word), "{word}");
     }
 }
+
+fn files_under(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_under(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn test_every_script_is_strict_and_holds_no_comment() {
+    let mut files = Vec::new();
+    files_under(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"),
+        &mut files,
+    );
+    let names: Vec<String> = files
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"load-test.sh".to_string()), "{names:?}");
+    assert!(names.contains(&"load.js".to_string()), "{names:?}");
+    for path in &files {
+        let name = path.display().to_string();
+        let text = std::fs::read_to_string(path).unwrap();
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("sh") => assert_script(&name, &text),
+            Some("js") => assert!(
+                !text.lines().any(|line| {
+                    let line = line.trim_start();
+                    line.starts_with("//") || line.starts_with("/*")
+                }),
+                "{name} holds a comment line"
+            ),
+            _ => panic!("{name} is neither a shell script nor a k6 file"),
+        }
+    }
+}
+
+#[test]
+fn test_no_workflow_runs_the_battle_scripts() {
+    for (name, text) in workflow_files() {
+        for word in ["load-test", "soak-test", "sustained-run", "k6"] {
+            assert!(!text.contains(word), "{name} names {word}");
+        }
+    }
+}
