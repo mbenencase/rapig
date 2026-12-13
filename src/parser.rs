@@ -1276,6 +1276,122 @@ mod tests {
     }
 
     #[test]
+    fn test_readme_documents_the_metrics() {
+        let readme = include_str!("../README.md");
+        for part in [
+            "--metrics-addr",
+            "RAPIG_METRICS_ADDR",
+            "rapig_http_requests_total",
+            "rapig_http_request_duration_seconds",
+            "rapig_http_requests_in_flight",
+            "rapig_upstream_errors_total",
+        ] {
+            assert!(readme.contains(part), "{part} is missing in the README");
+        }
+        let (_, metrics) = readme
+            .split_once("### Metrics")
+            .expect("the README must hold the section Metrics");
+        let (_, example) = metrics
+            .split_once("```text\n")
+            .expect("the section Metrics must hold a scrape example");
+        let (example, _) = example.split_once("```").unwrap();
+        for family in [
+            "rapig_http_requests_total{",
+            "rapig_http_request_duration_seconds_bucket{",
+            "rapig_http_requests_in_flight{",
+            "rapig_upstream_errors_total{",
+        ] {
+            assert!(
+                example.lines().any(|line| line.starts_with(family)),
+                "{family} is missing in the scrape example"
+            );
+        }
+    }
+
+    #[test]
+    fn test_readme_documents_tracing() {
+        let readme = include_str!("../README.md");
+        for part in [
+            "--otlp-endpoint",
+            "RAPIG_OTLP_ENDPOINT",
+            "request_id",
+            "traceparent",
+            "/v1/traces",
+            "Trace export failed",
+            "Trace flush did not finish",
+        ] {
+            assert!(readme.contains(part), "{part} is missing in the README");
+        }
+    }
+
+    #[test]
+    fn test_roadmap_decisions_and_dependencies_name_the_observability_work() {
+        let roadmap = include_str!("../ROADMAP.md");
+        let (current, milestones) = roadmap.split_once("## Milestone 0").unwrap();
+        for part in [
+            "--metrics-addr",
+            "/metrics",
+            "rapig_http_requests_total",
+            "rapig_http_request_duration_seconds",
+            "rapig_http_requests_in_flight",
+            "rapig_upstream_errors_total",
+            "--otlp-endpoint",
+            "traceparent",
+            "OTLP",
+            "`request_id`",
+            "Health routes",
+        ] {
+            assert!(
+                current.contains(part),
+                "{part} is missing in the current state"
+            );
+        }
+        assert!(!current.contains("request ID as `trace_id`"));
+        let (_, observability) = milestones.split_once("## Milestone 4").unwrap();
+        let (observability, _) = observability.split_once("## Milestone 5").unwrap();
+        assert!(!observability.contains("- [ ]"), "{observability}");
+        assert_eq!(observability.matches("- [x]").count(), 4, "{observability}");
+
+        let state = include_str!("../.specs/STATE.md");
+        let row = |id: &str| {
+            state
+                .lines()
+                .find(|line| line.starts_with(&format!("| {id} |")))
+                .unwrap_or_else(|| panic!("{id} is missing"))
+        };
+        assert!(row("AD-001").contains("| superseded by AD-019 |"));
+        for id in ["AD-019", "AD-020", "AD-021", "AD-022"] {
+            assert!(row(id).contains("| active |"), "{id}");
+        }
+
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            manifest.contains("prometheus = { version = \"0.14.0\", default-features = false }")
+        );
+        assert!(!manifest.contains("opentelemetry"));
+        for (name, source) in [
+            ("main.rs", include_str!("main.rs")),
+            ("parser.rs", include_str!("parser.rs")),
+            ("tls.rs", include_str!("tls.rs")),
+            ("metrics.rs", include_str!("metrics.rs")),
+            ("trace.rs", include_str!("trace.rs")),
+            ("export.rs", include_str!("export.rs")),
+            (
+                "tests/observability.rs",
+                include_str!("tests/observability.rs"),
+            ),
+            ("startup.rs", include_str!("../tests/startup.rs")),
+        ] {
+            assert!(
+                !source
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("//")),
+                "{name} holds a comment line"
+            );
+        }
+    }
+
+    #[test]
     fn test_readme_lists_every_gateway_answer_in_check_order() {
         let readme = include_str!("../README.md");
         let (_, answers) = readme

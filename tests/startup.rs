@@ -91,6 +91,8 @@ fn spawn_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Child
         .env_remove("RAPIG_SHUTDOWN_TIMEOUT")
         .env_remove("RAPIG_TLS_CERT")
         .env_remove("RAPIG_TLS_KEY")
+        .env_remove("RAPIG_METRICS_ADDR")
+        .env_remove("RAPIG_OTLP_ENDPOINT")
         .envs(variables.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -599,6 +601,10 @@ fn test_help_prints_the_settings_and_exits_with_zero() {
         "RAPIG_TLS_CERT",
         "--tls-key",
         "RAPIG_TLS_KEY",
+        "--metrics-addr",
+        "RAPIG_METRICS_ADDR",
+        "--otlp-endpoint",
+        "RAPIG_OTLP_ENDPOINT",
     ] {
         assert!(stdout.contains(part), "{part} is missing in {stdout}");
     }
@@ -1817,4 +1823,748 @@ fn test_files_that_are_not_regular_stop_the_start_at_once() {
             assert_one_error_line(&output, &[field, "not a regular file"]);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn socket_count(child: &Gateway) -> usize {
+    let pid = child.child.id();
+    let inodes: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|target| {
+            let target = target.to_string_lossy().into_owned();
+            Some(
+                target
+                    .strip_prefix("socket:[")?
+                    .strip_suffix(']')?
+                    .to_string(),
+            )
+        })
+        .collect();
+    ["tcp", "tcp6"]
+        .iter()
+        .filter_map(|table| fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    line.split_whitespace()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|fields| fields.get(3).is_some_and(|state| state == "0A"))
+        .filter(|fields| fields.get(9).is_some_and(|inode| inodes.contains(inode)))
+        .count()
+}
+
+#[test]
+fn test_metrics_address_is_resolved_like_every_setting() {
+    let dir = work_dir("metrics-addr");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    #[cfg(target_os = "linux")]
+    assert_eq!(socket_count(&child), 1);
+    let response = get(&addr, "/metrics", &[]);
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    let output = output_of(child);
+    assert!(
+        listening_line(&output).contains(r#""gateway.metrics":false"#),
+        "{output}"
+    );
+
+    let (flag_addr, variable_addr) = (free_addr(), free_addr());
+    let cases = [
+        (
+            vec!["--metrics-addr", flag_addr.as_str()],
+            vec![],
+            Some(&flag_addr),
+        ),
+        (
+            vec![],
+            vec![("RAPIG_METRICS_ADDR", variable_addr.as_str())],
+            Some(&variable_addr),
+        ),
+        (vec![], vec![("RAPIG_METRICS_ADDR", "")], None),
+        (
+            vec!["--metrics-addr", flag_addr.as_str()],
+            vec![("RAPIG_METRICS_ADDR", variable_addr.as_str())],
+            Some(&flag_addr),
+        ),
+    ];
+    for (flags, variables, served) in cases {
+        let addr = free_addr();
+        let mut args = vec!["--listen-addr", addr.as_str()];
+        args.extend(flags);
+        let child = serving_gateway(&dir, &args, &variables, &addr);
+        #[cfg(target_os = "linux")]
+        assert_eq!(socket_count(&child), 1 + usize::from(served.is_some()));
+        if let Some(metrics_addr) = served {
+            let response = get(metrics_addr, "/metrics", &[]);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(
+                response.contains("content-type: text/plain; version=0.0.4"),
+                "{response}"
+            );
+        }
+        for unused in [&flag_addr, &variable_addr] {
+            if served != Some(unused) {
+                assert!(TcpStream::connect(unused).is_err(), "{unused} is served");
+            }
+        }
+        let output = output_of(child);
+        assert!(
+            listening_line(&output).contains(&format!(r#""gateway.metrics":{}"#, served.is_some())),
+            "{args:?} {variables:?}: {output}"
+        );
+        assert!(!output.contains("/metrics"), "{output}");
+    }
+}
+
+#[test]
+fn test_unusable_metrics_address_exits_with_one_error_line() {
+    let dir = work_dir("metrics-addr-unusable");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    let addr = free_addr();
+    let (code, output) = run_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", "not-an-address"],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &[r#""gateway.metrics_addr":"not-an-address""#]);
+
+    let addr = free_addr();
+    let (code, output) = run_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &addr],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &[
+            &format!(r#""gateway.metrics_addr":"{addr}""#),
+            "Address already in use",
+        ],
+    );
+
+    let (addr, held) = (free_addr(), free_addr());
+    let holder = {
+        let _forking = forking();
+        TcpListener::bind(&held).unwrap()
+    };
+    let (code, output) = run_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &held],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(
+        &output,
+        &[
+            &format!(r#""gateway.metrics_addr":"{held}""#),
+            "Address already in use",
+        ],
+    );
+    assert!(
+        TcpStream::connect(&addr).is_err(),
+        "the listen address is left open"
+    );
+    let _forking = forking();
+    drop(holder);
+}
+
+#[test]
+fn test_metrics_address_serves_plain_http_beside_tls() {
+    let dir = work_dir("metrics-tls");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let mut args = tls_args(&addr, &cert, &key);
+    args.extend(["--metrics-addr", &metrics_addr]);
+
+    let child = serving_gateway(&dir, &args, &[], &addr);
+    let response = get(&metrics_addr, "/metrics", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let plain = get(&addr, "/metrics", &[]);
+    assert!(!plain.starts_with("HTTP/"), "{plain}");
+    let output = output_of(child);
+    let listening = listening_line(&output);
+    assert!(listening.contains(r#""gateway.tls":true"#), "{output}");
+    assert!(listening.contains(r#""gateway.metrics":true"#), "{output}");
+}
+
+fn read_head(stream: &mut TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+#[test]
+fn test_shutdown_closes_the_metrics_address_without_waiting_for_it() {
+    let dir = work_dir("metrics-shutdown");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &metrics_addr],
+        &[],
+        &addr,
+    );
+
+    let mut scrape = TcpStream::connect(&metrics_addr).unwrap();
+    scrape
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: metrics\r\n\r\n")
+        .unwrap();
+    let head = read_head(&mut scrape);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+    assert!(!output.contains("Shutdown timeout passed"), "{output}");
+    assert!(TcpStream::connect(&metrics_addr).is_err());
+    drop(scrape);
+
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    config_to(&dir, &slow);
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &metrics_addr],
+        &[],
+        &addr,
+    );
+    let client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let response = client.join().unwrap();
+    let (code, _, output) = exit_within(child, Duration::from_secs(5));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+    assert!(response.ends_with("slow ok"), "{response}");
+    assert_eq!(code, Some(0), "{output}");
+}
+
+struct Collector {
+    addr: String,
+    connections: mpsc::Receiver<()>,
+    bodies: mpsc::Receiver<(String, String)>,
+}
+
+fn collector(answer: &'static str) -> Collector {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (connected, connections) = mpsc::channel();
+    let (received, bodies) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = connected.send(());
+            let received = received.clone();
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .map(|value| value.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if seen.len() >= head_end + 4 + length {
+                            let head = text[..head_end].to_string();
+                            let body =
+                                String::from_utf8_lossy(&seen[head_end + 4..head_end + 4 + length])
+                                    .into_owned();
+                            let _ = received.send((head, body));
+                            if answer.is_empty() {
+                                sleep(Duration::from_secs(60));
+                                return;
+                            }
+                            let _ = stream.write_all(answer.as_bytes());
+                            seen.drain(..head_end + 4 + length);
+                            continue;
+                        }
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    Collector {
+        addr,
+        connections,
+        bodies,
+    }
+}
+
+const COLLECTOR_OK: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+
+fn echo_upstream() -> (String, mpsc::Receiver<String>) {
+    echo_upstream_at("127.0.0.1")
+}
+
+fn echo_upstream_at(ip: &str) -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind((ip, 0)).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (seen_tx, seen) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let seen_tx = seen_tx.clone();
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let _ = seen_tx.send(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn up_config(dir: &Path, upstream: &str) {
+    fs::write(
+        dir.join("config.json"),
+        format!(r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/up" }}] }}"#),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_otlp_endpoint_is_resolved_like_every_setting() {
+    let dir = work_dir("otlp-endpoint");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let flag_url = format!("http://{}", free_addr());
+    let cases = [
+        (vec![], vec![], false),
+        (vec!["--otlp-endpoint", flag_url.as_str()], vec![], true),
+        (
+            vec![],
+            vec![("RAPIG_OTLP_ENDPOINT", flag_url.as_str())],
+            true,
+        ),
+        (vec![], vec![("RAPIG_OTLP_ENDPOINT", "")], false),
+        (
+            vec!["--otlp-endpoint", flag_url.as_str()],
+            vec![("RAPIG_OTLP_ENDPOINT", "not a url")],
+            true,
+        ),
+    ];
+    for (flags, variables, tracing) in cases {
+        let addr = free_addr();
+        let mut args = vec!["--listen-addr", addr.as_str()];
+        args.extend(flags);
+        let child = serving_gateway(&dir, &args, &variables, &addr);
+        let response = get(&addr, "/healthz", &[]);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let output = output_of(child);
+        assert!(
+            listening_line(&output).contains(&format!(r#""gateway.tracing":{tracing}"#)),
+            "{args:?} {variables:?}: {output}"
+        );
+    }
+}
+
+#[test]
+fn test_otel_variables_do_not_turn_tracing_on() {
+    let dir = work_dir("otel-variables");
+    let (upstream, seen) = echo_upstream();
+    up_config(&dir, &upstream);
+    let collector = collector(COLLECTOR_OK);
+    let url = format!("http://{}", collector.addr);
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr],
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str()),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url.as_str()),
+        ],
+        &addr,
+    );
+
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let head = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!head.contains("traceparent"), "{head}");
+    assert!(
+        collector
+            .connections
+            .recv_timeout(Duration::from_secs(1))
+            .is_err()
+    );
+    assert!(collector.bodies.try_recv().is_err());
+    let output = output_of(child);
+    assert!(
+        listening_line(&output).contains(r#""gateway.tracing":false"#),
+        "{output}"
+    );
+}
+
+#[test]
+fn test_a_collector_that_is_not_there_does_not_stop_the_gateway() {
+    let dir = work_dir("otlp-absent");
+    let (upstream, seen) = echo_upstream();
+    up_config(&dir, &upstream);
+    let (addr, absent) = (free_addr(), format!("http://{}", free_addr()));
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &absent],
+        &[],
+        &addr,
+    );
+
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let head = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.contains("traceparent: 00-"), "{head}");
+    let output = output_of(child);
+    assert!(
+        listening_line(&output).contains(r#""gateway.tracing":true"#),
+        "{output}"
+    );
+}
+
+#[test]
+fn test_unusable_otlp_endpoint_exits_with_one_error_line_without_the_value() {
+    let dir = work_dir("otlp-unusable");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let cases = [
+        ("collector:4318", "absolute http or https URL"),
+        ("ftp://collector", "absolute http or https URL"),
+        ("http://", "absolute http or https URL"),
+        ("not a url", "absolute http or https URL"),
+        ("http://user:hunter7@collector:4318", "user information"),
+        ("http://collector:4318?key=hunter7", "query string"),
+        ("http://collector:4318#hunter7", "fragment"),
+        ("http://collector:4318/v1/traces", "without `/v1/traces`"),
+        ("http://collector:4318/v1/traces/", "without `/v1/traces`"),
+        (
+            "http://collector:4318/otlp/v1/traces",
+            "without `/v1/traces`",
+        ),
+    ];
+    for (value, rule) in cases {
+        for (args, variables) in [
+            (vec!["--otlp-endpoint", value], vec![]),
+            (vec![], vec![("RAPIG_OTLP_ENDPOINT", value)]),
+        ] {
+            let (code, output) = run_gateway(&dir, &args, &variables);
+            assert_eq!(code, Some(1), "{value}: {output}");
+            assert_one_error_line(&output, &["--otlp-endpoint", rule]);
+            assert!(!output.contains("hunter7"), "{output}");
+            assert!(!output.contains(value), "{output}");
+        }
+    }
+
+    for value in [
+        "http://collector:4318",
+        "http://collector:4318/",
+        "https://collector.example/otlp",
+    ] {
+        let addr = free_addr();
+        let child = serving_gateway(
+            &dir,
+            &["--listen-addr", &addr, "--otlp-endpoint", value],
+            &[],
+            &addr,
+        );
+        let output = output_of(child);
+        assert!(
+            listening_line(&output).contains(r#""gateway.tracing":true"#),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn test_spans_bypass_the_proxy_variables() {
+    let dir = work_dir("otlp-no-proxy");
+    let (upstream, _seen) = echo_upstream_at("127.0.0.2");
+    up_config(&dir, &upstream);
+    let proxy = collector(COLLECTOR_OK);
+    let collector = collector(COLLECTOR_OK);
+    let proxy_url = format!("http://{}", proxy.addr);
+    let otlp = format!("http://{}", collector.addr);
+    let addr = free_addr();
+    let mut variables = Vec::new();
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        variables.push((name.to_string(), proxy_url.clone()));
+        variables.push((name.to_ascii_lowercase(), proxy_url.clone()));
+    }
+    variables.push(("NO_PROXY".to_string(), "127.0.0.2".to_string()));
+    variables.push(("no_proxy".to_string(), "127.0.0.2".to_string()));
+    let variables: Vec<(&str, &str)> = variables
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &otlp],
+        &variables,
+        &addr,
+    );
+
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(5));
+    assert_eq!(code, Some(0), "{output}");
+    let (head, body) = collector
+        .bodies
+        .try_recv()
+        .expect("the collector received no span");
+    assert!(head.starts_with("POST /v1/traces "), "{head}");
+    assert!(body.contains(r#""name":"GET /up""#), "{body}");
+    assert!(proxy.connections.try_recv().is_err());
+}
+
+fn traced_gateway(dir: &Path, collector: &str, timeout: &str) -> (Gateway, String) {
+    let addr = free_addr();
+    let child = serving_gateway(
+        dir,
+        &[
+            "--listen-addr",
+            &addr,
+            "--otlp-endpoint",
+            collector,
+            "--shutdown-timeout",
+            timeout,
+        ],
+        &[],
+        &addr,
+    );
+    (child, addr)
+}
+
+#[test]
+fn test_waiting_spans_are_sent_before_the_exit() {
+    let dir = work_dir("flush-spans");
+    let (echo, _seen) = echo_upstream();
+    up_config(&dir, &echo);
+    let collector = collector(COLLECTOR_OK);
+    let otlp = format!("http://{}", collector.addr);
+
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &otlp],
+        &[],
+        &addr,
+    );
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(5), "{output}");
+    let (_, body) = collector
+        .bodies
+        .try_recv()
+        .expect("no span before the exit");
+    assert!(body.contains(r#""name":"GET /up""#), "{body}");
+    assert!(!output.contains("Trace flush did not finish"), "{output}");
+
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    config_to(&dir, &slow);
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &otlp],
+        &[],
+        &addr,
+    );
+    let client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let response = client.join().unwrap();
+    let (code, _, output) = exit_within(child, Duration::from_secs(10));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+    assert!(response.ends_with("slow ok"), "{response}");
+    assert_eq!(code, Some(0), "{output}");
+    let (_, body) = collector
+        .bodies
+        .try_recv()
+        .expect("no span of the request in flight");
+    assert!(body.contains(r#""name":"GET /up""#), "{body}");
+}
+
+#[test]
+fn test_the_flush_ends_at_the_shutdown_timeout_or_a_second_signal() {
+    let dir = work_dir("flush-limits");
+    let (upstream, _seen) = echo_upstream();
+    up_config(&dir, &upstream);
+    let silent = collector("");
+    let otlp = format!("http://{}", silent.addr);
+
+    let (child, addr) = traced_gateway(&dir, &otlp, "2");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    let flushed = exited - signalled;
+    assert!(flushed >= Duration::from_secs(1), "{flushed:?} {output}");
+    assert!(flushed < Duration::from_secs(4), "{flushed:?} {output}");
+    let warned: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("Trace flush did not finish"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{output}");
+    assert!(warned[0].contains(r#""level":"WARN""#), "{output}");
+    assert!(silent.bodies.try_recv().is_ok(), "the flush sent nothing");
+
+    let (child, addr) = traced_gateway(&dir, &otlp, "0");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(1), "{output}");
+
+    let (child, addr) = traced_gateway(&dir, &otlp, "20");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    sleep(Duration::from_millis(500));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+
+    let closed = format!("http://{}", free_addr());
+    let (child, addr) = traced_gateway(&dir, &closed, "25");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+    assert!(output.contains("Trace export failed"), "{output}");
+}
+
+#[test]
+fn test_traced_logs_spans_and_metrics_hold_no_marker() {
+    let dir = work_dir("marker-traced");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    marker_config(&dir, &upstream);
+    let collector = collector(COLLECTOR_OK);
+    let otlp = format!("http://{}", collector.addr);
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let child = serving_gateway(
+        &dir,
+        &[
+            "--listen-addr",
+            &addr,
+            "--log-level",
+            "trace",
+            "--otlp-endpoint",
+            &otlp,
+            "--metrics-addr",
+            &metrics_addr,
+        ],
+        &[
+            ("RAPIG_MARKER_KEY", MARKERS[0]),
+            ("RAPIG_MARKER_JWT", JWT_MARKER_KEY),
+        ],
+        &addr,
+    );
+
+    let traceparent = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    for (index, (path, headers, status)) in marker_requests().into_iter().enumerate() {
+        let mut lines: Vec<String> = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect();
+        lines.push(traceparent.to_string());
+        lines.push(format!("tracestate: {}=1", MARKERS[index % MARKERS.len()]));
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let response = get(&addr, &path, &lines);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+    let metrics = get(&metrics_addr, "/metrics", &[]);
+    assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+
+    let bodies: Vec<String> = collector.bodies.try_iter().map(|(_, body)| body).collect();
+    assert!(
+        bodies.iter().any(|body| body.contains(r#""spanId""#)),
+        "the collector received no span"
+    );
+    assert_no_marker(&output);
+    assert_no_marker(&metrics);
+    for body in &bodies {
+        assert_no_marker(body);
+    }
+    assert!(output.contains(r#""level":"TRACE""#), "{output}");
+}
+
+#[test]
+fn test_an_empty_exporter_never_warns_that_the_flush_did_not_finish() {
+    let dir = work_dir("flush-empty");
+    let collector = collector(COLLECTOR_OK);
+    let otlp = format!("http://{}", collector.addr);
+
+    let (silent, accepted) = upstream(None);
+    config_to(&dir, &silent);
+    let (child, addr) = traced_gateway(&dir, &otlp, "1");
+    let _client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    let drained = exited - signalled;
+    assert!(drained >= Duration::from_secs(1), "{drained:?} {output}");
+    assert!(drained < Duration::from_secs(4), "{drained:?} {output}");
+    assert!(output.contains("Shutdown timeout passed"), "{output}");
+    assert!(!output.contains("Trace flush did not finish"), "{output}");
+
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    for _ in 0..20 {
+        let (child, _) = traced_gateway(&dir, &otlp, "0");
+        send_signal(&child, "TERM");
+        let signalled = Instant::now();
+        let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+        assert_eq!(code, Some(0), "{output}");
+        assert!(exited - signalled < Duration::from_secs(1), "{output}");
+        assert!(!output.contains("Trace flush did not finish"), "{output}");
+    }
+    assert!(collector.bodies.try_recv().is_err());
 }

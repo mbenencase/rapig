@@ -1,5 +1,8 @@
+mod export;
+mod metrics;
 mod parser;
 mod tls;
+mod trace;
 
 use axum::body::Body;
 use axum::{
@@ -83,6 +86,14 @@ struct AppState {
     config: Config,
     global_limit: Option<Arc<Semaphore>>,
     routes: Vec<Route>,
+    metrics: metrics::Metrics,
+    exporter: Option<export::Exporter>,
+}
+
+#[derive(Clone)]
+struct Ids {
+    request: String,
+    trace: String,
 }
 
 struct HeaderAuth {
@@ -232,6 +243,7 @@ struct Route {
     limiter: Option<RateLimiter>,
     targets: TargetSet,
     budget: Option<RetryBudget>,
+    in_flight: prometheus::IntGauge,
 }
 
 struct RetryBudget {
@@ -276,6 +288,18 @@ enum AttemptError {
     TooLarge,
     TrialTaken,
     Failed(reqwest::Error),
+}
+
+impl AttemptError {
+    fn metric_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Timeout("connect") => Some("connect"),
+            Self::Timeout(_) => Some("timeout"),
+            Self::Failed(e) if e.is_connect() => Some("connect"),
+            Self::Failed(_) => Some("failed"),
+            Self::TooLarge | Self::TrialTaken => None,
+        }
+    }
 }
 
 struct TargetSet {
@@ -571,6 +595,8 @@ struct Settings {
     log_level: tracing::Level,
     shutdown_timeout: u64,
     tls: Option<(String, String)>,
+    metrics_addr: Option<String>,
+    otlp_endpoint: Option<String>,
 }
 
 enum Startup {
@@ -590,6 +616,8 @@ Options:
                         Seconds to let in-flight requests finish after SIGTERM or SIGINT, from 0 to {MAX_SHUTDOWN_TIMEOUT_SECS} [env: RAPIG_SHUTDOWN_TIMEOUT] [default: {DEFAULT_SHUTDOWN_TIMEOUT}]
   --tls-cert <path>     TLS certificate chain, PEM; with --tls-key the gateway serves only HTTPS [env: RAPIG_TLS_CERT] [default: none, plain HTTP]
   --tls-key <path>      TLS private key, PEM; with --tls-cert the gateway serves only HTTPS [env: RAPIG_TLS_KEY] [default: none, plain HTTP]
+  --metrics-addr <addr> Address to serve /metrics on, in plain HTTP [env: RAPIG_METRICS_ADDR] [default: none, no metrics]
+  --otlp-endpoint <url> Base URL of an OTLP collector, such as http://collector:4318; spans go to <url>/v1/traces [env: RAPIG_OTLP_ENDPOINT] [default: none, no tracing]
   --help                Print this help
   --version             Print the version"
     )
@@ -620,6 +648,27 @@ fn parse_shutdown_timeout(value: &str) -> Result<u64, String> {
         })
 }
 
+fn otlp_traces_url(value: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(value)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()))
+        .ok_or("`--otlp-endpoint` must be an absolute http or https URL with a host")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("`--otlp-endpoint` must not hold user information".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("`--otlp-endpoint` must not hold a query string or a fragment".to_string());
+    }
+    if url.path().trim_end_matches('/').ends_with("/v1/traces") {
+        return Err(
+            "`--otlp-endpoint` must be the base address of the collector, without `/v1/traces`"
+                .to_string(),
+        );
+    }
+    Ok(format!("{}/v1/traces", url.as_str().trim_end_matches('/')))
+}
+
 fn resolve_settings() -> Result<Startup, String> {
     let mut listen_addr = None;
     let mut config_path = None;
@@ -627,6 +676,8 @@ fn resolve_settings() -> Result<Startup, String> {
     let mut shutdown_timeout = None;
     let mut tls_cert = None;
     let mut tls_key = None;
+    let mut metrics_addr = None;
+    let mut otlp_endpoint = None;
 
     let mut args = std::env::args_os()
         .skip(1)
@@ -650,6 +701,8 @@ fn resolve_settings() -> Result<Startup, String> {
             "--shutdown-timeout" => &mut shutdown_timeout,
             "--tls-cert" => &mut tls_cert,
             "--tls-key" => &mut tls_key,
+            "--metrics-addr" => &mut metrics_addr,
+            "--otlp-endpoint" => &mut otlp_endpoint,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = inline_value.or_else(|| args.next().filter(|next| !next.starts_with("--")));
@@ -697,6 +750,10 @@ fn resolve_settings() -> Result<Startup, String> {
             DEFAULT_SHUTDOWN_TIMEOUT,
         ))?,
         tls,
+        metrics_addr: optional(metrics_addr, "RAPIG_METRICS_ADDR"),
+        otlp_endpoint: optional(otlp_endpoint, "RAPIG_OTLP_ENDPOINT")
+            .map(|value| otlp_traces_url(&value))
+            .transpose()?,
     }))
 }
 
@@ -788,8 +845,20 @@ async fn run() -> ExitCode {
         }
     };
 
-    let app = match app_router(config) {
-        Ok(app) => app,
+    let export = match &settings.otlp_endpoint {
+        None => None,
+        Some(url) => match export::Exporter::start(url.clone(), export::LIMITS) {
+            Ok(export) => Some(export),
+            Err(e) => {
+                tracing::error!("error" = %e, "Failed to start the trace exporter");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    let exporter = export.as_ref().map(|(exporter, _)| exporter.clone());
+    let (app, metrics_app) = match gateway_routers(config, exporter) {
+        Ok(routers) => routers,
         Err(e) => {
             tracing::error!("error" = %e, "Failed to build the upstream clients");
             return ExitCode::FAILURE;
@@ -839,12 +908,32 @@ async fn run() -> ExitCode {
         }
     };
 
+    let metrics_listener = match &settings.metrics_addr {
+        None => None,
+        Some(metrics_addr) => match tokio::net::TcpListener::bind(metrics_addr).await {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                tracing::error!(
+                    "gateway.metrics_addr" = %metrics_addr,
+                    "error" = %e,
+                    "Failed to bind the metrics address"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
     tracing::info!(
         "gateway.shutdown_timeout_s" = settings.shutdown_timeout,
         "gateway.tls" = acceptor.is_some(),
+        "gateway.metrics" = metrics_listener.is_some(),
+        "gateway.tracing" = settings.otlp_endpoint.is_some(),
         "Gateway listening on {}",
         settings.listen_addr
     );
+
+    let metrics_server = metrics_listener
+        .map(|listener| tokio::spawn(axum::serve(listener, metrics_app).into_future()));
 
     let (drain, draining) = tokio::sync::oneshot::channel::<()>();
     let mut server = match acceptor {
@@ -860,17 +949,35 @@ async fn run() -> ExitCode {
         served = &mut server => served,
         signal = signals.next() => {
             tracing::info!("gateway.signal" = signal, "Shutdown signal received");
+            if let Some(metrics_server) = &metrics_server {
+                metrics_server.abort();
+            }
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_secs(settings.shutdown_timeout);
             let _ = drain.send(());
-            tokio::select! {
-                served = &mut server => served,
-                () = tokio::time::sleep(Duration::from_secs(settings.shutdown_timeout)) => {
+            let (served, interrupted) = tokio::select! {
+                served = &mut server => (served, false),
+                () = tokio::time::sleep_until(deadline) => {
                     if IN_FLIGHT.load(Ordering::SeqCst) > 0 {
                         tracing::warn!("Shutdown timeout passed");
                     }
-                    Ok(())
+                    (Ok(()), false)
                 }
-                _ = signals.next() => Ok(()),
+                _ = signals.next() => (Ok(()), true),
+            };
+            if let Some((exporter, task)) = export.filter(|_| !interrupted) {
+                exporter.flush();
+                tokio::select! {
+                    _ = task => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        if exporter.unsent() > 0 {
+                            tracing::warn!("Trace flush did not finish");
+                        }
+                    }
+                    _ = signals.next() => {}
+                }
             }
+            served
         }
     };
 
@@ -909,7 +1016,23 @@ fn upstream_client(connect_ms: u64) -> reqwest::ClientBuilder {
         .retry(reqwest::retry::never())
 }
 
+fn with_request_id(router: Router) -> Router {
+    router
+        .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
+        .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
+        .layer(MapRequestLayer::new(drop_invalid_request_id))
+}
+
+#[cfg(test)]
 fn app_router(config: Config) -> Result<Router, String> {
+    gateway_routers(config, None).map(|(app, _)| app)
+}
+
+fn gateway_routers(
+    config: Config,
+    exporter: Option<export::Exporter>,
+) -> Result<(Router, Router), String> {
+    let metrics = metrics::Metrics::new().map_err(|e| format!("metrics: {e}"))?;
     let mut routes = Vec::with_capacity(config.endpoints.len());
     for (index, endpoint) in config.endpoints.iter().enumerate() {
         let client = upstream_client(endpoint.timeouts.connect_ms)
@@ -950,6 +1073,7 @@ fn app_router(config: Config) -> Result<Router, String> {
                 .retries
                 .as_ref()
                 .map(|retries| RetryBudget::new(retries.budget_percent)),
+            in_flight: metrics.in_flight(&endpoint.path),
         });
     }
     let global_limit = config
@@ -959,16 +1083,16 @@ fn app_router(config: Config) -> Result<Router, String> {
         config,
         global_limit,
         routes,
+        metrics: metrics.clone(),
+        exporter,
     });
 
-    Ok(Router::new()
+    let app = Router::new()
         .route("/healthz", get(health_handler))
         .route("/readyz", get(health_handler))
         .fallback(proxy_handler)
-        .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
-        .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
-        .layer(MapRequestLayer::new(drop_invalid_request_id))
-        .with_state(state))
+        .with_state(state);
+    Ok((with_request_id(app), with_request_id(metrics.router())))
 }
 
 async fn health_handler() -> &'static str {
@@ -1129,24 +1253,61 @@ fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
         || headers.get_all(header::HOST).iter().count() > 1
 }
 
-async fn proxy_handler(
-    State(state): State<Arc<AppState>>,
-    req: Request<Body>,
-) -> Result<Response<Body>, StatusCode> {
-    let path = req.uri().path().to_string();
+async fn proxy_handler(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response<Body> {
+    let started = Instant::now();
+    let start_time = std::time::SystemTime::now();
     let method = req.method().clone();
-
-    let trace_id = req
+    let request_id = req
         .headers()
         .get(&REQUEST_ID)
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default()
         .to_string();
+    let trace = state
+        .exporter
+        .as_ref()
+        .map(|_| trace::Context::from_headers(req.headers()));
+    let ids = Ids {
+        trace: trace.map_or_else(|| request_id.clone(), |trace| trace.trace_id_hex()),
+        request: request_id,
+    };
+    let mut matched = None;
+    let response = route_request(state.clone(), req, ids, trace, &mut matched)
+        .await
+        .into_response();
+    let elapsed = started.elapsed();
+    let endpoint = matched.map(|index| state.config.endpoints[index].path.as_str());
+    state.metrics.observe(endpoint, response.status(), elapsed);
+    if let (Some(exporter), Some(trace)) = (&state.exporter, trace)
+        && trace.sampled
+    {
+        exporter.finish(export::Span::new(
+            trace,
+            &method,
+            endpoint,
+            response.status().as_u16(),
+            start_time,
+            elapsed,
+        ));
+    }
+    response
+}
+
+async fn route_request(
+    state: Arc<AppState>,
+    req: Request<Body>,
+    ids: Ids,
+    trace: Option<trace::Context>,
+    matched: &mut Option<usize>,
+) -> Result<Response<Body>, StatusCode> {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
 
     let target_bytes = path.len() + req.uri().query().map_or(0, |query| query.len() + 1);
     if target_bytes > MAX_TARGET_BYTES {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.method" = %method,
             "gateway.target_bytes" = target_bytes,
             "http.status_code" = 414,
@@ -1158,7 +1319,8 @@ async fn proxy_handler(
     let header_bytes = header_bytes(req.headers());
     if header_bytes > MAX_HEADER_BYTES {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "gateway.header_bytes" = header_bytes,
@@ -1170,7 +1332,8 @@ async fn proxy_handler(
 
     if has_ambiguous_framing(req.headers()) {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "http.status_code" = 400,
@@ -1182,7 +1345,8 @@ async fn proxy_handler(
     let canonical = parser::canonical_path(&path).filter(|_| !has_dot_segment(&path));
     let Some(canonical) = canonical else {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "http.status_code" = 400,
@@ -1195,7 +1359,8 @@ async fn proxy_handler(
 
     let Some((index, endpoint)) = endpoint else {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "http.status_code" = 404,
@@ -1203,10 +1368,12 @@ async fn proxy_handler(
         );
         return Err(StatusCode::NOT_FOUND);
     };
+    *matched = Some(index);
 
     if endpoint.strip_prefix && !starts_with_endpoint(path.as_bytes(), endpoint.path.as_bytes()) {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "http.status_code" = 400,
@@ -1216,13 +1383,13 @@ async fn proxy_handler(
     }
 
     let Some(cors) = state.routes[index].cors.clone() else {
-        return endpoint_handler(state, index, path, trace_id, req).await;
+        return endpoint_handler(state, index, path, ids, trace, req).await;
     };
     let service = cors.layer(tower::service_fn(move |req| {
-        let (state, path, trace_id) = (state.clone(), path.clone(), trace_id.clone());
+        let (state, path, ids) = (state.clone(), path.clone(), ids.clone());
         async move {
             Ok::<_, std::convert::Infallible>(
-                endpoint_handler(state, index, path, trace_id, req)
+                endpoint_handler(state, index, path, ids, trace, req)
                     .await
                     .into_response(),
             )
@@ -1235,10 +1402,15 @@ async fn endpoint_handler(
     state: Arc<AppState>,
     index: usize,
     path: String,
-    trace_id: String,
+    ids: Ids,
+    trace: Option<trace::Context>,
     req: Request<Body>,
 ) -> Result<Response<Body>, StatusCode> {
-    let in_flight = InFlight::start();
+    let route = &state.routes[index];
+    let in_flight = (
+        InFlight::start(),
+        metrics::InFlightGauge::start(&route.in_flight),
+    );
     let query = req.uri().query().unwrap_or_default().to_string();
     let method = req.method().clone();
     let endpoint = &state.config.endpoints[index];
@@ -1247,7 +1419,8 @@ async fn endpoint_handler(
         && !methods.iter().any(|allowed| allowed == method.as_str())
     {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "http.status_code" = 405,
@@ -1261,7 +1434,6 @@ async fn endpoint_handler(
         return Ok(response);
     }
 
-    let route = &state.routes[index];
     let peer = req
         .extensions()
         .get::<ConnectInfo<Peer>>()
@@ -1277,7 +1449,8 @@ async fn endpoint_handler(
         && let Err(retry_after) = limiter.take(rate_limit_client(client_ip), Instant::now())
     {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "gateway.retry_after_s" = retry_after,
@@ -1295,7 +1468,8 @@ async fn endpoint_handler(
     match &route.auth {
         Some(Auth::Header(auth)) if !header_auth_passes(auth, req.headers()) => {
             tracing::warn!(
-                "trace_id" = %trace_id,
+                "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
                 "http.path" = %path,
                 "gateway.auth_status" = "failed",
                 "gateway.auth_header" = %auth.name,
@@ -1311,13 +1485,14 @@ async fn endpoint_handler(
                     JwtRefusal::Invalid(failure) => (failure, "Bearer error=\"invalid_token\""),
                 };
                 tracing::warn!(
-                    "trace_id" = %trace_id,
-                    "http.path" = %path,
-                    "gateway.auth_status" = "failed",
-                    "gateway.auth_failure" = failure,
-                    "http.status_code" = 401,
-                    "Unauthorized access attempt"
-                );
+                        "trace_id" = %ids.trace,
+                "request_id" = %ids.request,
+                        "http.path" = %path,
+                        "gateway.auth_status" = "failed",
+                        "gateway.auth_failure" = failure,
+                        "http.status_code" = 401,
+                        "Unauthorized access attempt"
+                    );
                 let mut response = Response::new(Body::empty());
                 *response.status_mut() = StatusCode::UNAUTHORIZED;
                 response.headers_mut().insert(
@@ -1332,7 +1507,8 @@ async fn endpoint_handler(
 
     let shed = |limit: &str| {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "gateway.limit" = limit,
@@ -1351,7 +1527,8 @@ async fn endpoint_handler(
     let max_body_bytes = state.config.max_body_bytes;
     let reject_too_large = || {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "gateway.max_body_bytes" = max_body_bytes,
@@ -1382,6 +1559,14 @@ async fn endpoint_handler(
         headers.insert(REQUEST_ID.clone(), request_id);
     }
     set_forwarded_headers(&mut headers, client_ip, forwarded_host, scheme);
+    if let Some(trace) = &trace {
+        if !trace.continued() {
+            headers.remove(trace::TRACESTATE);
+        }
+        if let Ok(traceparent) = HeaderValue::from_str(&trace.traceparent()) {
+            headers.insert(trace::TRACEPARENT, traceparent);
+        }
+    }
 
     let retries = endpoint
         .retries
@@ -1391,7 +1576,8 @@ async fn endpoint_handler(
 
     let no_target = || {
         tracing::warn!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "http.method" = %method,
             "gateway.breaker" = "open",
@@ -1459,7 +1645,8 @@ async fn endpoint_handler(
 
     let timed_out = |cause: &str, downstream_url: &str| {
         tracing::error!(
-            "trace_id" = %trace_id,
+            "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
             "http.path" = %path,
             "gateway.upstream_url" = %log_url(downstream_url),
             "gateway.timeout" = cause,
@@ -1479,7 +1666,8 @@ async fn endpoint_handler(
             upstream_url(&endpoint.targets()[ticket.index], endpoint, &path, &query)
         else {
             tracing::warn!(
-                "trace_id" = %trace_id,
+                "trace_id" = %ids.trace,
+            "request_id" = %ids.request,
                 "http.path" = %path,
                 "http.method" = %method,
                 "http.status_code" = 400,
@@ -1526,6 +1714,9 @@ async fn endpoint_handler(
             Ok(Err(e)) => (if_body_read(), AttemptError::Failed(e)),
         };
         ticket.report(outcome, Instant::now());
+        if let Some(label) = error.metric_label() {
+            state.metrics.upstream_error(&endpoint.path, label);
+        }
 
         if tried.len() as u64 <= retries {
             if start.elapsed() >= total {
@@ -1541,12 +1732,13 @@ async fn endpoint_handler(
             });
             if let Some(next) = next {
                 tracing::warn!(
-                    "trace_id" = %trace_id,
-                    "http.path" = %path,
-                    "gateway.attempt" = tried.len(),
-                    "gateway.upstream_url" = %log_url(&downstream_url),
-                    "Retrying upstream call"
-                );
+                        "trace_id" = %ids.trace,
+                "request_id" = %ids.request,
+                        "http.path" = %path,
+                        "gateway.attempt" = tried.len(),
+                        "gateway.upstream_url" = %log_url(&downstream_url),
+                        "Retrying upstream call"
+                    );
                 ticket = next;
                 continue;
             }
@@ -1558,13 +1750,14 @@ async fn endpoint_handler(
             AttemptError::TrialTaken => no_target(),
             AttemptError::Failed(e) => {
                 tracing::error!(
-                    "trace_id" = %trace_id,
-                    "http.path" = %path,
-                    "gateway.upstream_url" = %log_url(&downstream_url),
-                    "error" = %e.without_url(),
-                    "http.status_code" = 502,
-                    "Upstream request failed"
-                );
+                        "trace_id" = %ids.trace,
+                "request_id" = %ids.request,
+                        "http.path" = %path,
+                        "gateway.upstream_url" = %log_url(&downstream_url),
+                        "error" = %e.without_url(),
+                        "http.status_code" = 502,
+                        "Upstream request failed"
+                    );
                 StatusCode::BAD_GATEWAY
             }
         });
@@ -1589,7 +1782,8 @@ async fn endpoint_handler(
     }
 
     tracing::info!(
-        "trace_id" = %trace_id,
+        "trace_id" = %ids.trace,
+        "request_id" = %ids.request,
         "http.method" = %method,
         "http.path" = %path,
         "http.status_code" = status_code.as_u16(),
@@ -1597,12 +1791,13 @@ async fn endpoint_handler(
         "gateway.upstream_url" = %log_url(&downstream_url)
     );
 
-    let body_trace_id = trace_id.clone();
+    let body_ids = ids.clone();
     let body = upstream_body.map_err(move |e| {
         let _slots = &slots;
         if e.is_timeout() {
             tracing::error!(
-                "trace_id" = %body_trace_id,
+                "trace_id" = %body_ids.trace,
+                "request_id" = %body_ids.request,
                 "gateway.timeout" = "total",
                 "Upstream response body was cut by the total timeout"
             );
@@ -1619,6 +1814,8 @@ async fn endpoint_handler(
 
 #[cfg(test)]
 mod tests {
+    mod observability;
+
     use super::*;
     use crate::parser::parse_config_from_str;
     use std::net::SocketAddr;

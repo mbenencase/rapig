@@ -26,12 +26,14 @@ Each startup setting is read from its flag, then from its environment variable, 
 | Shutdown timeout | `--shutdown-timeout <seconds>` | `RAPIG_SHUTDOWN_TIMEOUT` | `25` |
 | TLS certificate chain, PEM | `--tls-cert <path>` | `RAPIG_TLS_CERT` | none: plain HTTP |
 | TLS private key, PEM | `--tls-key <path>` | `RAPIG_TLS_KEY` | none: plain HTTP |
+| Metrics address | `--metrics-addr <addr>` | `RAPIG_METRICS_ADDR` | none: no metrics listener |
+| OTLP collector, base URL | `--otlp-endpoint <url>` | `RAPIG_OTLP_ENDPOINT` | none: tracing is off |
 
 A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case. The shutdown timeout is a whole number of seconds from `0` to `3600`, and the `Gateway listening on` log line shows the value in use as `gateway.shutdown_timeout_s`.
 
 `--help` prints the settings and `--version` prints the version. Both exit with code `0`.
 
-A startup problem, such as an unknown flag, a config that does not load or a listen address that cannot be bound, is written as one JSON `ERROR` log line and the gateway exits with code `1`.
+A startup problem, such as an unknown flag, a config that does not load, or a listen address or a metrics address that cannot be bound, is written as one JSON `ERROR` log line and the gateway exits with code `1`.
 
 ### TLS
 
@@ -56,6 +58,8 @@ On `SIGTERM` or `SIGINT` the gateway writes the `Shutdown signal received` log l
 
 When requests are still in flight once the shutdown timeout has passed since the signal, the gateway writes the `Shutdown timeout passed` warning and exits with code `0` without waiting for them. A second `SIGTERM` or `SIGINT` during the drain makes the gateway exit with code `0` at once.
 
+With tracing on, the gateway then sends the spans that wait for the collector, until the shutdown timeout has passed since the signal or a second signal arrives, and writes the `Trace flush did not finish` warning when the timeout ends it. The exit code is `0` either way. A shutdown timeout of `0` therefore sends no span, and the span of a request cut by the shutdown timeout is lost. See [Tracing](#tracing).
+
 The health probes are refused while the gateway drains, because the listener is already closed. Set the shutdown timeout below the grace period of your orchestrator, so the gateway ends the drain itself before it is killed.
 
 ### Health probes
@@ -68,6 +72,95 @@ The gateway answers two paths itself, on its listen address:
 | `/readyz` | readiness | `200` with the body `ok` while the gateway serves |
 
 Both answer `GET` and `HEAD`, and any other method gets `405` with `Allow: GET,HEAD`. A query string does not change the answer. A probe never reaches an upstream, never passes `auth`, a concurrency limit or a rate limit, and writes no log line. Only the exact paths are health routes: `/healthz/` or `/healthz/x` go to the endpoints like any other path. Both probes answer the same today, but a later version may make `/readyz` fail while `/healthz` still passes, so point each probe of your orchestrator at the path that matches its purpose.
+
+### Metrics
+
+The gateway serves metrics for Prometheus only when the metrics address is set, with `--metrics-addr` or `RAPIG_METRICS_ADDR`:
+
+```sh
+rapig --metrics-addr 127.0.0.1:9100
+```
+
+- The gateway then opens a second listener on that address, beside its listen address. It speaks plain HTTP, also when TLS is on, and answers `GET` and `HEAD` at the path `/metrics` and at no other path: every other path gets `404`, and another method gets `405` with `Allow: GET,HEAD`. The answer is `200` with `Content-Type: text/plain; version=0.0.4` and the metrics in the Prometheus text format. A query string does not change it.
+- This listener passes no `auth`, no CORS, no rate limit, no concurrency limit and no request limit, writes no log line, and shows every configured endpoint path, those behind `auth` included, and the traffic numbers. Bind it to loopback or to a private interface that only Prometheus reaches, never to an address clients reach.
+- The listen address never answers `/metrics` itself: there, `/metrics` is an ordinary path that goes to the endpoints like any other, and an endpoint may have `/metrics` as its `path`.
+- A metrics address that cannot be bound stops the start with one error log line that names it as `gateway.metrics_addr`. On `SIGTERM` or `SIGINT` the metrics listener closes together with the listen address, and the gateway does not wait for a scrape before it exits.
+- The `Gateway listening on` log line holds `"gateway.metrics":true` when the metrics listener is open, and `false` otherwise.
+
+| Metric | Type | Labels | What it counts |
+| --- | --- | --- | --- |
+| `rapig_http_requests_total` | counter | `endpoint`, `status` | Proxied requests answered. |
+| `rapig_http_request_duration_seconds` | histogram | `endpoint`, `status_class` | Seconds from the moment the gateway received a request to the moment the status of its answer is known. |
+| `rapig_http_requests_in_flight` | gauge | `endpoint` | Requests of the endpoint in flight now. |
+| `rapig_upstream_errors_total` | counter | `endpoint`, `error` | Upstream attempts that ended without a response. |
+
+- `endpoint` is the `path` of the endpoint the request matched, as the config writes it. `unmatched` stands for a request that was answered before an endpoint was matched, such as a `414`, `431` or `400` of [Request limits](#request-limits), or that matched no endpoint, a `404`. No label ever holds the request path, the query string or a header.
+- `status` is the three digit status code the client got. `status_class` is `1xx`, `2xx`, `3xx`, `4xx` or `5xx` by the first digit of the status code, and `other` for any other code.
+- The histogram buckets end at `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30` and `60` seconds. The duration ends when the status of the answer is known, so the time the response body takes is not part of it.
+- Only proxied requests are counted, each once, with the status of its answer, a retried request included. Requests on the metrics address, `/healthz` and `/readyz`, requests the HTTP library refuses before the gateway sees them, and a request whose client goes away before an answer exists are not counted.
+- The counts live in memory and start at zero with each start of the gateway.
+- `rapig_http_requests_total` has one line per endpoint and status code seen, so an upstream that answers with many different status codes makes many lines. The histogram has one series per endpoint and status class.
+- `rapig_http_requests_in_flight` has one series per configured endpoint from the start. A request is in flight from the moment it matched its endpoint and passed the path prefix check, a CORS preflight excluded, until its response body has been sent in full, its refusal, such as a `401`, `405` or `429`, has been given, or its client went away. A request whose client goes away leaves the gauge at once.
+- `rapig_upstream_errors_total` counts each upstream attempt that ended without response headers, under `error`: `connect` when the connection to the upstream could not be opened, in time or at all; `timeout` when `response_ms` or `total_ms` passed first; and `failed` for any other end, such as an upstream that closed the connection without answering. The count is per attempt, so a retried request can add more than one. An attempt cut because the request body is over `max_body_bytes`, or because another request took the trial of a target, is not counted. A status the upstream answers, a `500` or a `503` included, is counted in `rapig_http_requests_total` and never as an upstream error.
+
+A scrape looks like this, shortened:
+
+```text
+# HELP rapig_http_request_duration_seconds Seconds from the request to the response headers.
+# TYPE rapig_http_request_duration_seconds histogram
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="0.005"} 1
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="0.01"} 2
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="60"} 2
+rapig_http_request_duration_seconds_bucket{endpoint="/todos",status_class="2xx",le="+Inf"} 2
+rapig_http_request_duration_seconds_sum{endpoint="/todos",status_class="2xx"} 0.0101
+rapig_http_request_duration_seconds_count{endpoint="/todos",status_class="2xx"} 2
+# HELP rapig_http_requests_in_flight Requests in flight.
+# TYPE rapig_http_requests_in_flight gauge
+rapig_http_requests_in_flight{endpoint="/todos"} 0
+# HELP rapig_http_requests_total Requests answered by the gateway.
+# TYPE rapig_http_requests_total counter
+rapig_http_requests_total{endpoint="/todos",status="200"} 2
+rapig_http_requests_total{endpoint="unmatched",status="404"} 1
+# HELP rapig_upstream_errors_total Upstream attempts that ended without a response.
+# TYPE rapig_upstream_errors_total counter
+rapig_upstream_errors_total{endpoint="/todos",error="connect"} 1
+```
+
+### Tracing
+
+Tracing is off unless the OTLP endpoint is set, with `--otlp-endpoint` or `RAPIG_OTLP_ENDPOINT`:
+
+```sh
+rapig --otlp-endpoint http://collector:4318
+```
+
+- The value is the base address of an OpenTelemetry collector: an absolute `http` or `https` URL with a host, such as `http://collector:4318` or `https://collector.example/otlp`, without user information such as `user:password@`, without a query string and without a fragment. It is not the full `/v1/traces` address: the gateway adds `/v1/traces` itself, and a value whose path ends in `/v1/traces` stops the start. A value that breaks one of these rules stops the start with one error log line that names `--otlp-endpoint` and the rule, never the value.
+- No `OTEL_*` variable is read, such as `OTEL_EXPORTER_OTLP_ENDPOINT`: a variable set for other programs never turns tracing on.
+- The export goes straight to that address, through no proxy named by `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, and follows no redirect.
+- A collector that is down does not stop the start: the gateway starts and serves.
+- The `Gateway listening on` log line holds `"gateway.tracing":true` when tracing is on, and `false` otherwise.
+
+With tracing on, the gateway reads the W3C `traceparent` header of each proxied request:
+
+- A request with exactly one `traceparent` that is valid by the W3C Trace Context rules is continued: the gateway keeps its trace ID and its `sampled` flag, makes a new span ID of its own, and forwards the client's `tracestate` unchanged.
+- A request without `traceparent`, with more than one, or with one that is not valid, such as one in upper case, one of version `ff` or one with an all-zero ID, starts a new trace with a random trace ID, sampled. The client's `tracestate` is then dropped.
+- The upstream receives exactly one `traceparent: 00-<trace id>-<span id of the gateway>-<flags>`, with the flags `01` when the trace is sampled and `00` otherwise, set after the forwarded headers, so a client cannot remove it with `Connection: traceparent`. Every attempt of one request carries the same `traceparent`. The response to the client gets no `traceparent` of the gateway.
+- Any client may send a `traceparent`, and so choose the trace ID its request is logged under and continue a trace of its own.
+
+With tracing off, `traceparent` and `tracestate` are forwarded like any other header, unchanged. The health routes and the metrics address are never traced.
+
+Each proxied request of a sampled trace makes one span, sent to the collector:
+
+- The span is of kind server and is named `<METHOD> <endpoint path>`, such as `GET /todos`, or `<METHOD>` alone for a request that matched no endpoint. `<METHOD>` is the request method when it is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` and `CONNECT`, and `HTTP` otherwise.
+- It holds three attributes: `http.request.method`, with the method or `_OTHER`; `http.route`, with the `path` of the endpoint as the config writes it, only for a matched request; and `http.response.status_code`, as an integer. Its status is error when the status code is `500` or above, and is left unset otherwise. The resource holds `service.name` `rapig`.
+- A span never holds the request path, a query string, a header value, the client address or the upstream address.
+- One request makes one span, from the moment the gateway received it to the moment the status of its answer is known; the upstream attempts of a retried request make no span of their own. A trace whose caller sent the `sampled` flag `00` is propagated to the upstream but not exported.
+- Spans are sent as OTLP over HTTP in the JSON form, with `POST <endpoint>/v1/traces` and `Content-Type: application/json`. A tracing backend that takes only the binary protobuf form needs an OpenTelemetry Collector in front of it.
+- A finished span waits in a queue of at most 2048 spans. One background task sends them, up to 512 spans per call, when 512 spans wait or 5 seconds after the first one arrived, and gives each call 10 seconds. These values are fixed.
+- A call that fails, because the collector cannot be reached, does not answer in time or answers with a status outside `200` to `299`, a redirect included, drops its spans and is not retried. It writes one `Trace export failed` warning with the number of spans as `gateway.spans_dropped` and either the error, without the URL, as `error` or the status as `gateway.collector_status`. A span finished while the queue is full is dropped at once, and the number of such spans is written as `gateway.spans_dropped` in one `Trace queue is full` warning before the next call.
+- A collector that answers `200` but reports rejected spans in `partialSuccess.rejectedSpans` is reported with one `Trace export was partly rejected` warning, with the number as `gateway.spans_rejected`. Those spans are not sent again.
+- Tracing never delays or fails a request: a span is handed to the queue without waiting, and a request is answered the same whether the collector is up, slow or down.
+- On `SIGTERM` or `SIGINT`, once the drain has ended, the gateway sends every waiting span to the collector before it exits. This ends at the shutdown timeout, counted from the signal, with the `Trace flush did not finish` warning, or at once on a second signal. The exit code is `0` either way. A shutdown timeout of `0` sends nothing, and the span of a request cut by the shutdown timeout is lost.
 
 ## Configuration
 
@@ -307,7 +400,7 @@ Header values with bytes from `0x80` to `0xff`, such as UTF-8 text, are forwarde
 
 The gateway writes its logs as JSON lines, and no line, at any log level and from the gateway or from the libraries it uses, holds:
 
-- the value of a request header, other than `x-request-id`, which is written as `trace_id`; the `401` line names the header that carries the secret as `gateway.auth_header`, never its value;
+- the value of a request header, other than `x-request-id`, which is written as `request_id`; the `401` line names the header that carries the secret as `gateway.auth_header`, never its value;
 - a query string;
 - a secret, nor the content of a variable or of a file a secret comes from;
 - a bearer token, a JWT claim, or a cookie.
@@ -315,6 +408,8 @@ The gateway writes its logs as JSON lines, and no line, at any log level and fro
 The field `gateway.upstream_url` holds the scheme, the host, the port and the path of the URL the gateway called, without user information such as `user:password@` and without the query string: a call to `http://user:pass@users:8000/api/users/1?token=abc` is written as `http://users:8000/api/users/1`. The `Upstream request failed` line writes the error without its URL, such as `error sending request`.
 
 The field `http.path` is written as the client sent it, so a secret must never be put in a path.
+
+Every log line of a request carries `request_id`, which holds the value of `x-request-id`, and `trace_id`. With tracing off, `trace_id` holds the same value as `request_id`. With tracing on, `trace_id` holds the W3C trace ID of the request, 32 lowercase hexadecimal characters, so a log line and a trace can be joined.
 
 ### Upgrade note
 
@@ -333,6 +428,8 @@ A secret can now come from a variable or a file, and the header form of `auth` i
 The gateway now refuses requests it used to forward: a request target above 8192 bytes gets `414`, header fields above 16384 bytes get `431`, a request with both `Content-Length` and `Transfer-Encoding` or with two `Host` headers gets `400`, and a path with an invalid percent escape, with a `\` or `%5c`, or with a dot segment written with `%2f` or `;` gets `400`. A request can now match a longer endpoint than before, because its path is compared in canonical form, so `/api/%61dmin` now reaches the endpoint `/api/admin` and its `auth`. Two endpoint paths that differ only in how they escape a character are now the same path. A secret, key, TLS or config file that is not a regular file no longer loads. An endpoint `path` that is not in canonical form, such as `/a//b` or `/a;b`, no longer loads.
 
 The log field `gateway.upstream_url` no longer holds the query string or the user information of the URL, and the `error` field of the `Upstream request failed` line no longer holds the URL. A log query that read a parameter from them must read it elsewhere.
+
+Every request log line now carries `request_id`, which holds the value of `x-request-id`. A log query for a request ID should read `request_id` from now on: `trace_id` still holds the request ID while tracing is off, but changes to the W3C trace ID once tracing is turned on with `--otlp-endpoint`. With tracing on, a client's `traceparent` is replaced on the way to the upstream by the gateway's own, and its `tracestate` is dropped when its `traceparent` is missing or not valid.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
