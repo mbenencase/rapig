@@ -17,7 +17,7 @@ use std::{
     process::ExitCode,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -45,6 +45,23 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "transfer-encoding",
     "upgrade",
 ];
+
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlight;
+
+impl InFlight {
+    fn start() -> Self {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct AppState {
     config: Config,
@@ -377,7 +394,9 @@ async fn run() -> ExitCode {
             tokio::select! {
                 served = &mut server => served,
                 () = tokio::time::sleep(Duration::from_secs(settings.shutdown_timeout)) => {
-                    tracing::warn!("Shutdown timeout passed");
+                    if IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+                        tracing::warn!("Shutdown timeout passed");
+                    }
                     Ok(())
                 }
                 _ = signals.next() => Ok(()),
@@ -543,6 +562,7 @@ async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, StatusCode> {
+    let in_flight = InFlight::start();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or_default().to_string();
     let method = req.method().clone();
@@ -657,7 +677,7 @@ async fn proxy_handler(
     };
     let global_slot = take_slot(&state.global_limit).map_err(|_| shed("global"))?;
     let endpoint_slot = take_slot(&route.limit).map_err(|_| shed("endpoint"))?;
-    let slots = (global_slot, endpoint_slot);
+    let slots = (global_slot, endpoint_slot, in_flight);
 
     let max_body_bytes = state.config.max_body_bytes;
     let reject_too_large = || {

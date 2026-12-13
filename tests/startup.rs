@@ -4,7 +4,11 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Mutex, MutexGuard, mpsc},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle, sleep},
     time::{Duration, Instant},
 };
@@ -85,8 +89,15 @@ fn request_gateway(
 }
 
 fn free_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let first = std::process::id() % 100 * 100;
+    loop {
+        let offset = (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10000;
+        let port = 20000 + offset as u16;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return listener.local_addr().unwrap().to_string();
+        }
+    }
 }
 
 fn hold_port_3000() -> MutexGuard<'static, ()> {
@@ -762,6 +773,33 @@ fn test_signal_with_nothing_in_flight_exits_at_once() {
     assert!(output.contains("Shutdown signal received"), "{output}");
     assert!(!output.contains(r#""level":"ERROR""#), "{output}");
     assert!(!output.contains("panicked at"), "{output}");
+}
+
+#[test]
+fn test_zero_shutdown_timeout_with_no_request_in_flight_warns_nothing() {
+    let dir = work_dir("drain-zero-idle");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    for _ in 0..5 {
+        let addr = free_addr();
+        let child = serving_gateway(
+            &dir,
+            &["--listen-addr", &addr, "--shutdown-timeout", "0"],
+            &[],
+            &addr,
+        );
+        let mut unfinished = TcpStream::connect(&addr).unwrap();
+        unfinished.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        sleep(Duration::from_millis(50));
+
+        send_signal(&child, "TERM");
+        let (code, _, output) = exit_within(child, Duration::from_secs(5));
+
+        assert_eq!(code, Some(0), "{output}");
+        assert!(output.contains("Shutdown signal received"), "{output}");
+        assert!(!output.contains("Shutdown timeout passed"), "{output}");
+        drop(unfinished);
+    }
 }
 
 #[test]
