@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::{
     Router,
     extract::{Request, State},
-    http::StatusCode,
+    http::{HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -16,7 +16,14 @@ use std::{
     },
     time::Instant,
 };
-use tower_http::trace::TraceLayer;
+use tower::util::MapRequestLayer;
+use tower_http::{
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
+
+static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const MAX_REQUEST_ID_BYTES: usize = 128;
 
 struct AppState {
     config: Config,
@@ -51,7 +58,29 @@ fn app_router(config: Config) -> Router {
     Router::new()
         .layer(TraceLayer::new_for_http())
         .fallback(proxy_handler)
+        .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
+        .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
+        .layer(MapRequestLayer::new(drop_invalid_request_id))
         .with_state(state)
+}
+
+fn is_valid_request_id(value: &HeaderValue) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_REQUEST_ID_BYTES
+        && bytes.iter().all(u8::is_ascii_graphic)
+}
+
+fn drop_invalid_request_id(mut req: Request<Body>) -> Request<Body> {
+    let mut values = req.headers().get_all(&REQUEST_ID).iter();
+    let keep = matches!(
+        (values.next(), values.next()),
+        (Some(value), None) if is_valid_request_id(value)
+    );
+    if !keep {
+        req.headers_mut().remove(&REQUEST_ID);
+    }
+    req
 }
 
 fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
@@ -91,14 +120,12 @@ async fn proxy_handler(
     let query = req.uri().query().unwrap_or_default().to_string();
     let method = req.method().clone();
 
-    // FIX: Convert the extracted trace ID string slice into an owned String.
-    // If it's missing, we provide an owned String "unknown".
     let trace_id = req
         .headers()
-        .get("x-request-id")
+        .get(&REQUEST_ID)
         .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_default()
+        .to_string();
 
     let endpoint = match_endpoint(&state.config.endpoints, &path);
 
@@ -199,7 +226,9 @@ async fn proxy_handler(
     let mut response_builder = axum::http::Response::builder().status(status_code);
     if let Some(headers_mut) = response_builder.headers_mut() {
         for (k, v) in res.headers() {
-            headers_mut.insert(k, v.clone());
+            if k != REQUEST_ID {
+                headers_mut.insert(k, v.clone());
+            }
         }
     }
 
@@ -224,7 +253,257 @@ async fn proxy_handler(
 mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
+    use axum::http::HeaderMap;
+    use std::{net::SocketAddr, sync::Mutex};
     use tower::ServiceExt;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        (buffer, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn is_uuid_v4(value: &str) -> bool {
+        value.len() == 36
+            && value.chars().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == '-',
+                14 => c == '4',
+                19 => matches!(c, '8' | '9' | 'a' | 'b'),
+                _ => matches!(c, '0'..='9' | 'a'..='f'),
+            })
+    }
+
+    async fn spawn_echo_upstream() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(|headers: HeaderMap, body: String| async move {
+            let mut seen = String::new();
+            for (name, value) in &headers {
+                seen.push_str(&format!(
+                    "{name}: {}\n",
+                    String::from_utf8_lossy(value.as_bytes())
+                ));
+            }
+            seen.push_str(&format!("body: {body}\n"));
+            ([("x-request-id", "from-upstream")], seen)
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    fn gateway_to(upstream: SocketAddr) -> Router {
+        let raw_config = format!(
+            r#"{{ "max_body_bytes": 8, "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/up", "port": 80 }},
+                {{ "base": "http://127.0.0.1:1", "path": "/dead", "port": 80 }},
+                {{ "base": "http://{upstream}", "path": "/locked", "port": 80,
+                   "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}
+            ] }}"#
+        );
+        app_router(parse_config_from_str(&raw_config).unwrap())
+    }
+
+    async fn send(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn request_ids(headers: &HeaderMap) -> Vec<String> {
+        headers
+            .get_all("x-request-id")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn get_with_request_id(uri: &str, request_id: &[u8]) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header("x-request-id", HeaderValue::from_bytes(request_id).unwrap())
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_missing_request_id_is_generated() {
+        let app = gateway_to(spawn_echo_upstream().await);
+        let request = Request::builder().uri("/up").body(Body::empty()).unwrap();
+
+        let (status, headers, upstream_saw) = send(app, request).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let ids = request_ids(&headers);
+        assert_eq!(ids.len(), 1);
+        assert!(is_uuid_v4(&ids[0]), "{} is not a UUID v4", ids[0]);
+        assert!(upstream_saw.contains(&format!("x-request-id: {}\n", ids[0])));
+    }
+
+    #[tokio::test]
+    async fn test_valid_request_id_is_kept() {
+        let app = gateway_to(spawn_echo_upstream().await);
+
+        let (status, headers, upstream_saw) =
+            send(app, get_with_request_id("/up", b"abc-123")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(request_ids(&headers), ["abc-123"]);
+        assert!(upstream_saw.contains("x-request-id: abc-123\n"));
+    }
+
+    #[tokio::test]
+    async fn test_invalid_request_id_is_replaced() {
+        let upstream = spawn_echo_upstream().await;
+        let longest_valid = "a".repeat(128);
+
+        let (_, headers, upstream_saw) = send(
+            gateway_to(upstream),
+            get_with_request_id("/up", longest_valid.as_bytes()),
+        )
+        .await;
+        assert_eq!(request_ids(&headers), [longest_valid.as_str()]);
+        assert!(upstream_saw.contains(&format!("x-request-id: {longest_valid}\n")));
+
+        let too_long = "a".repeat(129);
+        let invalid: [&[u8]; 5] = [
+            too_long.as_bytes(),
+            b"",
+            b"abc\xff",
+            b"abc 123",
+            b"abc\t123",
+        ];
+        for value in invalid {
+            let (logs, _guard) = capture_logs();
+
+            let (status, headers, upstream_saw) =
+                send(gateway_to(upstream), get_with_request_id("/up", value)).await;
+
+            assert_eq!(status, StatusCode::OK);
+            let ids = request_ids(&headers);
+            assert_eq!(ids.len(), 1);
+            assert!(is_uuid_v4(&ids[0]), "{value:?} was kept as {}", ids[0]);
+            assert!(upstream_saw.contains(&format!("x-request-id: {}\n", ids[0])));
+            let lines = logs.lines();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains(&format!(r#""trace_id":"{}""#, ids[0])));
+            assert!(!lines[0].contains("unknown"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_two_request_ids_are_replaced_by_one() {
+        let app = gateway_to(spawn_echo_upstream().await);
+        let request = Request::builder()
+            .uri("/up")
+            .header("x-request-id", "first")
+            .header("x-request-id", "second")
+            .body(Body::empty())
+            .unwrap();
+
+        let (_, headers, upstream_saw) = send(app, request).await;
+
+        let ids = request_ids(&headers);
+        assert_eq!(ids.len(), 1);
+        assert!(is_uuid_v4(&ids[0]));
+        assert_eq!(upstream_saw.matches("x-request-id: ").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_gateway_errors_carry_request_id() {
+        let upstream = spawn_echo_upstream().await;
+        let request = |method: &str, uri: &str, body: &'static str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let cases = [
+            (request("GET", "/missing", ""), StatusCode::NOT_FOUND),
+            (request("GET", "/locked", ""), StatusCode::UNAUTHORIZED),
+            (
+                request("POST", "/up", "123456789"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (request("GET", "/dead", ""), StatusCode::BAD_GATEWAY),
+        ];
+
+        for (request, expected) in cases {
+            let (logs, _guard) = capture_logs();
+
+            let (status, headers, _) = send(gateway_to(upstream), request).await;
+
+            assert_eq!(status, expected);
+            let ids = request_ids(&headers);
+            assert_eq!(ids.len(), 1);
+            assert!(is_uuid_v4(&ids[0]));
+            let lines = logs.lines();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains(&format!(r#""trace_id":"{}""#, ids[0])));
+            assert!(lines[0].contains(&format!(r#""http.status_code":{}"#, expected.as_u16())));
+            assert!(!lines[0].contains("unknown"));
+        }
+
+        let (logs, _guard) = capture_logs();
+        let (status, headers, _) = send(
+            gateway_to(upstream),
+            get_with_request_id("/missing", b"abc-123"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(request_ids(&headers), ["abc-123"]);
+        assert!(logs.lines()[0].contains(r#""trace_id":"abc-123""#));
+    }
+
+    #[tokio::test]
+    async fn test_upstream_request_id_is_not_returned() {
+        let upstream = spawn_echo_upstream().await;
+
+        let (status, headers, _) =
+            send(gateway_to(upstream), get_with_request_id("/up", b"abc-123")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(request_ids(&headers), ["abc-123"]);
+
+        let request = Request::builder().uri("/up").body(Body::empty()).unwrap();
+        let (_, headers, upstream_saw) = send(gateway_to(upstream), request).await;
+        let ids = request_ids(&headers);
+        assert_eq!(ids.len(), 1);
+        assert_ne!(ids[0], "from-upstream");
+        assert!(upstream_saw.contains(&format!("x-request-id: {}\n", ids[0])));
+    }
 
     #[test]
     fn test_upstream_url_applies_strip_prefix() {
