@@ -58,6 +58,8 @@ On `SIGTERM` or `SIGINT` the gateway writes the `Shutdown signal received` log l
 
 When requests are still in flight once the shutdown timeout has passed since the signal, the gateway writes the `Shutdown timeout passed` warning and exits with code `0` without waiting for them. A second `SIGTERM` or `SIGINT` during the drain makes the gateway exit with code `0` at once.
 
+With tracing on, the gateway then sends the spans that wait for the collector, until the shutdown timeout has passed since the signal or a second signal arrives, and writes the `Trace flush did not finish` warning when the timeout ends it. The exit code is `0` either way. A shutdown timeout of `0` therefore sends no span, and the span of a request cut by the shutdown timeout is lost. See [Tracing](#tracing).
+
 The health probes are refused while the gateway drains, because the listener is already closed. Set the shutdown timeout below the grace period of your orchestrator, so the gateway ends the drain itself before it is killed.
 
 ### Health probes
@@ -158,6 +160,7 @@ Each proxied request of a sampled trace makes one span, sent to the collector:
 - A call that fails, because the collector cannot be reached, does not answer in time or answers with a status outside `200` to `299`, a redirect included, drops its spans and is not retried. It writes one `Trace export failed` warning with the number of spans as `gateway.spans_dropped` and either the error, without the URL, as `error` or the status as `gateway.collector_status`. A span finished while the queue is full is dropped at once, and the number of such spans is written as `gateway.spans_dropped` in one `Trace queue is full` warning before the next call.
 - A collector that answers `200` but reports rejected spans in `partialSuccess.rejectedSpans` is reported with one `Trace export was partly rejected` warning, with the number as `gateway.spans_rejected`. Those spans are not sent again.
 - Tracing never delays or fails a request: a span is handed to the queue without waiting, and a request is answered the same whether the collector is up, slow or down.
+- On `SIGTERM` or `SIGINT`, once the drain has ended, the gateway sends every waiting span to the collector before it exits. This ends at the shutdown timeout, counted from the signal, with the `Trace flush did not finish` warning, or at once on a second signal. The exit code is `0` either way. A shutdown timeout of `0` sends nothing, and the span of a request cut by the shutdown timeout is lost.
 
 ## Configuration
 

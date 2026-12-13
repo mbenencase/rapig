@@ -1318,6 +1318,7 @@ mod tests {
             "traceparent",
             "/v1/traces",
             "Trace export failed",
+            "Trace flush did not finish",
         ] {
             assert!(readme.contains(part), "{part} is missing in the README");
         }

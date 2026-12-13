@@ -5,7 +5,8 @@ fn observed(raw_config: &str) -> (Router, Router) {
 }
 
 fn exporting(raw_config: &str, collector: &str, limits: export::Limits) -> (Router, Router) {
-    let exporter = export::Exporter::start(otlp_traces_url(collector).unwrap(), limits).unwrap();
+    let (exporter, _) =
+        export::Exporter::start(otlp_traces_url(collector).unwrap(), limits).unwrap();
     gateway_routers(parse_config_from_str(raw_config).unwrap(), Some(exporter)).unwrap()
 }
 

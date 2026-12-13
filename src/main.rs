@@ -845,10 +845,10 @@ async fn run() -> ExitCode {
         }
     };
 
-    let exporter = match &settings.otlp_endpoint {
+    let export = match &settings.otlp_endpoint {
         None => None,
         Some(url) => match export::Exporter::start(url.clone(), export::LIMITS) {
-            Ok(exporter) => Some(exporter),
+            Ok(export) => Some(export),
             Err(e) => {
                 tracing::error!("error" = %e, "Failed to start the trace exporter");
                 return ExitCode::FAILURE;
@@ -856,6 +856,7 @@ async fn run() -> ExitCode {
         },
     };
 
+    let exporter = export.as_ref().map(|(exporter, _)| exporter.clone());
     let (app, metrics_app) = match gateway_routers(config, exporter) {
         Ok(routers) => routers,
         Err(e) => {
@@ -951,17 +952,30 @@ async fn run() -> ExitCode {
             if let Some(metrics_server) = &metrics_server {
                 metrics_server.abort();
             }
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_secs(settings.shutdown_timeout);
             let _ = drain.send(());
-            tokio::select! {
-                served = &mut server => served,
-                () = tokio::time::sleep(Duration::from_secs(settings.shutdown_timeout)) => {
+            let (served, interrupted) = tokio::select! {
+                served = &mut server => (served, false),
+                () = tokio::time::sleep_until(deadline) => {
                     if IN_FLIGHT.load(Ordering::SeqCst) > 0 {
                         tracing::warn!("Shutdown timeout passed");
                     }
-                    Ok(())
+                    (Ok(()), false)
                 }
-                _ = signals.next() => Ok(()),
+                _ = signals.next() => (Ok(()), true),
+            };
+            if let Some((exporter, task)) = export.filter(|_| !interrupted) {
+                exporter.flush();
+                tokio::select! {
+                    _ = task => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        tracing::warn!("Trace flush did not finish");
+                    }
+                    _ = signals.next() => {}
+                }
             }
+            served
         }
     };
 

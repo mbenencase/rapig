@@ -9,7 +9,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        mpsc::{self, error::TrySendError},
+        watch,
+    },
+    task::JoinHandle,
     time::Instant,
 };
 
@@ -129,10 +133,11 @@ fn export_body(spans: &[Span]) -> Value {
 pub struct Exporter {
     queue: mpsc::Sender<Span>,
     dropped: Arc<AtomicU64>,
+    flush: Arc<watch::Sender<bool>>,
 }
 
 impl Exporter {
-    pub fn start(url: String, limits: Limits) -> Result<Self, String> {
+    pub fn start(url: String, limits: Limits) -> Result<(Self, JoinHandle<()>), String> {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -141,8 +146,25 @@ impl Exporter {
             .map_err(|e| format!("trace exporter client: {e}"))?;
         let (queue, waiting) = mpsc::channel(limits.queue);
         let dropped = Arc::new(AtomicU64::new(0));
-        tokio::spawn(export_loop(client, url, limits, waiting, dropped.clone()));
-        Ok(Self { queue, dropped })
+        let (flush, flushing) = watch::channel(false);
+        let task = tokio::spawn(export_loop(
+            client,
+            url,
+            limits,
+            waiting,
+            dropped.clone(),
+            flushing,
+        ));
+        let exporter = Self {
+            queue,
+            dropped,
+            flush: Arc::new(flush),
+        };
+        Ok((exporter, task))
+    }
+
+    pub fn flush(&self) {
+        self.flush.send_replace(true);
     }
 
     pub fn finish(&self, span: Span) {
@@ -158,17 +180,40 @@ async fn export_loop(
     limits: Limits,
     mut waiting: mpsc::Receiver<Span>,
     dropped: Arc<AtomicU64>,
+    mut flush: watch::Receiver<bool>,
 ) {
-    while let Some(first) = waiting.recv().await {
-        let mut batch = vec![first];
-        let deadline = Instant::now() + limits.interval;
-        while batch.len() < limits.batch {
+    let mut flushing = false;
+    loop {
+        let mut batch = Vec::new();
+        if !flushing {
             tokio::select! {
                 span = waiting.recv() => match span {
                     Some(span) => batch.push(span),
-                    None => break,
+                    None => flushing = true,
                 },
-                () = tokio::time::sleep_until(deadline) => break,
+                _ = flush.changed() => flushing = true,
+            }
+            let deadline = Instant::now() + limits.interval;
+            while !flushing && batch.len() < limits.batch {
+                tokio::select! {
+                    span = waiting.recv() => match span {
+                        Some(span) => batch.push(span),
+                        None => flushing = true,
+                    },
+                    () = tokio::time::sleep_until(deadline) => break,
+                    _ = flush.changed() => flushing = true,
+                }
+            }
+        }
+        if flushing {
+            while batch.len() < limits.batch {
+                match waiting.try_recv() {
+                    Ok(span) => batch.push(span),
+                    Err(_) => break,
+                }
+            }
+            if batch.is_empty() {
+                break;
             }
         }
         report_dropped(&dropped);

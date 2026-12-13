@@ -2339,12 +2339,199 @@ fn test_spans_bypass_the_proxy_variables() {
 
     let response = get(&addr, "/up", &[]);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(5));
+    assert_eq!(code, Some(0), "{output}");
     let (head, body) = collector
         .bodies
-        .recv_timeout(Duration::from_secs(10))
+        .try_recv()
         .expect("the collector received no span");
     assert!(head.starts_with("POST /v1/traces "), "{head}");
     assert!(body.contains(r#""name":"GET /up""#), "{body}");
     assert!(proxy.connections.try_recv().is_err());
-    drop(child);
+}
+
+fn traced_gateway(dir: &Path, collector: &str, timeout: &str) -> (Gateway, String) {
+    let addr = free_addr();
+    let child = serving_gateway(
+        dir,
+        &[
+            "--listen-addr",
+            &addr,
+            "--otlp-endpoint",
+            collector,
+            "--shutdown-timeout",
+            timeout,
+        ],
+        &[],
+        &addr,
+    );
+    (child, addr)
+}
+
+#[test]
+fn test_waiting_spans_are_sent_before_the_exit() {
+    let dir = work_dir("flush-spans");
+    let (echo, _seen) = echo_upstream();
+    up_config(&dir, &echo);
+    let collector = collector(COLLECTOR_OK);
+    let otlp = format!("http://{}", collector.addr);
+
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &otlp],
+        &[],
+        &addr,
+    );
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(5), "{output}");
+    let (_, body) = collector
+        .bodies
+        .try_recv()
+        .expect("no span before the exit");
+    assert!(body.contains(r#""name":"GET /up""#), "{body}");
+    assert!(!output.contains("Trace flush did not finish"), "{output}");
+
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    config_to(&dir, &slow);
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &otlp],
+        &[],
+        &addr,
+    );
+    let client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let response = client.join().unwrap();
+    let (code, _, output) = exit_within(child, Duration::from_secs(10));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+    assert!(response.ends_with("slow ok"), "{response}");
+    assert_eq!(code, Some(0), "{output}");
+    let (_, body) = collector
+        .bodies
+        .try_recv()
+        .expect("no span of the request in flight");
+    assert!(body.contains(r#""name":"GET /up""#), "{body}");
+}
+
+#[test]
+fn test_the_flush_ends_at_the_shutdown_timeout_or_a_second_signal() {
+    let dir = work_dir("flush-limits");
+    let (upstream, _seen) = echo_upstream();
+    up_config(&dir, &upstream);
+    let silent = collector("");
+    let otlp = format!("http://{}", silent.addr);
+
+    let (child, addr) = traced_gateway(&dir, &otlp, "2");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    let flushed = exited - signalled;
+    assert!(flushed >= Duration::from_secs(1), "{flushed:?} {output}");
+    assert!(flushed < Duration::from_secs(4), "{flushed:?} {output}");
+    let warned: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("Trace flush did not finish"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{output}");
+    assert!(warned[0].contains(r#""level":"WARN""#), "{output}");
+    assert!(silent.bodies.try_recv().is_ok(), "the flush sent nothing");
+
+    let (child, addr) = traced_gateway(&dir, &otlp, "0");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(1), "{output}");
+
+    let (child, addr) = traced_gateway(&dir, &otlp, "20");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    sleep(Duration::from_millis(500));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+
+    let closed = format!("http://{}", free_addr());
+    let (child, addr) = traced_gateway(&dir, &closed, "25");
+    assert!(get(&addr, "/up", &[]).starts_with("HTTP/1.1 200"));
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+    assert!(output.contains("Trace export failed"), "{output}");
+}
+
+#[test]
+fn test_traced_logs_spans_and_metrics_hold_no_marker() {
+    let dir = work_dir("marker-traced");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    marker_config(&dir, &upstream);
+    let collector = collector(COLLECTOR_OK);
+    let otlp = format!("http://{}", collector.addr);
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let child = serving_gateway(
+        &dir,
+        &[
+            "--listen-addr",
+            &addr,
+            "--log-level",
+            "trace",
+            "--otlp-endpoint",
+            &otlp,
+            "--metrics-addr",
+            &metrics_addr,
+        ],
+        &[
+            ("RAPIG_MARKER_KEY", MARKERS[0]),
+            ("RAPIG_MARKER_JWT", JWT_MARKER_KEY),
+        ],
+        &addr,
+    );
+
+    let traceparent = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    for (index, (path, headers, status)) in marker_requests().into_iter().enumerate() {
+        let mut lines: Vec<String> = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect();
+        lines.push(traceparent.to_string());
+        lines.push(format!("tracestate: {}=1", MARKERS[index % MARKERS.len()]));
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let response = get(&addr, &path, &lines);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+    let metrics = get(&metrics_addr, "/metrics", &[]);
+    assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+
+    let bodies: Vec<String> = collector.bodies.try_iter().map(|(_, body)| body).collect();
+    assert!(
+        bodies.iter().any(|body| body.contains(r#""spanId""#)),
+        "the collector received no span"
+    );
+    assert_no_marker(&output);
+    assert_no_marker(&metrics);
+    for body in &bodies {
+        assert_no_marker(body);
+    }
+    assert!(output.contains(r#""level":"TRACE""#), "{output}");
 }
