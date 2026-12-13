@@ -413,6 +413,8 @@ An endpoint with `retries` makes another attempt for a request that is safe to r
 
 `retries` works best together with `circuit_breaker`: every failed attempt counts for the breaker of its target, and the breaker takes a dead target out of the rotation, so later requests need no retry at all.
 
+A request can meet an upstream connection at the moment the upstream closes it. The gateway keeps an idle upstream connection for 90 seconds, so an upstream whose keep-alive time is shorter than that closes idle connections the gateway may still pick. A request written to such a connection gets `502` when the endpoint has no `retries`, and always when the request has a body or a method that is not retried. What an operator can do today: set `retries` on the endpoint, which sends an idempotent request without a body again on a new connection, to the same target when it is the only one; and set the upstream's keep-alive time above 90 seconds for the requests that are never retried.
+
 ### Timeouts
 
 A timeout that passes before the upstream sends its response headers gets the client `504` with an empty body. A `total_ms` that passes after the headers were sent closes the client connection in the middle of the body, because the status is already on its way. An HTTP/1.1 client, or any client of a response with `Content-Length`, sees that the body is incomplete. An HTTP/1.0 client of a response without `Content-Length` cannot tell the cut body from a complete one, so a proxy in front of the gateway must speak HTTP/1.1 to it (for nginx, `proxy_http_version 1.1`).

@@ -1397,6 +1397,7 @@ mod tests {
             ("trace.rs", include_str!("trace.rs")),
             ("export.rs", include_str!("export.rs")),
             ("reload.rs", include_str!("reload.rs")),
+            ("tests/failures.rs", include_str!("tests/failures.rs")),
             (
                 "tests/observability.rs",
                 include_str!("tests/observability.rs"),

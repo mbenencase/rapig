@@ -3995,3 +3995,117 @@ fn test_a_refused_target_is_retried_and_counted_through_the_binary() {
     );
     stop(child);
 }
+
+fn storm_upstream() -> (String, tokio::runtime::Runtime) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    runtime.spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&seen).into_owned();
+                if head.starts_with("GET /s/reset ") {
+                    let _ = stream.set_zero_linger();
+                } else if head.starts_with("GET /s/cut ") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf")
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = stream.set_zero_linger();
+                } else if head.contains("/silent ") {
+                    while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+    (addr, runtime)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_storm_of_failures_leaks_no_descriptor_through_the_binary() {
+    let dir = work_dir("storm");
+    let (upstream, _runtime) = storm_upstream();
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/s" }},
+                {{ "base": "http://{upstream}", "path": "/n", "timeouts": {{ "response_ms": 100 }} }},
+                {{ "base": "http://{upstream}", "path": "/g", "timeouts": {{ "response_ms": 10000 }} }},
+                {{ "base": "http://127.0.0.1:1", "path": "/r" }}
+            ] }}"#
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    assert_answers(&addr, "/s/ok", &[], 200);
+    sleep(Duration::from_millis(200));
+    let before = fd_count(&child);
+
+    let paths = [
+        "/s/reset",
+        "/s/cut",
+        "/n/silent",
+        "/r",
+        "/s/ok",
+        "/g/silent",
+    ];
+    let expected = [Some(502), Some(200), Some(504), Some(502), Some(200), None];
+    for batch in 0..4 {
+        let clients: Vec<_> = (0..25)
+            .map(|index| {
+                let slot = (batch * 25 + index) % paths.len();
+                let (path, expected, addr) = (paths[slot], expected[slot], addr.clone());
+                thread::spawn(move || match expected {
+                    Some(status) => {
+                        let response = get(&addr, path, &[]);
+                        assert!(
+                            response.starts_with(&format!("HTTP/1.1 {status}")),
+                            "{path}: {response}"
+                        );
+                    }
+                    None => {
+                        let mut stream = TcpStream::connect(&addr).unwrap();
+                        stream
+                            .write_all(
+                                format!("GET {path} HTTP/1.1\r\nHost: gateway\r\n\r\n").as_bytes(),
+                            )
+                            .unwrap();
+                        sleep(Duration::from_millis(50));
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
+    }
+    sleep(Duration::from_secs(2));
+    let after = fd_count(&child);
+    assert!(after <= before + 1, "{after} > {before} + 1");
+    assert_answers(&addr, "/healthz", &[], 200);
+    stop(child);
+}

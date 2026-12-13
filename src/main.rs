@@ -303,6 +303,7 @@ enum AttemptError {
     TooLarge,
     TrialTaken,
     Failed(reqwest::Error),
+    ClientGone(reqwest::Error),
 }
 
 impl AttemptError {
@@ -312,7 +313,7 @@ impl AttemptError {
             Self::Timeout(_) => Some("timeout"),
             Self::Failed(e) if e.is_connect() => Some("connect"),
             Self::Failed(_) => Some("failed"),
-            Self::TooLarge | Self::TrialTaken => None,
+            Self::TooLarge | Self::TrialTaken | Self::ClientGone(_) => None,
         }
     }
 }
@@ -1048,6 +1049,7 @@ fn upstream_client(connect_ms: u64) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(connect_ms))
         .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 fn with_request_id(router: Router) -> Router {
@@ -1713,7 +1715,8 @@ async fn endpoint_handler(
     let length_trial = trial.clone();
 
     let too_large = Arc::new(AtomicBool::new(false));
-    let too_large_flag = too_large.clone();
+    let client_gone = Arc::new(AtomicBool::new(false));
+    let (too_large_flag, client_gone_flag) = (too_large.clone(), client_gone.clone());
     let body_read = Arc::new(AtomicBool::new(arrived_empty));
     let (body_read_flag, length_read_flag) = (body_read.clone(), body_read.clone());
     let mut bytes_read = 0;
@@ -1721,6 +1724,8 @@ async fn endpoint_handler(
         .map_err(move |e| {
             if e.is::<LengthLimitError>() {
                 too_large_flag.store(true, Ordering::Relaxed);
+            } else {
+                client_gone_flag.store(true, Ordering::Relaxed);
             }
             e
         })
@@ -1810,6 +1815,9 @@ async fn endpoint_handler(
             Ok(Err(_)) if too_large.load(Ordering::Relaxed) => {
                 (Outcome::Nothing, AttemptError::TooLarge)
             }
+            Ok(Err(e)) if client_gone.load(Ordering::Relaxed) => {
+                (Outcome::Nothing, AttemptError::ClientGone(e))
+            }
             Ok(Err(e)) if e.is_timeout() && e.is_connect() => {
                 (Outcome::Failure, AttemptError::Timeout("connect"))
             }
@@ -1863,7 +1871,7 @@ async fn endpoint_handler(
             AttemptError::Timeout(cause) => timed_out(cause, &downstream_url),
             AttemptError::TooLarge => reject_too_large(),
             AttemptError::TrialTaken => no_target(),
-            AttemptError::Failed(e) => {
+            AttemptError::Failed(e) | AttemptError::ClientGone(e) => {
                 tracing::error!(
                         "trace_id" = %ids.trace,
                 "request_id" = %ids.request,
@@ -1907,15 +1915,30 @@ async fn endpoint_handler(
     );
 
     let body_ids = ids.clone();
+    let mut counted = false;
     let body = upstream_body.map_err(move |e| {
-        let _slots = &slots;
-        if e.is_timeout() {
-            tracing::error!(
-                "trace_id" = %body_ids.trace,
-                "request_id" = %body_ids.request,
-                "gateway.timeout" = "total",
-                "Upstream response body was cut by the total timeout"
-            );
+        let e = e.without_url();
+        if !counted {
+            counted = true;
+            if e.is_timeout() {
+                tracing::error!(
+                    "trace_id" = %body_ids.trace,
+                    "request_id" = %body_ids.request,
+                    "gateway.timeout" = "total",
+                    "Upstream response body was cut by the total timeout"
+                );
+            } else {
+                tracing::error!(
+                    "trace_id" = %body_ids.trace,
+                    "request_id" = %body_ids.request,
+                    "error" = %e,
+                    "Upstream response body ended early"
+                );
+            }
+            let (_, _, _, body_state) = &slots;
+            body_state
+                .metrics
+                .upstream_error(&body_state.config.endpoints[index].path, "body");
         }
         e
     });
@@ -1929,6 +1952,7 @@ async fn endpoint_handler(
 
 #[cfg(test)]
 mod tests {
+    mod failures;
     mod observability;
     mod reload;
 
@@ -5101,6 +5125,17 @@ mod tests {
         }
         assert_eq!(include_str!("main.rs").matches(builder).count(), 1);
         assert!(!include_str!("parser.rs").contains(builder));
+        let source = include_str!("main.rs");
+        let start = source.find("fn upstream_client(").unwrap();
+        let function = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(
+            function.contains(".retry(reqwest::retry::never())"),
+            "{function}"
+        );
+        assert!(
+            function.contains(".redirect(reqwest::redirect::Policy::none())"),
+            "{function}"
+        );
     }
 
     async fn wait_for(what: &str, done: impl Fn() -> bool) {
