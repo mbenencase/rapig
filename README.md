@@ -60,9 +60,17 @@ The config file is a JSON document. This example uses every field:
     "max_concurrent_requests": 1000,
     "endpoints": [
         {
-            "base": "https://jsonplaceholder.typicode.com",
+            "targets": ["http://todos-1:8000", "http://todos-2:8000"],
             "path": "/todos",
-            "methods": ["GET", "HEAD"]
+            "methods": ["GET", "HEAD"],
+            "circuit_breaker": {
+                "failures": 5,
+                "open_ms": 30000
+            },
+            "retries": {
+                "per_request": 2,
+                "budget_percent": 20
+            }
         },
         {
             "base": "https://jsonplaceholder.typicode.com/users",
@@ -99,14 +107,15 @@ Endpoint fields:
 
 | Field | Type | Required | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `base` | string | yes | none | The upstream URL the request is forwarded to. It must be an absolute `http` or `https` URL with a host and without a query string or a fragment. The request path is appended to it. |
+| `base` | string | yes, unless `targets` is present | none | The upstream URL the request is forwarded to. It must be an absolute `http` or `https` URL with a host and without a query string or a fragment. The request path is appended to it. `base` is the short form of `targets` with one URL. |
+| `targets` | list of strings | yes, unless `base` is present | none | Several upstream URLs that serve the same requests, such as copies of one service. Each one follows the rules of `base`, the list cannot be empty and no string may appear twice. The gateway sends each request to one of them, in turn: see [Targets](#targets). An endpoint holds exactly one of `base` and `targets`. |
 | `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, two endpoints cannot hold the same `path`, and it cannot be `/healthz` or `/readyz`, which the gateway keeps for itself. |
-| `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base`. |
+| `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base` or to the target. |
 | `methods` | list of strings | no | every method is forwarded | The HTTP methods this endpoint accepts. Each value is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` or `CONNECT` in upper case, the list cannot be empty and no value may appear twice. A request with any other method gets `405` with an `Allow` header and does not reach the upstream. The method is checked before `auth`. |
 | `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. |
 | `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. |
 | `auth.expected_value` | string | yes, inside `auth` | none | The value the header must hold. |
-| `timeouts` | object | no | every field at its default | How long the gateway waits on the upstream. Each timeout is counted from the start of the upstream call, and a field left out takes its default. |
+| `timeouts` | object | no | every field at its default | How long the gateway waits on the upstream. Each timeout is counted from the start of the upstream call, and a field left out takes its default. With `retries`, `connect_ms` and `response_ms` apply to each attempt and `total_ms` to all attempts of a request together. |
 | `timeouts.connect_ms` | integer, at least `1` | no | `5000` | Milliseconds to open the connection to the upstream. |
 | `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
 | `timeouts.total_ms` | integer, at least `1` | no | `60000` | Milliseconds until the last byte of the upstream response body. |
@@ -114,8 +123,52 @@ Endpoint fields:
 | `rate_limit` | object | no | no rate limit | Limits how often one client may call this endpoint. A client over the limit gets `429` with `Retry-After`. |
 | `rate_limit.requests` | integer from `1` to `1000000` | yes, inside `rate_limit` | none | The number of requests a client may make in `per_seconds` seconds, and the largest burst it may send at once. |
 | `rate_limit.per_seconds` | integer from `1` to `86400` | yes, inside `rate_limit` | none | The number of seconds in which a client's allowance of `requests` refills. |
+| `circuit_breaker` | object | no | no circuit breaker | Stops sending requests to a target that fails several times in a row, and tries it again later: see [Circuit breaker](#circuit-breaker). Without it, no target is ever left out. |
+| `circuit_breaker.failures` | integer from `1` to `1000` | yes, inside `circuit_breaker` | none | The number of attempts in a row on one target that must count as a failure to open it. |
+| `circuit_breaker.open_ms` | integer from `1` to `86400000` | yes, inside `circuit_breaker` | none | Milliseconds an open target gets no request before one request may try it again. |
+| `retries` | object | no | no retry | Makes another attempt for a request that is safe to repeat when an attempt ends without a response: see [Retries](#retries). Without it, every request makes exactly one upstream call. |
+| `retries.per_request` | integer from `1` to `10` | yes, inside `retries` | none | The most retries one request may make. |
+| `retries.budget_percent` | integer from `1` to `100` | yes, inside `retries` | none | How fast the endpoint's retry budget refills: each request adds this many hundredths of a retry. |
 
-The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a `path` of `/healthz` or `/readyz`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests` or `rate_limit` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+The config is checked at startup. An unknown field, an endpoint without exactly one of `base` and `targets`, a `base` or a target that is not a usable URL, an empty `targets` list or one that holds a URL twice, a `path` without a leading `/`, a duplicate `path`, a `path` of `/healthz` or `/readyz`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests`, `rate_limit`, `circuit_breaker` or `retries` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base`, of a target or of `auth.expected_value`: a target is named by its position, such as `endpoints[0].targets[1]`.
+
+### Targets
+
+An endpoint with `targets` spreads its requests over them in turn, round robin. Each endpoint remembers the target it used last, and the next request goes to the target after it in the order of the list, wrapping around to the first. The first request goes to the first target. Each endpoint keeps its own turn, also when two endpoints list the same URLs. The targets of an endpoint share its `timeouts`, and the URL of each request is built from its target as it is from `base`, so the log field `gateway.upstream_url` names the target that was called.
+
+### Circuit breaker
+
+An endpoint with `circuit_breaker` keeps one state for each of its targets: closed, open or half-open. This state is the passive health check of the target: the gateway learns it from the outcome of real client requests and sends no request of its own.
+
+Each attempt on a target counts as a failure, as a success or as nothing:
+
+- A failure: the connection to the target was refused or not opened within `connect_ms`, or the attempt ended without response headers after the gateway had read the whole request body from the client, or the request had none. `response_ms` or `total_ms` passing before the headers is a failure too, except that a retry cut short by `total_ms` counts as nothing.
+- A success: response headers arrived, whatever the status. A status the upstream sends, such as `404`, `500` or `503`, never counts as a failure, and the response is relayed to the client.
+- Nothing: every other end, such as a client that does not finish its upload, a body over `max_body_bytes` or a client that goes away. What a client does on its own connection never opens a target for the other clients.
+
+When `failures` attempts in a row on one target count as a failure, the target opens: the gateway writes the `Circuit breaker opened` warning, with `gateway.endpoint` holding the endpoint's `path` and `gateway.target` holding the position of the target in `targets`, `0` for `base`, and sends the target no request for `open_ms` milliseconds. The other targets of the endpoint take its turns. A success sets the count of failures in a row back to `0`.
+
+Once `open_ms` has passed, the next request whose turn falls on the target is its trial. The trial is a real client request, and every other request keeps away from the target until the trial ends. A request with a body becomes the trial only once the gateway has read its whole body: until then it is sent to the target but holds nothing, so a client that never finishes its upload cannot keep the target out, and another request may take the trial meanwhile. A request whose body ends after another request took the trial gets `503` and its upload to the target is cut, so at most one complete request at a time tests a target that may still be down. A trial that counts as a success closes the target and writes the `Circuit breaker closed` log line. A trial that counts as a failure opens the target for another `open_ms` and writes `Circuit breaker opened` again. A trial that counts as nothing, or whose client goes away, lets the next request be the trial.
+
+When no target of the endpoint admits a request, the request gets `503` with an empty body and no `Retry-After`, no upstream is called, and the log line holds `"gateway.breaker":"open"`. This check runs after the body size check, so the path, method, rate limit, `auth`, concurrency and body size checks still give their own answers first.
+
+Requests to a route of the upstream that is slower than `response_ms` count as failures, so `failures` such requests in a row open the target for every client of the endpoint, also for the requests to its fast routes. Choose `failures` and `response_ms` with the slowest route of the upstream in mind.
+
+The state is kept per endpoint: two endpoints that name the same URL each keep their own. It lives in memory only, so a restart closes every target. `/healthz` and `/readyz` do not reflect it: they answer `200` while targets are open, so an orchestrator does not take every gateway replica out of service because one upstream is down.
+
+### Retries
+
+An endpoint with `retries` makes another attempt for a request that is safe to repeat, when an attempt ended without a response.
+
+- Which requests: only a request whose method is `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT` or `DELETE` and whose body is empty when it arrives, that is a request without a body or with `Content-Length: 0`. A request with a body, a chunked one included, is never retried, because the gateway streams the body to the upstream and keeps no copy of it. Every other request gets exactly one attempt.
+- Which attempts: only an attempt that ended without response headers, such as a refused or closed connection, or `connect_ms` or `response_ms` passing. Once response headers arrive, the response is relayed whatever its status, so a `500` or a `503` from the upstream is never retried, and neither is a response whose body fails later.
+- Where: the next target in the rotation that this request has not tried yet, when one admits a request, and otherwise a target it already tried. When no target admits a request, no retry is made and the client gets the answer of the last attempt.
+- How many: at most `per_request` retries for one request, and each retry takes one retry from the budget below. Each retry writes the `Retrying upstream call` warning, with `gateway.attempt` holding the number of the attempt that failed, counted from `1`, and `gateway.upstream_url` holding the URL of that attempt.
+- How long: all attempts of one request share one `total_ms`, counted from the start of the first attempt to the last byte of the response body, while `connect_ms` and `response_ms` apply to each attempt anew. When `total_ms` has passed, no attempt starts and the request gets `504`.
+- The budget: each endpoint with `retries` keeps one retry budget. It holds at most `10` retries and starts with `10`. Each request that reaches target selection adds `budget_percent` hundredths of a retry, and each retry takes one. When the budget holds less than one retry, no retry is made. An endpoint whose upstream keeps failing therefore sends at most about `budget_percent` percent more calls than it gets requests, once the first `10` retries are spent.
+- Limits: a retried request takes one rate limit token and one concurrency slot, as a request with one attempt does, and every attempt carries the same request headers, `x-request-id` included. The request writes one final log line, for its last attempt.
+
+`retries` works best together with `circuit_breaker`: every failed attempt counts for the breaker of its target, and the breaker takes a dead target out of the rotation, so later requests need no retry at all.
 
 ### Timeouts
 
@@ -143,6 +196,10 @@ Every endpoint now has a timeout. An endpoint that names no `timeouts` waits `50
 
 The gateway now answers `/healthz` and `/readyz` itself. An upstream route at `/healthz` or `/readyz` behind an endpoint such as `/` is no longer reachable through the gateway, and a config with an endpoint whose `path` is exactly `/healthz` or `/readyz` no longer loads.
 
+A config that uses none of `targets`, `circuit_breaker` and `retries` behaves as before: every endpoint calls its `base` once per request, and no target is ever left out. On an endpoint with `circuit_breaker`, a `503` can now also come from the circuit breaker, when every target of the endpoint is open, beside a full concurrency limit. The log line tells the two apart: `gateway.breaker` for the circuit breaker, `gateway.limit` for a concurrency limit.
+
+An endpoint may now name several upstream URLs with `targets` instead of `base`. An endpoint that holds neither is now reported as ``endpoints[<index>] must hold exactly one of `base` and `targets` `` instead of ``missing field `base` ``, and an endpoint that holds both no longer loads.
+
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
 ## Gateway answers
@@ -158,8 +215,9 @@ The gateway checks each proxied request in this order, and the first check that 
 | 5 | auth | `401` | The endpoint has `auth` and the request lacks the header or holds a wrong value. |
 | 6 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
 | 7 | body size | `413` | The request body is larger than `max_body_bytes`. |
-| 8 | upstream | `502` | The upstream call failed for a reason other than a timeout, such as a refused connection. |
-| 8 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
+| 8 | target selection | `503` | The endpoint has `circuit_breaker` and every one of its targets is open. No upstream is called. |
+| 9 | upstream | `502` | The last upstream attempt failed for a reason other than a timeout, such as a refused connection. |
+| 9 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
 
 A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
 

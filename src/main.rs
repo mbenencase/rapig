@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::Response,
     routing::get,
 };
@@ -34,6 +34,16 @@ const DEFAULT_SHUTDOWN_TIMEOUT: &str = "25";
 const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 3600;
 const MAX_TRACKED_CLIENTS: usize = 100_000;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
+const RETRY_BUDGET_HUNDREDTHS: u64 = 1000;
+const RETRY_HUNDREDTHS: u64 = 100;
+const RETRYABLE_METHODS: [Method; 6] = [
+    Method::GET,
+    Method::HEAD,
+    Method::OPTIONS,
+    Method::TRACE,
+    Method::PUT,
+    Method::DELETE,
+];
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -73,6 +83,273 @@ struct Route {
     client: reqwest::Client,
     limit: Option<Arc<Semaphore>>,
     limiter: Option<RateLimiter>,
+    targets: TargetSet,
+    budget: Option<RetryBudget>,
+}
+
+struct RetryBudget {
+    percent: u64,
+    hundredths: Mutex<u64>,
+}
+
+impl RetryBudget {
+    fn new(percent: u64) -> Self {
+        Self {
+            percent,
+            hundredths: Mutex::new(RETRY_BUDGET_HUNDREDTHS),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.hundredths.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn deposit(&self) {
+        let mut hundredths = self.lock();
+        *hundredths = (*hundredths + self.percent).min(RETRY_BUDGET_HUNDREDTHS);
+    }
+
+    fn refund(&self) {
+        let mut hundredths = self.lock();
+        *hundredths = (*hundredths + RETRY_HUNDREDTHS).min(RETRY_BUDGET_HUNDREDTHS);
+    }
+
+    fn withdraw(&self) -> bool {
+        let mut hundredths = self.lock();
+        let granted = *hundredths >= RETRY_HUNDREDTHS;
+        if granted {
+            *hundredths -= RETRY_HUNDREDTHS;
+        }
+        granted
+    }
+}
+
+enum AttemptError {
+    Timeout(&'static str),
+    TooLarge,
+    TrialTaken,
+    Failed(reqwest::Error),
+}
+
+struct TargetSet {
+    endpoint: String,
+    breaker: Option<(u64, Duration)>,
+    rotation: Mutex<Rotation>,
+}
+
+struct Rotation {
+    last: Option<usize>,
+    targets: Vec<Target>,
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    health: Health,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Health {
+    Closed(u64),
+    Open(Instant),
+    HalfOpen(Instant),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    Success,
+    Failure,
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Claim {
+    Waiting,
+    Taken(u64),
+    Refused,
+}
+
+struct Ticket<'a> {
+    set: &'a TargetSet,
+    index: usize,
+    generation: u64,
+    claim: Option<Arc<Mutex<Claim>>>,
+    settled: bool,
+}
+
+fn lock_claim(claim: &Mutex<Claim>) -> std::sync::MutexGuard<'_, Claim> {
+    claim.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Ticket<'_> {
+    fn current(&self) -> Option<u64> {
+        match self.claim.as_deref().map(|claim| *lock_claim(claim)) {
+            None => Some(self.generation),
+            Some(Claim::Taken(generation)) => Some(generation),
+            Some(Claim::Waiting | Claim::Refused) => None,
+        }
+    }
+
+    fn refused(&self) -> bool {
+        self.claim
+            .as_deref()
+            .is_some_and(|claim| *lock_claim(claim) == Claim::Refused)
+    }
+
+    fn report(mut self, outcome: Outcome, now: Instant) {
+        self.settled = true;
+        if let Some(generation) = self.current() {
+            self.set.settle(self.index, generation, outcome, now);
+        }
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if !self.settled
+            && let Some(generation) = self.current()
+        {
+            self.set
+                .settle(self.index, generation, Outcome::Nothing, Instant::now());
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingTrial {
+    state: Arc<AppState>,
+    route: usize,
+    target: usize,
+    generation: u64,
+    claim: Arc<Mutex<Claim>>,
+}
+
+impl PendingTrial {
+    fn take(&self) -> bool {
+        let mut claim = lock_claim(&self.claim);
+        if *claim == Claim::Waiting {
+            *claim = self.state.routes[self.route]
+                .targets
+                .claim(self.target, self.generation)
+                .map_or(Claim::Refused, Claim::Taken);
+        }
+        *claim != Claim::Refused
+    }
+}
+
+impl TargetSet {
+    fn new(endpoint: &parser::Endpoint) -> Self {
+        let closed = Target {
+            health: Health::Closed(0),
+            generation: 0,
+        };
+        Self {
+            endpoint: endpoint.path.clone(),
+            breaker: endpoint
+                .circuit_breaker
+                .as_ref()
+                .map(|breaker| (breaker.failures, Duration::from_millis(breaker.open_ms))),
+            rotation: Mutex::new(Rotation {
+                last: None,
+                targets: vec![closed; endpoint.targets().len()],
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Rotation> {
+        self.rotation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pick(&self, now: Instant, tried: &[usize], whole: bool) -> Option<Ticket<'_>> {
+        let mut rotation = self.lock();
+        let count = rotation.targets.len();
+        let start = rotation.last.map_or(0, |last| last + 1);
+        let admits = |index: &usize| match rotation.targets[*index].health {
+            Health::Closed(_) => true,
+            Health::Open(until) => now >= until,
+            Health::HalfOpen(_) => false,
+        };
+        let order = (start..start + count).map(|position| position % count);
+        let index = order
+            .clone()
+            .filter(|index| !tried.contains(index))
+            .find(admits)
+            .or_else(|| order.clone().find(admits))?;
+        rotation.last = Some(index);
+        let target = &mut rotation.targets[index];
+        let mut claim = None;
+        if let Health::Open(until) = target.health {
+            if whole {
+                target.health = Health::HalfOpen(until);
+                target.generation += 1;
+            } else {
+                claim = Some(Arc::new(Mutex::new(Claim::Waiting)));
+            }
+        }
+        Some(Ticket {
+            set: self,
+            index,
+            generation: target.generation,
+            claim,
+            settled: false,
+        })
+    }
+
+    fn claim(&self, index: usize, generation: u64) -> Option<u64> {
+        let mut rotation = self.lock();
+        let target = &mut rotation.targets[index];
+        match target.health {
+            Health::Open(until) if target.generation == generation => {
+                target.health = Health::HalfOpen(until);
+                target.generation += 1;
+                Some(target.generation)
+            }
+            Health::Closed(_) => Some(target.generation),
+            _ => None,
+        }
+    }
+
+    fn settle(&self, index: usize, generation: u64, outcome: Outcome, now: Instant) {
+        let Some((failures, open)) = self.breaker else {
+            return;
+        };
+        let (before, after) = {
+            let mut rotation = self.lock();
+            let target = &mut rotation.targets[index];
+            if target.generation != generation {
+                return;
+            }
+            let before = target.health;
+            target.health = match (before, outcome) {
+                (Health::Closed(count), Outcome::Failure) if count + 1 < failures => {
+                    Health::Closed(count + 1)
+                }
+                (Health::Closed(_) | Health::HalfOpen(_), Outcome::Failure) => {
+                    Health::Open(now.checked_add(open).unwrap_or(now))
+                }
+                (Health::Closed(_) | Health::HalfOpen(_), Outcome::Success) => Health::Closed(0),
+                (Health::HalfOpen(until), Outcome::Nothing) => Health::Open(until),
+                (health, _) => health,
+            };
+            if std::mem::discriminant(&before) != std::mem::discriminant(&target.health) {
+                target.generation += 1;
+            }
+            (before, target.health)
+        };
+        match (before, after, outcome) {
+            (_, Health::Open(_), Outcome::Failure) => tracing::warn!(
+                "gateway.endpoint" = %self.endpoint,
+                "gateway.target" = index,
+                "Circuit breaker opened"
+            ),
+            (Health::HalfOpen(_), Health::Closed(_), _) => tracing::info!(
+                "gateway.endpoint" = %self.endpoint,
+                "gateway.target" = index,
+                "Circuit breaker closed"
+            ),
+            _ => {}
+        }
+    }
 }
 
 struct RateLimiter {
@@ -416,11 +693,16 @@ async fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn upstream_client(connect_ms: u64) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(connect_ms))
+        .retry(reqwest::retry::never())
+}
+
 fn app_router(config: Config) -> Result<Router, String> {
     let mut routes = Vec::with_capacity(config.endpoints.len());
     for (index, endpoint) in config.endpoints.iter().enumerate() {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(endpoint.timeouts.connect_ms))
+        let client = upstream_client(endpoint.timeouts.connect_ms)
             .build()
             .map_err(|e| format!("endpoints[{index}] upstream client: {e}"))?;
         let limit = endpoint
@@ -434,6 +716,11 @@ fn app_router(config: Config) -> Result<Router, String> {
             client,
             limit,
             limiter,
+            targets: TargetSet::new(endpoint),
+            budget: endpoint
+                .retries
+                .as_ref()
+                .map(|retries| RetryBudget::new(retries.budget_percent)),
         });
     }
     let global_limit = config
@@ -522,7 +809,7 @@ fn set_forwarded_headers(
     }
 }
 
-fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
+fn upstream_url(target: &str, endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
     let path = if endpoint.strip_prefix {
         path.strip_prefix(&endpoint.path).unwrap_or(path)
     } else {
@@ -530,9 +817,9 @@ fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String 
     };
 
     if query.is_empty() {
-        format!("{}{}", endpoint.base, path)
+        format!("{target}{path}")
     } else {
-        format!("{}{}?{}", endpoint.base, path, query)
+        format!("{target}{path}?{query}")
     }
 }
 
@@ -696,7 +983,8 @@ async fn proxy_handler(
         return Err(reject_too_large());
     }
 
-    let downstream_url = upstream_url(endpoint, &path, &query);
+    let arrived_empty = axum::body::HttpBody::is_end_stream(req.body());
+    let declared_length = axum::body::HttpBody::size_hint(req.body()).exact();
 
     let request_id = req.headers().get(&REQUEST_ID).cloned();
     let forwarded_host = req.headers().get(header::HOST).cloned().or_else(|| {
@@ -713,17 +1001,81 @@ async fn proxy_handler(
     }
     set_forwarded_headers(&mut headers, client_ip, forwarded_host);
 
+    let retries = endpoint
+        .retries
+        .as_ref()
+        .filter(|_| arrived_empty && RETRYABLE_METHODS.contains(&method))
+        .map_or(0, |retries| retries.per_request);
+
+    let no_target = || {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "gateway.breaker" = "open",
+            "http.status_code" = 503,
+            "No target of the endpoint admits a request"
+        );
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    if let Some(budget) = &route.budget {
+        budget.deposit();
+    }
+    let mut tried = Vec::new();
+    let Some(mut ticket) = route.targets.pick(Instant::now(), &tried, arrived_empty) else {
+        return Err(no_target());
+    };
+    let trial = ticket.claim.clone().map(|claim| PendingTrial {
+        state: state.clone(),
+        route: index,
+        target: ticket.index,
+        generation: ticket.generation,
+        claim,
+    });
+    let length_trial = trial.clone();
+
     let too_large = Arc::new(AtomicBool::new(false));
     let too_large_flag = too_large.clone();
-    let limited = Limited::new(req.into_body(), max_body_bytes).map_err(move |e| {
-        if e.is::<LengthLimitError>() {
-            too_large_flag.store(true, Ordering::Relaxed);
+    let body_read = Arc::new(AtomicBool::new(arrived_empty));
+    let (body_read_flag, length_read_flag) = (body_read.clone(), body_read.clone());
+    let mut bytes_read = 0;
+    let limited = Limited::new(req.into_body(), max_body_bytes)
+        .map_err(move |e| {
+            if e.is::<LengthLimitError>() {
+                too_large_flag.store(true, Ordering::Relaxed);
+            }
+            e
+        })
+        .map_frame(move |frame| {
+            if let Some(data) = frame.data_ref() {
+                bytes_read += data.len() as u64;
+                if declared_length == Some(bytes_read) {
+                    length_read_flag.store(true, Ordering::Relaxed);
+                    if length_trial.as_ref().is_some_and(|trial| !trial.take()) {
+                        return frame.map_data(|data| data.slice(..data.len().saturating_sub(1)));
+                    }
+                }
+            }
+            frame
+        })
+        .with_trailers(async move {
+            body_read_flag.store(true, Ordering::Relaxed);
+            trial
+                .filter(|trial| !trial.take())
+                .map(|_| Err("another request took the trial of the target".into()))
+        });
+    let mut body = Some(reqwest::Body::wrap_stream(
+        Body::new(limited).into_data_stream(),
+    ));
+    let if_body_read = || {
+        if body_read.load(Ordering::Relaxed) {
+            Outcome::Failure
+        } else {
+            Outcome::Nothing
         }
-        e
-    });
-    let body = reqwest::Body::wrap_stream(Body::new(limited).into_data_stream());
+    };
 
-    let timed_out = |cause: &str| {
+    let timed_out = |cause: &str, downstream_url: &str| {
         tracing::error!(
             "trace_id" = %trace_id,
             "http.path" = %path,
@@ -736,35 +1088,94 @@ async fn proxy_handler(
     };
 
     let timeouts = &endpoint.timeouts;
+    let total = Duration::from_millis(timeouts.total_ms);
     let start = Instant::now();
 
-    let upstream_call = route
-        .client
-        .request(method.clone(), &downstream_url)
-        .headers(headers)
-        .body(body)
-        .timeout(Duration::from_millis(timeouts.total_ms))
-        .send();
-    let res = match tokio::time::timeout(Duration::from_millis(timeouts.response_ms), upstream_call)
-        .await
-    {
-        Err(_) => return Err(timed_out("response")),
-        Ok(Err(_)) if too_large.load(Ordering::Relaxed) => return Err(reject_too_large()),
-        Ok(Err(e)) if e.is_timeout() => {
-            return Err(timed_out(if e.is_connect() { "connect" } else { "total" }));
+    let (res, downstream_url) = loop {
+        tried.push(ticket.index);
+        let downstream_url =
+            upstream_url(&endpoint.targets()[ticket.index], endpoint, &path, &query);
+        let mut upstream_call = route
+            .client
+            .request(method.clone(), &downstream_url)
+            .headers(headers.clone())
+            .timeout(total.saturating_sub(start.elapsed()));
+        upstream_call = upstream_call.body(
+            body.take()
+                .unwrap_or_else(|| reqwest::Body::wrap_stream(Body::empty().into_data_stream())),
+        );
+        let ended = tokio::time::timeout(
+            Duration::from_millis(timeouts.response_ms),
+            upstream_call.send(),
+        )
+        .await;
+        let (outcome, error) = match ended {
+            Ok(Ok(res)) => {
+                ticket.report(Outcome::Success, Instant::now());
+                break (res, downstream_url);
+            }
+            Err(_) => (if_body_read(), AttemptError::Timeout("response")),
+            Ok(Err(_)) if ticket.refused() => (Outcome::Nothing, AttemptError::TrialTaken),
+            Ok(Err(_)) if too_large.load(Ordering::Relaxed) => {
+                (Outcome::Nothing, AttemptError::TooLarge)
+            }
+            Ok(Err(e)) if e.is_timeout() && e.is_connect() => {
+                (Outcome::Failure, AttemptError::Timeout("connect"))
+            }
+            Ok(Err(e)) if e.is_timeout() => {
+                let outcome = if tried.len() == 1 {
+                    if_body_read()
+                } else {
+                    Outcome::Nothing
+                };
+                (outcome, AttemptError::Timeout("total"))
+            }
+            Ok(Err(e)) if e.is_connect() => (Outcome::Failure, AttemptError::Failed(e)),
+            Ok(Err(e)) => (if_body_read(), AttemptError::Failed(e)),
+        };
+        ticket.report(outcome, Instant::now());
+
+        if tried.len() as u64 <= retries {
+            if start.elapsed() >= total {
+                return Err(timed_out("total", &downstream_url));
+            }
+            let budget = route.budget.as_ref().filter(|budget| budget.withdraw());
+            let next = budget.and_then(|budget| {
+                let next = route.targets.pick(Instant::now(), &tried, true);
+                if next.is_none() {
+                    budget.refund();
+                }
+                next
+            });
+            if let Some(next) = next {
+                tracing::warn!(
+                    "trace_id" = %trace_id,
+                    "http.path" = %path,
+                    "gateway.attempt" = tried.len(),
+                    "gateway.upstream_url" = %downstream_url,
+                    "Retrying upstream call"
+                );
+                ticket = next;
+                continue;
+            }
         }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "trace_id" = %trace_id,
-                "http.path" = %path,
-                "gateway.upstream_url" = %downstream_url,
-                "error" = %e,
-                "http.status_code" = 502,
-                "Upstream request failed"
-            );
-            return Err(StatusCode::BAD_GATEWAY);
-        }
-        Ok(Ok(res)) => res,
+
+        return Err(match error {
+            AttemptError::Timeout(cause) => timed_out(cause, &downstream_url),
+            AttemptError::TooLarge => reject_too_large(),
+            AttemptError::TrialTaken => no_target(),
+            AttemptError::Failed(e) => {
+                tracing::error!(
+                    "trace_id" = %trace_id,
+                    "http.path" = %path,
+                    "gateway.upstream_url" = %downstream_url,
+                    "error" = %e,
+                    "http.status_code" = 502,
+                    "Upstream request failed"
+                );
+                StatusCode::BAD_GATEWAY
+            }
+        });
     };
 
     let request_time = start.elapsed();
@@ -820,6 +1231,18 @@ mod tests {
             String::from_utf8_lossy(&self.0.lock().unwrap())
                 .lines()
                 .filter(|line| line.contains(&trace_id))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl LogBuffer {
+        fn breaker_lines(&self, endpoint: &str, message: &str) -> Vec<String> {
+            let endpoint = format!(r#""gateway.endpoint":"{endpoint}""#);
+            let message = format!(r#""message":"{message}""#);
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|line| line.contains(&endpoint) && line.contains(&message))
                 .map(str::to_string)
                 .collect()
         }
@@ -1167,14 +1590,17 @@ mod tests {
         let kept = &config.endpoints[1];
 
         assert_eq!(
-            upstream_url(stripped, "/secure-users", ""),
+            upstream_url("http://up/users", stripped, "/secure-users", ""),
             "http://up/users"
         );
         assert_eq!(
-            upstream_url(stripped, "/secure-users/1", "a=b"),
+            upstream_url("http://up/users", stripped, "/secure-users/1", "a=b"),
             "http://up/users/1?a=b"
         );
-        assert_eq!(upstream_url(kept, "/todos/1", ""), "http://up/todos/1");
+        assert_eq!(
+            upstream_url("http://up", kept, "/todos/1", ""),
+            "http://up/todos/1"
+        );
     }
 
     #[test]
@@ -1185,7 +1611,8 @@ mod tests {
             { "base": "http://c", "path": "/todos" }
         ] }"#;
         let config = parse_config_from_str(raw_config).unwrap();
-        let matched = |path| match_endpoint(&config.endpoints, path).map(|(_, e)| e.base.as_str());
+        let matched =
+            |path| match_endpoint(&config.endpoints, path).and_then(|(_, e)| e.base.as_deref());
 
         assert_eq!(matched("/todos"), Some("http://c"));
         assert_eq!(matched("/todos/1"), Some("http://c"));
@@ -2588,6 +3015,1495 @@ mod tests {
         let (status, _, _) = send(app, request).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    const CLOSING: u8 = 0;
+    const ANSWERING: u8 = 1;
+    const SILENT: u8 = 2;
+    const OK_CLOSE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    #[derive(Clone)]
+    struct Mock {
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+        mode: Arc<std::sync::atomic::AtomicU8>,
+        heads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Mock {
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        fn switch(&self, mode: u8) {
+            self.mode.store(mode, Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_mock(mode: u8) -> Mock {
+        spawn_mock_answering(mode, OK_CLOSE).await
+    }
+
+    async fn spawn_mock_answering(mode: u8, answer: &'static str) -> Mock {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        captured_logs();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock = Mock {
+            addr: listener.local_addr().unwrap(),
+            hits: Arc::default(),
+            closed: Arc::default(),
+            mode: Arc::new(std::sync::atomic::AtomicU8::new(mode)),
+            heads: Arc::default(),
+        };
+        let (hits, closed, mode) = (mock.hits.clone(), mock.closed.clone(), mock.mode.clone());
+        let heads = mock.heads.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (hits, closed, mode) = (hits.clone(), closed.clone(), mode.clone());
+                let heads = heads.clone();
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 1024];
+                    if mode.load(Ordering::SeqCst) == SILENT {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+                        closed.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let mut seen = Vec::new();
+                    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                            _ => return,
+                        }
+                    }
+                    heads
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&seen).into_owned());
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if mode.load(Ordering::SeqCst) == ANSWERING {
+                        let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+                        let head_end = text.find("\r\n\r\n").unwrap() + 4;
+                        let length: usize = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .map_or(0, |value| value.trim().parse().unwrap());
+                        while seen.len() < head_end + length {
+                            match stream.read(&mut chunk).await {
+                                Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                                _ => return,
+                            }
+                        }
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        });
+        mock
+    }
+
+    async fn spawn_uri_upstream() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(|uri: axum::http::Uri| async move { uri.to_string() });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    fn get_with_id(uri: &str, request_id: &str) -> Request<Body> {
+        get_with_request_id(uri, request_id.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn test_targets_take_turns_and_the_log_names_the_target() {
+        let mocks = [
+            spawn_mock(ANSWERING).await,
+            spawn_mock(ANSWERING).await,
+            spawn_mock(ANSWERING).await,
+        ];
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/turns", "targets": ["{}", "{}", "{}"] }}"#,
+            mocks[0].url(),
+            mocks[1].url(),
+            mocks[2].url()
+        ));
+
+        for round in 0..6 {
+            let request_id = format!("turns-{round}");
+            let (status, _, _) = send(app.clone(), get_with_id("/turns", &request_id)).await;
+
+            assert_eq!(status, StatusCode::OK);
+            let hits: Vec<usize> = mocks.iter().map(Mock::hits).collect();
+            let expected: Vec<usize> = (0..3).map(|target| (round + 3 - target) / 3).collect();
+            assert_eq!(hits, expected, "after request {round}");
+            let lines = captured_logs().lines_for(&request_id);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let url = format!("{}/turns", mocks[round % 3].url());
+            assert!(
+                lines[0].contains(&format!(r#""gateway.upstream_url":"{url}""#)),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rotation_is_per_endpoint() {
+        let (a, b) = (spawn_mock(ANSWERING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/x", "targets": ["{a}", "{b}"] }},
+               {{ "path": "/y", "targets": ["{a}", "{b}"] }}"#,
+            a = a.url(),
+            b = b.url()
+        ));
+
+        assert_eq!(
+            send(app.clone(), with_method("GET", "/x")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!((a.hits(), b.hits()), (1, 0));
+        assert_eq!(send(app, with_method("GET", "/y")).await.0, StatusCode::OK);
+        assert_eq!((a.hits(), b.hits()), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn test_each_target_builds_the_url_like_base() {
+        let (a, b) = (spawn_uri_upstream().await, spawn_uri_upstream().await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/users", "strip_prefix": true,
+                  "targets": ["http://{a}", "http://{b}/api"] }}"#
+        ));
+
+        let (_, _, first) = send(app.clone(), with_method("GET", "/users/1?a=b")).await;
+        let (status, _, second) = send(app, with_method("GET", "/users/1?a=b")).await;
+
+        assert_eq!(first, "/1?a=b");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second, "/api/1?a=b");
+    }
+
+    #[tokio::test]
+    async fn test_base_is_a_list_of_one_target() {
+        let a = spawn_mock(ANSWERING).await;
+        let app = gateway_with(&format!(r#"{{ "path": "/one", "base": "{}" }}"#, a.url()));
+
+        for _ in 0..10 {
+            assert_eq!(
+                send(app.clone(), with_method("GET", "/one")).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(a.hits(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_without_a_breaker_a_failing_target_keeps_its_turn() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/keep", "targets": ["{}", "{}"] }}"#,
+            a.url(),
+            b.url()
+        ));
+
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            statuses.push(send(app.clone(), with_method("GET", "/keep")).await.0);
+        }
+
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::BAD_GATEWAY,
+                StatusCode::OK,
+                StatusCode::BAD_GATEWAY,
+                StatusCode::OK
+            ]
+        );
+        assert_eq!((a.hits(), b.hits()), (2, 2));
+    }
+
+    fn unit_set(targets: usize, breaker: &str) -> TargetSet {
+        let list: Vec<String> = (0..targets).map(|i| format!(r#""http://t{i}""#)).collect();
+        let raw = format!(
+            r#"{{ "endpoints": [{{ "path": "/unit", "targets": [{}],
+                 "circuit_breaker": {breaker} }}] }}"#,
+            list.join(", ")
+        );
+        TargetSet::new(&parse_config_from_str(&raw).unwrap().endpoints[0])
+    }
+
+    fn health(set: &TargetSet, index: usize) -> Health {
+        set.lock().targets[index].health
+    }
+
+    fn attempt(set: &TargetSet, now: Instant, outcome: Outcome) -> usize {
+        let ticket = set
+            .pick(now, &[], true)
+            .expect("a target must admit the request");
+        let index = ticket.index;
+        ticket.report(outcome, now);
+        index
+    }
+
+    #[test]
+    fn test_failures_in_a_row_open_a_target() {
+        let set = unit_set(1, r#"{ "failures": 3, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        for outcome in [
+            Outcome::Failure,
+            Outcome::Failure,
+            Outcome::Success,
+            Outcome::Failure,
+            Outcome::Failure,
+        ] {
+            attempt(&set, t, outcome);
+        }
+        assert_eq!(health(&set, 0), Health::Closed(2));
+        attempt(&set, t, Outcome::Failure);
+        assert!(matches!(health(&set, 0), Health::Open(_)));
+        assert!(set.pick(t, &[], true).is_none());
+
+        let set = unit_set(2, r#"{ "failures": 2, "open_ms": 1000 }"#);
+        assert_eq!(attempt(&set, t, Outcome::Failure), 0);
+        assert_eq!(attempt(&set, t, Outcome::Failure), 1);
+        assert_eq!(health(&set, 0), Health::Closed(1));
+        assert_eq!(health(&set, 1), Health::Closed(1));
+    }
+
+    #[test]
+    fn test_an_open_target_takes_one_trial_after_open_ms() {
+        let set = unit_set(1, r#"{ "failures": 2, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        attempt(&set, t, Outcome::Failure);
+        attempt(&set, t, Outcome::Failure);
+
+        assert!(set.pick(after(t, 999), &[], true).is_none());
+        let trial = set.pick(after(t, 1000), &[], true).expect("the trial");
+        assert!(set.pick(after(t, 1000), &[], true).is_none());
+        assert!(set.pick(after(t, 5000), &[], true).is_none());
+        trial.report(Outcome::Success, after(t, 1001));
+        assert_eq!(health(&set, 0), Health::Closed(0));
+        attempt(&set, after(t, 1002), Outcome::Failure);
+        assert_eq!(health(&set, 0), Health::Closed(1));
+        assert!(set.pick(after(t, 1003), &[], true).is_some());
+    }
+
+    #[test]
+    fn test_a_failed_trial_opens_the_target_again() {
+        let set = unit_set(1, r#"{ "failures": 2, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        attempt(&set, t, Outcome::Failure);
+        attempt(&set, t, Outcome::Failure);
+
+        let u = after(t, 1500);
+        attempt(&set, u, Outcome::Failure);
+        assert!(set.pick(after(u, 999), &[], true).is_none());
+        assert!(set.pick(after(u, 1000), &[], true).is_some());
+    }
+
+    #[test]
+    fn test_a_trial_without_a_verdict_frees_the_next_trial() {
+        let set = unit_set(1, r#"{ "failures": 1, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        attempt(&set, t, Outcome::Failure);
+
+        drop(
+            set.pick(after(t, 1000), &[], true)
+                .expect("the first trial"),
+        );
+        assert!(set.pick(after(t, 1000), &[], true).is_some());
+
+        let set = unit_set(1, r#"{ "failures": 1, "open_ms": 1000 }"#);
+        attempt(&set, t, Outcome::Failure);
+        attempt(&set, after(t, 1000), Outcome::Nothing);
+        assert!(set.pick(after(t, 1000), &[], true).is_some());
+    }
+
+    #[test]
+    fn test_a_late_answer_does_not_close_an_open_target() {
+        let set = unit_set(1, r#"{ "failures": 1, "open_ms": 1000 }"#);
+        let t = Instant::now();
+        let early = set.pick(t, &[], true).unwrap();
+        let failing = set.pick(t, &[], true).unwrap();
+        failing.report(Outcome::Failure, t);
+        early.report(Outcome::Success, after(t, 1));
+
+        assert!(matches!(health(&set, 0), Health::Open(_)));
+        assert!(set.pick(after(t, 2), &[], true).is_none());
+    }
+
+    async fn statuses(app: &Router, uri: &str, count: usize) -> Vec<u16> {
+        let mut statuses = Vec::new();
+        for _ in 0..count {
+            statuses.push(send(app.clone(), with_method("GET", uri)).await.0.as_u16());
+        }
+        statuses
+    }
+
+    #[tokio::test]
+    async fn test_breaker_opens_and_logs_the_target() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/open-log", "base": "{}",
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            a.url()
+        ));
+
+        assert_eq!(statuses(&app, "/open-log", 2).await, [502, 502]);
+
+        let opened = captured_logs().breaker_lines("/open-log", "Circuit breaker opened");
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].contains(r#""level":"WARN""#), "{opened:?}");
+        assert!(opened[0].contains(r#""gateway.target":0"#), "{opened:?}");
+    }
+
+    #[tokio::test]
+    async fn test_an_upstream_status_never_opens_a_target() {
+        let answers = [
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ];
+        for (answer, status) in answers.into_iter().zip([500, 503]) {
+            let a = spawn_mock_answering(ANSWERING, answer).await;
+            let app = gateway_with(&format!(
+                r#"{{ "path": "/status", "base": "{}",
+                      "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+                a.url()
+            ));
+
+            assert_eq!(statuses(&app, "/status", 3).await, [status; 3]);
+            assert_eq!(a.hits(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_no_connection_and_no_headers_open_a_target() {
+        let silent = spawn_mock(SILENT).await;
+        let breaker = r#""circuit_breaker": { "failures": 2, "open_ms": 60000 }"#;
+        let cases = [
+            (
+                "http://127.0.0.1:1".to_string(),
+                r#"{ "response_ms": 5000 }"#,
+                502,
+            ),
+            (silent.url(), r#"{ "response_ms": 300 }"#, 504),
+            (
+                silent.url(),
+                r#"{ "response_ms": 5000, "total_ms": 300 }"#,
+                504,
+            ),
+        ];
+        for (base, timeouts, status) in cases {
+            let app = gateway_with(&format!(
+                r#"{{ "path": "/fail", "base": "{base}", "timeouts": {timeouts}, {breaker} }}"#
+            ));
+            assert_eq!(
+                statuses(&app, "/fail", 3).await,
+                [status, status, 503],
+                "{base} {timeouts}"
+            );
+        }
+        assert_eq!(silent.hits(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_requests_to_a_slow_route_open_the_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let slow = Router::new()
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    "slow"
+                }),
+            )
+            .route("/ok", get(|| async { "ok" }));
+        tokio::spawn(async move { axum::serve(listener, slow).await.unwrap() });
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/", "base": "http://{upstream}", "timeouts": {{ "response_ms": 300 }},
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#
+        ));
+
+        assert_eq!(statuses(&app, "/slow", 2).await, [504, 504]);
+        assert_eq!(statuses(&app, "/ok", 1).await, [503]);
+    }
+
+    #[tokio::test]
+    async fn test_a_body_read_in_full_does_not_hide_a_failure() {
+        let silent = spawn_mock(SILENT).await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "path": "/upload", "base": "{}", "timeouts": {{ "response_ms": 300 }},
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            silent.url()
+        )))
+        .await;
+        let post = "POST /upload HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\
+                    Content-Length: 5\r\n\r\nhello";
+
+        for _ in 0..2 {
+            let response = raw_request_within(gateway, post, Duration::from_secs(2)).await;
+            assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        }
+        let response = raw_request_within(gateway, post, Duration::from_secs(2)).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert_eq!(silent.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_what_a_client_does_on_its_connection_never_opens_a_target() {
+        let silent = spawn_mock(SILENT).await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "path": "/partial", "base": "{}", "timeouts": {{ "response_ms": 300 }},
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            silent.url()
+        )))
+        .await;
+
+        for _ in 0..3 {
+            let response = raw_request_within(
+                gateway,
+                "POST /partial HTTP/1.1\r\nHost: gateway\r\nContent-Length: 10\r\n\r\na",
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        }
+        assert!(
+            captured_logs()
+                .breaker_lines("/partial", "Circuit breaker opened")
+                .is_empty()
+        );
+        let response = raw_request_within(
+            gateway,
+            "GET /partial HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+        assert_eq!(silent.hits(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_a_rejected_body_or_a_dropped_client_never_opens_a_target() {
+        use tokio::io::AsyncWriteExt;
+
+        let silent = spawn_mock(SILENT).await;
+        let raw_config = format!(
+            r#"{{ "max_body_bytes": 8, "endpoints": [
+                {{ "path": "/drop", "base": "{}", "timeouts": {{ "response_ms": 5000 }},
+                   "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}
+            ] }}"#,
+            silent.url()
+        );
+        let gateway =
+            serve_gateway(app_router(parse_config_from_str(&raw_config).unwrap()).unwrap()).await;
+
+        let response = raw_request_within(
+            gateway,
+            "POST /drop HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\
+             Transfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+
+        let mut client = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        client
+            .write_all(b"GET /drop HTTP/1.1\r\nHost: gateway\r\n\r\n")
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while silent.hits() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the request never reached the upstream"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(client);
+        while silent.closed.load(Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the dropped request kept its upstream call"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let probe = tokio::spawn(raw_request(
+            gateway,
+            "GET /drop HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n",
+        ));
+        while silent.hits() < 3 {
+            assert!(Instant::now() < deadline, "the target was opened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        probe.abort();
+    }
+
+    #[tokio::test]
+    async fn test_an_open_target_is_skipped_in_the_rotation() {
+        let (a, b, c) = (
+            spawn_mock(CLOSING).await,
+            spawn_mock(ANSWERING).await,
+            spawn_mock(ANSWERING).await,
+        );
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/skip", "targets": ["{}", "{}", "{}"],
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            a.url(),
+            b.url(),
+            c.url()
+        ));
+
+        let mut order = Vec::new();
+        for _ in 0..8 {
+            let before = [a.hits(), b.hits(), c.hits()];
+            let (status, _, _) = send(app.clone(), with_method("GET", "/skip")).await;
+            let after = [a.hits(), b.hits(), c.hits()];
+            let target = (0..3).find(|&i| after[i] > before[i]).unwrap();
+            order.push((["A", "B", "C"][target], status.as_u16()));
+        }
+
+        assert_eq!(
+            order,
+            [
+                ("A", 502),
+                ("B", 200),
+                ("C", 200),
+                ("A", 502),
+                ("B", 200),
+                ("C", 200),
+                ("B", 200),
+                ("C", 200)
+            ]
+        );
+        assert_eq!(a.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_no_target_left_answers_503_without_an_upstream_call() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/gone", "base": "{}",
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/gone", 2).await, [502, 502]);
+
+        let (status, headers, body) = send(app, get_with_id("/gone", "breaker-open")).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers), ["breaker-open"]);
+        assert!(!headers.contains_key(header::RETRY_AFTER));
+        assert_eq!(a.hits(), 2);
+        let lines = captured_logs().lines_for("breaker-open");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+        assert!(lines[0].contains(r#""http.status_code":503"#), "{lines:?}");
+        assert!(
+            lines[0].contains(r#""gateway.breaker":"open""#),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_earlier_checks_win_over_an_open_target() {
+        let a = spawn_mock(CLOSING).await;
+        let raw_config = format!(
+            r#"{{ "max_body_bytes": 8, "endpoints": [
+                {{ "path": "/guarded", "base": "{}", "max_concurrent_requests": 1,
+                   "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                   "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}
+            ] }}"#,
+            a.url()
+        );
+        let app = app_router(parse_config_from_str(&raw_config).unwrap()).unwrap();
+        let authorized = |body: &'static str, request_id: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/guarded")
+                .header("x-key", "open")
+                .header("x-request-id", request_id)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        assert_eq!(send(app.clone(), authorized("", "guard-0")).await.0, 502);
+
+        assert_eq!(
+            send(app.clone(), with_method("GET", "/guarded")).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(app.clone(), authorized("123456789", "guard-1"))
+                .await
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for round in 0..10 {
+            let request_id = format!("guard-shed-{round}");
+            let (status, _, _) = send(app.clone(), authorized("", &request_id)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let lines = captured_logs().lines_for(&request_id);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains(r#""gateway.breaker":"open""#),
+                "{lines:?}"
+            );
+            assert!(!lines[0].contains("gateway.limit"), "{lines:?}");
+        }
+        assert_eq!(a.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_breaker_state_is_per_endpoint() {
+        let a = spawn_mock(CLOSING).await;
+        let breaker = r#""circuit_breaker": { "failures": 1, "open_ms": 60000 }"#;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/a", "base": "{url}", {breaker} }},
+               {{ "path": "/b", "base": "{url}", {breaker} }}"#,
+            url = a.url()
+        ));
+
+        assert_eq!(statuses(&app, "/a", 2).await, [502, 503]);
+        assert_eq!(statuses(&app, "/b", 1).await, [502]);
+        assert_eq!(a.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_a_trial_closes_or_opens_the_target_again() {
+        let breaker = r#""circuit_breaker": { "failures": 2, "open_ms": 300 }"#;
+
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/trial-ok", "base": "{}", {breaker} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/trial-ok", 3).await, [502, 502, 503]);
+        a.switch(ANSWERING);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(statuses(&app, "/trial-ok", 2).await, [200, 200]);
+        let logs = captured_logs();
+        assert_eq!(
+            logs.breaker_lines("/trial-ok", "Circuit breaker opened")
+                .len(),
+            1
+        );
+        let closed = logs.breaker_lines("/trial-ok", "Circuit breaker closed");
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert!(closed[0].contains(r#""level":"INFO""#), "{closed:?}");
+        assert!(closed[0].contains(r#""gateway.target":0"#), "{closed:?}");
+
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/trial-fails", "base": "{}", {breaker} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/trial-fails", 3).await, [502, 502, 503]);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(statuses(&app, "/trial-fails", 2).await, [502, 503]);
+        assert_eq!(
+            logs.breaker_lines("/trial-fails", "Circuit breaker opened")
+                .len(),
+            2
+        );
+        assert_eq!(a.hits(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_a_target_comes_back_in_its_turn() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/turn-back", "targets": ["{}", "{}"],
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 300 }} }}"#,
+            a.url(),
+            b.url()
+        ));
+
+        assert_eq!(statuses(&app, "/turn-back", 3).await, [502, 200, 200]);
+        assert_eq!((a.hits(), b.hits()), (1, 2));
+        a.switch(ANSWERING);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(statuses(&app, "/turn-back", 1).await, [200]);
+        assert_eq!((a.hits(), b.hits()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn test_health_routes_ignore_target_state() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/", "base": "{}",
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/x", 2).await, [502, 503]);
+
+        assert_eq!(statuses(&app, "/readyz", 1).await, [200]);
+        assert_eq!(statuses(&app, "/healthz", 1).await, [200]);
+    }
+
+    #[tokio::test]
+    async fn test_without_a_breaker_no_target_is_opened() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/no-breaker", "base": "{}" }}"#,
+            a.url()
+        ));
+
+        for round in 0..20 {
+            let request_id = format!("no-breaker-{round}");
+            let (status, _, _) = send(app.clone(), get_with_id("/no-breaker", &request_id)).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            let lines = captured_logs().lines_for(&request_id);
+            assert!(
+                lines.iter().all(|line| !line.contains("gateway.breaker")),
+                "{lines:?}"
+            );
+        }
+        assert_eq!(a.hits(), 20);
+        assert!(
+            captured_logs()
+                .breaker_lines("/no-breaker", "Circuit breaker opened")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_the_longest_open_ms_answers_503_without_a_panic() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/longest", "base": "{}",
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 86400000 }} }}"#,
+            a.url()
+        ));
+
+        assert_eq!(statuses(&app, "/longest", 2).await, [502, 503]);
+    }
+
+    const RETRY_ONCE: &str = r#""retries": { "per_request": 1, "budget_percent": 100 }"#;
+    const RETRY_TWICE: &str = r#""retries": { "per_request": 2, "budget_percent": 100 }"#;
+
+    fn retry_lines(request_id: &str) -> Vec<String> {
+        captured_logs()
+            .lines_for(request_id)
+            .into_iter()
+            .filter(|line| line.contains("Retrying upstream call"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_attempt_is_retried_on_the_next_target() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/retry", "targets": ["{}", "{}"], {RETRY_ONCE} }}"#,
+            a.url(),
+            b.url()
+        ));
+
+        let (status, _, body) = send(app, get_with_id("/retry", "retry-next")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok");
+        assert_eq!((a.hits(), b.hits()), (1, 1));
+        let retried = retry_lines("retry-next");
+        assert_eq!(retried.len(), 1, "{retried:?}");
+        assert!(retried[0].contains(r#""level":"WARN""#), "{retried:?}");
+        assert!(retried[0].contains(r#""gateway.attempt":1"#), "{retried:?}");
+        let url = format!(r#""gateway.upstream_url":"{}/retry""#, a.url());
+        assert!(retried[0].contains(&url), "{retried:?}");
+        let lines = captured_logs().lines_for("retry-next");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(r#""http.status_code":200"#), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn test_retries_stop_at_per_request() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/twice", "base": "{}", {RETRY_TWICE} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/twice", 1).await, [502]);
+        assert_eq!(a.hits(), 3);
+
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/twice", "base": "http://127.0.0.1:1", {RETRY_TWICE} }}"#
+        ));
+        assert_eq!(statuses(&app, "/twice", 1).await, [502]);
+
+        let silent = spawn_mock(SILENT).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/twice", "base": "{}", {RETRY_TWICE},
+                  "timeouts": {{ "response_ms": 200, "total_ms": 5000 }} }}"#,
+            silent.url()
+        ));
+        assert_eq!(statuses(&app, "/twice", 1).await, [504]);
+        assert_eq!(silent.hits(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_an_answered_status_is_never_retried() {
+        let answers = [
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops",
+        ];
+        for (answer, (status, text)) in answers.into_iter().zip([(503, "busy"), (500, "oops")]) {
+            let a = spawn_mock_answering(ANSWERING, answer).await;
+            let app = gateway_with(&format!(
+                r#"{{ "path": "/answered", "base": "{}", {RETRY_TWICE} }}"#,
+                a.url()
+            ));
+
+            let (got, _, body) = send(app, with_method("GET", "/answered")).await;
+
+            assert_eq!(got.as_u16(), status);
+            assert_eq!(body, text);
+            assert_eq!(a.hits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_only_idempotent_requests_without_a_body_are_retried() {
+        let a = spawn_mock(CLOSING).await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "path": "/idem", "base": "{}", {RETRY_TWICE} }}"#,
+            a.url()
+        )))
+        .await;
+        let cases = [
+            ("POST /idem HTTP/1.1\r\n", "", 1),
+            ("PATCH /idem HTTP/1.1\r\n", "", 1),
+            (
+                "PUT /idem HTTP/1.1\r\n",
+                "Content-Length: 5\r\n\r\nhello",
+                1,
+            ),
+            (
+                "PUT /idem HTTP/1.1\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                1,
+            ),
+            (
+                "GET /idem HTTP/1.1\r\n",
+                "Content-Length: 5\r\n\r\nhello",
+                1,
+            ),
+            ("PUT /idem HTTP/1.1\r\n", "Content-Length: 0\r\n\r\n", 3),
+            ("DELETE /idem HTTP/1.1\r\n", "", 3),
+            ("HEAD /idem HTTP/1.1\r\n", "", 3),
+            ("GET /idem HTTP/1.1\r\n", "", 3),
+        ];
+
+        for (line, rest, calls) in cases {
+            let rest = if rest.is_empty() { "\r\n" } else { rest };
+            let before = a.hits();
+            let response = raw_request_within(
+                gateway,
+                &format!("{line}Host: gateway\r\nConnection: close\r\n{rest}"),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 502"), "{line}{response}");
+            assert_eq!(a.hits() - before, calls, "{line}{rest}");
+        }
+        let heads = a.heads.lock().unwrap();
+        assert_eq!(
+            heads.iter().filter(|head| head.contains("hello")).count(),
+            heads
+                .iter()
+                .filter(|head| head.contains("content-length: 5"))
+                .count()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_retry_goes_to_a_target_not_yet_tried() {
+        let (a, b, c) = (
+            spawn_mock(CLOSING).await,
+            spawn_mock(CLOSING).await,
+            spawn_mock(ANSWERING).await,
+        );
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/untried", "targets": ["{}", "{}", "{}"], {RETRY_TWICE} }}"#,
+            a.url(),
+            b.url(),
+            c.url()
+        ));
+        assert_eq!(statuses(&app, "/untried", 1).await, [200]);
+        assert_eq!((a.hits(), b.hits(), c.hits()), (1, 1, 1));
+
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/untried", "targets": ["{}", "{}"],
+                  "retries": {{ "per_request": 3, "budget_percent": 100 }} }}"#,
+            a.url(),
+            b.url()
+        ));
+        assert_eq!(statuses(&app, "/untried", 1).await, [200]);
+        assert_eq!((a.hits(), b.hits()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn test_no_retry_when_no_target_admits_one() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/last", "base": "{}", {RETRY_TWICE},
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}"#,
+            a.url()
+        ));
+
+        assert_eq!(statuses(&app, "/last", 2).await, [502, 503]);
+        assert_eq!(a.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_failed_attempts_feed_the_breaker() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/feed", "targets": ["{}", "{}"], {RETRY_ONCE},
+                  "circuit_breaker": {{ "failures": 2, "open_ms": 60000 }} }}"#,
+            a.url(),
+            b.url()
+        ));
+
+        for round in 0..3 {
+            let request_id = format!("feed-{round}");
+            let (status, _, _) = send(app.clone(), get_with_id("/feed", &request_id)).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(a.hits(), 2);
+        assert!(retry_lines("feed-2").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_all_attempts_share_total_ms() {
+        let silent = spawn_mock(SILENT).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/shared", "base": "{}",
+                  "retries": {{ "per_request": 5, "budget_percent": 100 }},
+                  "timeouts": {{ "response_ms": 300, "total_ms": 500 }} }}"#,
+            silent.url()
+        ));
+
+        let (status, _, _, elapsed) = timed_send(app, get_with_id("/shared", "shared-total")).await;
+
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+        let lines = captured_logs().lines_for("shared-total");
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains(r#""gateway.timeout":"total""#),
+            "{lines:?}"
+        );
+        assert_eq!(silent.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_each_attempt_gets_its_own_response_ms() {
+        let silent = spawn_mock(SILENT).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/own", "base": "{}", {RETRY_ONCE},
+                  "timeouts": {{ "response_ms": 200, "total_ms": 5000 }} }}"#,
+            silent.url()
+        ));
+
+        let (status, _, _, elapsed) = timed_send(app, get_with_id("/own", "own-response")).await;
+
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        let lines = captured_logs().lines_for("own-response");
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains(r#""gateway.timeout":"response""#),
+            "{lines:?}"
+        );
+        assert_eq!(silent.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_the_body_of_a_retried_request_is_cut_at_the_first_deadline() {
+        let silent = spawn_mock(SILENT).await;
+        let stalling = spawn_stalling_upstream(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "path": "/cut", "targets": ["{}", "http://{stalling}"], {RETRY_ONCE},
+                  "timeouts": {{ "response_ms": 300, "total_ms": 1000 }} }}"#,
+            silent.url()
+        )))
+        .await;
+
+        let started = Instant::now();
+        let response = raw_request_within(
+            gateway,
+            "GET /cut HTTP/1.1\r\nHost: gateway\r\n\r\n",
+            Duration::from_secs(3),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("hello"), "{response}");
+        assert!(!response.contains("\r\n0\r\n\r\n"), "{response}");
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_retry_cut_by_total_ms_counts_as_nothing() {
+        let silent = spawn_mock(SILENT).await;
+        let late = spawn_delayed_upstream(Duration::from_millis(250)).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/cut-retry", "targets": ["{}", "http://{late}"], {RETRY_ONCE},
+                  "timeouts": {{ "response_ms": 300, "total_ms": 500 }},
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }}"#,
+            silent.url()
+        ));
+
+        let (status, _, _) = send(app.clone(), get_with_id("/cut-retry", "cut-retry")).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        let lines = captured_logs().lines_for("cut-retry");
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains(r#""gateway.timeout":"total""#),
+            "{lines:?}"
+        );
+
+        let (status, _, body) = send(app, with_method("GET", "/cut-retry")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "late");
+        assert_eq!(silent.hits(), 1);
+        let opened = captured_logs().breaker_lines("/cut-retry", "Circuit breaker opened");
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].contains(r#""gateway.target":0"#), "{opened:?}");
+    }
+
+    fn budget_grants(percent: u64, requests: usize) -> Vec<usize> {
+        let budget = RetryBudget::new(percent);
+        (1..=requests)
+            .filter(|_| {
+                budget.deposit();
+                budget.withdraw()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_the_retry_budget_refills_by_budget_percent() {
+        let granted = budget_grants(20, 100);
+        let expected: Vec<usize> = (1..=12).chain((16..=96).step_by(5)).collect();
+        assert_eq!(granted, expected);
+        assert_eq!(granted.len(), 29);
+
+        assert_eq!(budget_grants(100, 30), (1..=30).collect::<Vec<_>>());
+        assert_eq!(budget_grants(1, 15), (1..=10).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn test_the_retry_budget_bounds_retries_through_the_gateway() {
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/budget", "base": "{}",
+                  "retries": {{ "per_request": 1, "budget_percent": 1 }} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/budget", 15).await, [502; 15]);
+        assert_eq!(a.hits(), 25);
+
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/budget", "base": "{}",
+                  "retries": {{ "per_request": 3, "budget_percent": 1 }} }}"#,
+            a.url()
+        ));
+        assert_eq!(statuses(&app, "/budget", 1).await, [502]);
+        assert_eq!(a.hits(), 4);
+        assert_eq!(statuses(&app, "/budget", 2).await, [502, 502]);
+        assert_eq!(a.hits(), 12);
+        assert_eq!(statuses(&app, "/budget", 1).await, [502]);
+        assert_eq!(a.hits(), 14);
+    }
+
+    #[tokio::test]
+    async fn test_the_retry_budget_is_per_endpoint() {
+        let a = spawn_mock(CLOSING).await;
+        let retries = r#""retries": { "per_request": 10, "budget_percent": 1 }"#;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/a", "base": "{url}", {retries} }},
+               {{ "path": "/b", "base": "{url}", {retries} }}"#,
+            url = a.url()
+        ));
+        assert_eq!(statuses(&app, "/a", 2).await, [502, 502]);
+        assert_eq!(a.hits(), 12);
+
+        assert_eq!(statuses(&app, "/b", 1).await, [502]);
+        assert_eq!(a.hits(), 23);
+    }
+
+    #[tokio::test]
+    async fn test_a_retried_request_takes_one_token_and_one_slot() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/once", "targets": ["{}", "{}"], {RETRY_ONCE},
+                  "rate_limit": {{ "requests": 1, "per_seconds": 60 }} }}"#,
+            a.url(),
+            b.url()
+        ));
+        assert_eq!(statuses(&app, "/once", 1).await, [200]);
+
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/once", "targets": ["{}", "{}"], {RETRY_ONCE},
+                  "max_concurrent_requests": 1 }}"#,
+            a.url(),
+            b.url()
+        ));
+        assert_eq!(statuses(&app, "/once", 5).await, [200; 5]);
+        assert_eq!(b.hits(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_every_attempt_carries_the_same_request_id() {
+        let a = spawn_mock(CLOSING).await;
+        let b = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/same-id", "targets": ["{}", "http://{b}"], {RETRY_ONCE} }}"#,
+            a.url()
+        ));
+
+        let (status, headers, b_saw) = send(app, with_method("GET", "/same-id")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let ids = request_ids(&headers);
+        assert_eq!(ids.len(), 1);
+        assert!(
+            b_saw.contains(&format!("x-request-id: {}\n", ids[0])),
+            "{b_saw}"
+        );
+        let heads = a.heads.lock().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert!(
+            heads[0].contains(&format!("x-request-id: {}\r\n", ids[0])),
+            "{heads:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_no_retry_after_response_headers() {
+        let a = spawn_mock_answering(
+            ANSWERING,
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhalf",
+        )
+        .await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/half-body", "base": "{}", {RETRY_TWICE} }}"#,
+            a.url()
+        ));
+
+        let response = app.oneshot(with_method("GET", "/half-body")).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .is_err()
+        );
+        assert_eq!(a.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_without_retries_one_call_per_request() {
+        let (a, b) = (spawn_mock(CLOSING).await, spawn_mock(ANSWERING).await);
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/single", "targets": ["{}", "{}"] }}"#,
+            a.url(),
+            b.url()
+        ));
+
+        assert_eq!(statuses(&app, "/single", 1).await, [502]);
+        assert_eq!((a.hits(), b.hits()), (1, 0));
+    }
+
+    async fn spawn_refusing_h2_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streams = Arc::new(AtomicUsize::new(0));
+        let counted = streams.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if conn.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let _ = conn.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+                    let mut head = [0u8; 9];
+                    while conn.read_exact(&mut head).await.is_ok() {
+                        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                        let mut payload = vec![0u8; length as usize];
+                        if conn.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                        let stream = [head[5] & 0x7f, head[6], head[7], head[8]];
+                        let reply = match (head[3], head[4] & 1) {
+                            (4, 0) => vec![0, 0, 0, 4, 1, 0, 0, 0, 0],
+                            (1, _) => {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                [&[0, 0, 4, 3, 0][..], &stream, &[0, 0, 0, 7]].concat()
+                            }
+                            _ => continue,
+                        };
+                        let _ = conn.write_all(&reply).await;
+                    }
+                });
+            }
+        });
+        (addr, streams)
+    }
+
+    #[tokio::test]
+    async fn test_the_upstream_client_never_retries_by_itself() {
+        let (upstream, streams) = spawn_refusing_h2_upstream().await;
+        let client = upstream_client(5000)
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+
+        for (method, expected) in [(Method::GET, 1), (Method::POST, 2)] {
+            let sent = client
+                .request(method.clone(), format!("http://{upstream}/"))
+                .send()
+                .await;
+            assert!(sent.is_err(), "{method}: {sent:?}");
+            assert_eq!(streams.load(Ordering::SeqCst), expected, "{method}");
+        }
+    }
+
+    #[test]
+    fn test_every_upstream_client_comes_from_one_function() {
+        let builder = concat!("Client::", "builder");
+        let new = concat!("Client::", "new");
+        for source in [include_str!("main.rs"), include_str!("parser.rs")] {
+            assert!(!source.contains(new));
+        }
+        assert_eq!(include_str!("main.rs").matches(builder).count(), 1);
+        assert!(!include_str!("parser.rs").contains(builder));
+    }
+
+    async fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn opened_gateway(path: &str, timeouts: &str) -> (Mock, SocketAddr) {
+        let a = spawn_mock(CLOSING).await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "path": "{path}", "base": "{}", "timeouts": {timeouts},
+                  "circuit_breaker": {{ "failures": 1, "open_ms": 300 }} }}"#,
+            a.url()
+        )))
+        .await;
+        let get = format!("GET {path} HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n");
+        let response = raw_request_within(gateway, &get, Duration::from_secs(2)).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        (a, gateway)
+    }
+
+    async fn start_upload(gateway: SocketAddr, path: &str, length: usize) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+
+        let mut uploader = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        uploader
+            .write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\
+                     Content-Length: {length}\r\n\r\nh"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        uploader
+    }
+
+    #[tokio::test]
+    async fn test_an_unfinished_upload_does_not_hold_the_trial() {
+        let (a, gateway) = opened_gateway("/held-trial", r#"{ "response_ms": 300 }"#).await;
+        a.switch(ANSWERING);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let mut uploaders = Vec::new();
+        for _ in 0..4 {
+            uploaders.push(start_upload(gateway, "/held-trial", 10).await);
+        }
+        wait_for("the uploads never reached the upstream", || a.hits() == 5).await;
+
+        let response = raw_request_within(
+            gateway,
+            "GET /held-trial HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(
+            captured_logs()
+                .breaker_lines("/held-trial", "Circuit breaker closed")
+                .len(),
+            1
+        );
+        drop(uploaders);
+    }
+
+    #[tokio::test]
+    async fn test_a_complete_upload_can_be_the_trial() {
+        let (a, gateway) = opened_gateway("/post-trial", r#"{ "response_ms": 300 }"#).await;
+        a.switch(ANSWERING);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let post = "POST /post-trial HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\
+                    Content-Length: 5\r\n\r\nhello";
+
+        for _ in 0..2 {
+            let response = raw_request_within(gateway, post, Duration::from_secs(2)).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        assert_eq!(
+            captured_logs()
+                .breaker_lines("/post-trial", "Circuit breaker closed")
+                .len(),
+            1
+        );
+        assert_eq!(a.hits(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_an_upload_that_ends_after_the_trial_was_taken_gets_503() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (a, gateway) =
+            opened_gateway("/one-trial", r#"{ "response_ms": 2000, "total_ms": 5000 }"#).await;
+        a.switch(SILENT);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let mut uploader = start_upload(gateway, "/one-trial", 5).await;
+        wait_for("the upload never reached the upstream", || a.hits() == 2).await;
+        let trial = tokio::spawn(raw_request(
+            gateway,
+            "GET /one-trial HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n",
+        ));
+        wait_for("the trial never reached the upstream", || a.hits() == 3).await;
+
+        let started = Instant::now();
+        uploader.write_all(b"ello").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            uploader.read_to_string(&mut response),
+        )
+        .await
+        .expect("the upload kept waiting on the upstream")
+        .unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!trial.is_finished(), "the trial ended early");
+        trial.abort();
+    }
+
+    #[tokio::test]
+    async fn test_a_refused_retry_does_not_move_the_rotation() {
+        let (a, b, c) = (
+            spawn_mock(CLOSING).await,
+            spawn_mock(ANSWERING).await,
+            spawn_mock(ANSWERING).await,
+        );
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/starve", "targets": ["{}", "{}", "{}"],
+                  "retries": {{ "per_request": 1, "budget_percent": 1 }} }}"#,
+            a.url(),
+            b.url(),
+            c.url()
+        ));
+        statuses(&app, "/starve", 60).await;
+        let before = [a.hits(), b.hits(), c.hits()];
+
+        let last = statuses(&app, "/starve", 30).await;
+
+        let after = [a.hits(), b.hits(), c.hits()];
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2]
+            ],
+            [10, 10, 10]
+        );
+        assert_eq!(last.iter().filter(|status| **status == 502).count(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_a_request_without_a_body_keeps_its_framing_upstream() {
+        let echo = spawn_echo_upstream().await;
+        let a = spawn_mock(CLOSING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/framing", "base": "http://{echo}" }},
+               {{ "path": "/framing-retry", "targets": ["{}", "http://{echo}"], {RETRY_ONCE} }}"#,
+            a.url()
+        ));
+
+        for method in ["POST", "DELETE"] {
+            let (status, _, upstream_saw) =
+                send(app.clone(), with_method(method, "/framing")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                upstream_saw.contains("transfer-encoding: chunked\n"),
+                "{method}: {upstream_saw}"
+            );
+            assert!(
+                !has_header(&upstream_saw, "content-length"),
+                "{upstream_saw}"
+            );
+            assert!(upstream_saw.contains("body: \n"), "{upstream_saw}");
+        }
+
+        let (status, _, upstream_saw) =
+            send(app.clone(), with_method("DELETE", "/framing-retry")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            upstream_saw.contains("transfer-encoding: chunked\n"),
+            "{upstream_saw}"
+        );
+        let heads = a.heads.lock().unwrap();
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked\r\n"),
+            "{heads:?}"
+        );
     }
 
     #[tokio::test]

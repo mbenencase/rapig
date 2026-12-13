@@ -10,7 +10,8 @@ pub struct AuthConfig {
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
-    pub base: String,
+    pub base: Option<String>,
+    pub targets: Option<Vec<String>>,
     pub path: String,
 
     #[serde(default)]
@@ -26,6 +27,34 @@ pub struct Endpoint {
     pub max_concurrent_requests: Option<usize>,
 
     pub rate_limit: Option<RateLimit>,
+
+    pub circuit_breaker: Option<CircuitBreaker>,
+
+    pub retries: Option<Retries>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Retries {
+    pub per_request: u64,
+    pub budget_percent: u64,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreaker {
+    pub failures: u64,
+    pub open_ms: u64,
+}
+
+impl Endpoint {
+    pub fn targets(&self) -> &[String] {
+        match (&self.targets, &self.base) {
+            (Some(targets), _) => targets,
+            (None, Some(base)) => std::slice::from_ref(base),
+            (None, None) => &[],
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -72,6 +101,10 @@ const GATEWAY_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 const MAX_CONCURRENT_REQUESTS: usize = 1_000_000;
 const MAX_RATE_LIMIT_REQUESTS: u64 = 1_000_000;
 const MAX_RATE_LIMIT_PER_SECONDS: u64 = 86_400;
+const MAX_BREAKER_FAILURES: u64 = 1000;
+const MAX_BREAKER_OPEN_MS: u64 = 86_400_000;
+const MAX_RETRIES_PER_REQUEST: u64 = 10;
+const MAX_RETRY_BUDGET_PERCENT: u64 = 100;
 
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
     limit
@@ -114,6 +147,24 @@ fn base_problem(base: &str) -> Option<String> {
     }
 }
 
+fn targets_problems(index: usize, targets: &[String]) -> Vec<String> {
+    if targets.is_empty() {
+        return vec![format!("endpoints[{index}].targets must not be empty")];
+    }
+    let mut problems = Vec::new();
+    for (position, target) in targets.iter().enumerate() {
+        if let Some(cause) = base_problem(target) {
+            problems.push(format!("endpoints[{index}].targets[{position}] {cause}"));
+        }
+        if let Some(earlier) = targets[..position].iter().position(|t| t == target) {
+            problems.push(format!(
+                "endpoints[{index}].targets[{earlier}] and endpoints[{index}].targets[{position}] are the same"
+            ));
+        }
+    }
+    problems
+}
+
 fn methods_problem(methods: &[String]) -> Option<String> {
     if methods.is_empty() {
         Some("must not be empty".to_string())
@@ -132,8 +183,16 @@ fn validate(config: &Config) -> Result<(), String> {
         problems.push(format!("max_concurrent_requests {cause}"));
     }
     for (index, endpoint) in config.endpoints.iter().enumerate() {
-        if let Some(cause) = base_problem(&endpoint.base) {
-            problems.push(format!("endpoints[{index}].base {cause}"));
+        match (&endpoint.base, &endpoint.targets) {
+            (Some(base), None) => {
+                if let Some(cause) = base_problem(base) {
+                    problems.push(format!("endpoints[{index}].base {cause}"));
+                }
+            }
+            (None, Some(targets)) => problems.extend(targets_problems(index, targets)),
+            _ => problems.push(format!(
+                "endpoints[{index}] must hold exactly one of `base` and `targets`"
+            )),
         }
         if !endpoint.path.starts_with('/') {
             problems.push(format!("endpoints[{index}].path must start with `/`"));
@@ -163,6 +222,34 @@ fn validate(config: &Config) -> Result<(), String> {
                 if !(1..=max).contains(&value) {
                     problems.push(format!(
                         "endpoints[{index}].rate_limit.{field} must be from 1 to {max}"
+                    ));
+                }
+            }
+        }
+        if let Some(breaker) = &endpoint.circuit_breaker {
+            for (field, value, max) in [
+                ("failures", breaker.failures, MAX_BREAKER_FAILURES),
+                ("open_ms", breaker.open_ms, MAX_BREAKER_OPEN_MS),
+            ] {
+                if !(1..=max).contains(&value) {
+                    problems.push(format!(
+                        "endpoints[{index}].circuit_breaker.{field} must be from 1 to {max}"
+                    ));
+                }
+            }
+        }
+        if let Some(retries) = &endpoint.retries {
+            for (field, value, max) in [
+                ("per_request", retries.per_request, MAX_RETRIES_PER_REQUEST),
+                (
+                    "budget_percent",
+                    retries.budget_percent,
+                    MAX_RETRY_BUDGET_PERCENT,
+                ),
+            ] {
+                if !(1..=max).contains(&value) {
+                    problems.push(format!(
+                        "endpoints[{index}].retries.{field} must be from 1 to {max}"
                     ));
                 }
             }
@@ -225,7 +312,10 @@ mod tests {
         let config = parse_config_from_str(raw_json).expect("Failed to parse a valid JSON");
 
         assert_eq!(config.endpoints.len(), 2);
-        assert_eq!(config.endpoints[0].base, "http://localhost:8000");
+        assert_eq!(
+            config.endpoints[0].base.as_deref(),
+            Some("http://localhost:8000")
+        );
         assert_eq!(config.endpoints[0].path, "/api/v1/users");
         assert_eq!(config.max_body_bytes, 10 * 1024 * 1024);
     }
@@ -332,7 +422,7 @@ mod tests {
         for base in accepted {
             let raw = format!(r#"{{ "endpoints": [{{ "base": "{base}", "path": "/a" }}] }}"#);
             let config = parse_config_from_str(&raw).unwrap_or_else(|e| panic!("{base}: {e}"));
-            assert_eq!(config.endpoints[0].base, base);
+            assert_eq!(config.endpoints[0].base.as_deref(), Some(base));
         }
     }
 
@@ -517,6 +607,7 @@ mod tests {
             "endpoints",
             "max_body_bytes",
             "base",
+            "targets",
             "path",
             "strip_prefix",
             "methods",
@@ -531,9 +622,37 @@ mod tests {
             "rate_limit",
             "requests",
             "per_seconds",
+            "circuit_breaker",
+            "failures",
+            "open_ms",
+            "retries",
+            "per_request",
+            "budget_percent",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
+        assert_eq!(
+            config.endpoints[0].targets(),
+            ["http://todos-1:8000", "http://todos-2:8000"]
+        );
+        assert_eq!(
+            config.endpoints[1].targets(),
+            ["https://jsonplaceholder.typicode.com/users"]
+        );
+        assert_eq!(
+            config.endpoints[0].circuit_breaker,
+            Some(CircuitBreaker {
+                failures: 5,
+                open_ms: 30000
+            })
+        );
+        assert_eq!(
+            config.endpoints[0].retries,
+            Some(Retries {
+                per_request: 2,
+                budget_percent: 20
+            })
+        );
         assert_eq!(config.max_body_bytes, 1048576);
         assert_eq!(config.max_concurrent_requests, Some(1000));
         assert_eq!(config.endpoints[1].max_concurrent_requests, Some(100));
@@ -754,6 +873,7 @@ mod tests {
             ("auth", "401"),
             ("concurrency limits", "503"),
             ("body size", "413"),
+            ("target selection", "503"),
             ("upstream", "502"),
             ("upstream", "504"),
         ];
@@ -761,6 +881,196 @@ mod tests {
         for (row, (check, status)) in rows[2..].iter().zip(checks) {
             assert!(row.contains(&format!("| {check} | `{status}` |")), "{row}");
         }
+    }
+
+    #[test]
+    fn test_endpoint_holds_exactly_one_of_base_and_targets() {
+        let problems = problems_of(r#"{ "path": "/a" }"#);
+        assert_eq!(
+            problems,
+            "endpoints[0] must hold exactly one of `base` and `targets`"
+        );
+        assert!(!problems.contains("missing field"), "{problems}");
+
+        let problems = problems_of(
+            r#"{ "base": "http://a", "path": "/a" },
+               { "path": "/b", "base": "http://a", "targets": ["http://b"] }"#,
+        );
+        assert_eq!(
+            problems,
+            "endpoints[1] must hold exactly one of `base` and `targets`"
+        );
+
+        let raw = "{ \"endpoints\": [\n{ \"base\": \"http://a\" }\n] }";
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("missing field `path`"), "{error}");
+        assert!(error.contains("line 2 column"), "{error}");
+    }
+
+    #[test]
+    fn test_targets_must_be_distinct_usable_urls() {
+        let cases = [
+            (r#"[]"#, "endpoints[0].targets must not be empty"),
+            (
+                r#"["http://a", "ftp://b"]"#,
+                "endpoints[0].targets[1] must use the http or https scheme",
+            ),
+            (
+                r#"["http://a", "http://a"]"#,
+                "endpoints[0].targets[0] and endpoints[0].targets[1] are the same",
+            ),
+            (
+                r#"["http://user:hunter2@host?x=1"]"#,
+                "endpoints[0].targets[0] must not hold a query string",
+            ),
+        ];
+        for (targets, problem) in cases {
+            let problems = problems_of(&format!(r#"{{ "path": "/a", "targets": {targets} }}"#));
+            assert_eq!(problems, problem, "{targets}");
+            assert!(!problems.contains("hunter2"), "{problems}");
+        }
+
+        for targets in [r#""http://hunter2""#, "[5]"] {
+            let raw = format!(
+                "{{ \"endpoints\": [\n{{ \"path\": \"/a\",\n\"targets\": {targets} }}\n] }}"
+            );
+            let error = parse_config_from_str(&raw).expect_err("the config must not load");
+            assert!(error.contains("invalid type"), "{targets}: {error}");
+            assert!(error.contains("line 3 column"), "{targets}: {error}");
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains("`5`"), "{error}");
+        }
+
+        let raw = r#"{ "endpoints": [
+            { "path": "/a", "targets": ["http://a", "http://a/"] },
+            { "path": "/b", "base": "http://b" }
+        ] }"#;
+        let config = parse_config_from_str(raw).unwrap();
+        assert_eq!(config.endpoints[0].targets(), ["http://a", "http://a/"]);
+        assert_eq!(config.endpoints[1].targets(), ["http://b"]);
+    }
+
+    #[test]
+    fn test_circuit_breaker_must_be_in_range() {
+        let cases = [
+            (
+                r#""failures": 0, "open_ms": 1"#,
+                "circuit_breaker.failures must be from 1 to 1000",
+            ),
+            (
+                r#""failures": 1001, "open_ms": 1"#,
+                "circuit_breaker.failures must be from 1 to 1000",
+            ),
+            (
+                r#""failures": 1, "open_ms": 0"#,
+                "circuit_breaker.open_ms must be from 1 to 86400000",
+            ),
+            (
+                r#""failures": 1, "open_ms": 86400001"#,
+                "circuit_breaker.open_ms must be from 1 to 86400000",
+            ),
+        ];
+        for (breaker, problem) in cases {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }}, {{ "base": "http://a", "path": "/b" }},
+                   {{ "base": "http://a", "path": "/c", "circuit_breaker": {{ {breaker} }} }}"#
+            ));
+            assert_eq!(problems, format!("endpoints[2].{problem}"));
+        }
+
+        for (failures, open_ms) in [(1, 1), (1000, 86400000)] {
+            let raw = format!(
+                r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                     "circuit_breaker": {{ "failures": {failures}, "open_ms": {open_ms} }} }}] }}"#
+            );
+            let config = parse_config_from_str(&raw).unwrap();
+            assert_eq!(
+                config.endpoints[0].circuit_breaker,
+                Some(CircuitBreaker { failures, open_ms })
+            );
+        }
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a" }] }"#;
+        assert_eq!(
+            parse_config_from_str(raw).unwrap().endpoints[0].circuit_breaker,
+            None
+        );
+    }
+
+    #[test]
+    fn test_circuit_breaker_needs_both_fields_and_no_other() {
+        let raw = "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\",\n\"circuit_breaker\": { \"failures\": 5 } }\n] }";
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("missing field `open_ms`"), "{error}");
+        assert!(error.contains("line 3 column"), "{error}");
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a",
+            "circuit_breaker": { "failures": 5, "open_ms": 1, "half_open": 2 } }] }"#;
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("unknown field `half_open`"), "{error}");
+    }
+
+    #[test]
+    fn test_retries_must_be_in_range() {
+        let cases = [
+            (
+                r#""per_request": 0, "budget_percent": 1"#,
+                "retries.per_request must be from 1 to 10",
+            ),
+            (
+                r#""per_request": 11, "budget_percent": 1"#,
+                "retries.per_request must be from 1 to 10",
+            ),
+            (
+                r#""per_request": 1, "budget_percent": 0"#,
+                "retries.budget_percent must be from 1 to 100",
+            ),
+            (
+                r#""per_request": 1, "budget_percent": 101"#,
+                "retries.budget_percent must be from 1 to 100",
+            ),
+        ];
+        for (retries, problem) in cases {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "retries": {{ {retries} }} }}"#
+            ));
+            assert_eq!(problems, format!("endpoints[1].{problem}"));
+        }
+
+        for (per_request, budget_percent) in [(1, 1), (10, 100)] {
+            let raw = format!(
+                r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                     "retries": {{ "per_request": {per_request}, "budget_percent": {budget_percent} }} }}] }}"#
+            );
+            let config = parse_config_from_str(&raw).unwrap();
+            assert_eq!(
+                config.endpoints[0].retries,
+                Some(Retries {
+                    per_request,
+                    budget_percent
+                })
+            );
+        }
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a" }] }"#;
+        assert_eq!(
+            parse_config_from_str(raw).unwrap().endpoints[0].retries,
+            None
+        );
+    }
+
+    #[test]
+    fn test_retries_need_both_fields_and_no_other() {
+        let raw = "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\",\n\"retries\": { \"per_request\": 2 } }\n] }";
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("missing field `budget_percent`"), "{error}");
+        assert!(error.contains("line 3 column"), "{error}");
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a",
+            "retries": { "per_request": 2, "budget_percent": 20, "backoff_ms": 5 } }] }"#;
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("unknown field `backoff_ms`"), "{error}");
     }
 
     #[test]
