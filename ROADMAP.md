@@ -11,13 +11,18 @@ RAPIG is a single-binary reverse proxy built on `axum` and `reqwest`.
 What works today:
 
 - Reads the listen address, the config file path and the log level from `--listen-addr`, `--config` and `--log-level`, or from `RAPIG_LISTEN_ADDR`, `RAPIG_CONFIG` and `RAPIG_LOG_LEVEL`.
+- TLS termination: with `--tls-cert` and `--tls-key`, or `RAPIG_TLS_CERT` and `RAPIG_TLS_KEY`, the gateway serves only HTTPS, TLS 1.2 and 1.3 with HTTP/2 and HTTP/1.1, and `X-Forwarded-Proto` follows the connection.
 - Loads a list of endpoints from the config file, `./config.json` by default.
 - Config validation at startup: every upstream URL is an absolute `http` or `https` URL, every path starts with `/` and no path appears twice.
 - Unknown field rejection: a config field the gateway does not read stops it at startup.
 - Method restriction: an endpoint with `methods` answers `405` with `Allow` to every other method.
-- Rejects a request path that holds a `.` or `..` segment with `400`, so a request cannot leave the endpoint it matched.
-- Routes a request to the endpoint with the longest `path` that matches the request path on segment boundaries.
-- Optional per-endpoint authentication by comparing one header against a static value.
+- Request limits: a request target above 8192 bytes gets `414`, header fields above 16384 bytes get `431`, and a request with both `Content-Length` and `Transfer-Encoding` or with two `Host` headers gets `400`.
+- Rejects a request path that holds a `.` or `..` segment with `400`, also when written with `%2e`, `%2f` or `%5c` or followed by `;`, and a path with an invalid percent escape, so a request cannot leave the endpoint it matched.
+- Routes a request to the endpoint with the longest `path` that matches the canonical form of the request path on segment boundaries, and forwards the path as the client wrote it.
+- Optional per-endpoint authentication in one of two forms: one header compared with a secret, or a signed JWT in `Authorization: Bearer` checked with one of `HS256`, `RS256` and `ES256` and the `exp`, `nbf`, `iss` and `aud` claims.
+- Secrets from environment variables or files: a secret or a JWT key can be named by `_env` or `_file` instead of being written in `config.json`, and is read once at startup.
+- The header secret is compared by SHA-256 digest in constant time, so a wrong value takes the same time whatever it holds.
+- CORS per endpoint: an endpoint with `cors` answers preflights itself and adds the CORS headers for the origins it lists.
 - Forwards method, headers, query string and body to the upstream and returns the upstream response, streaming both bodies.
 - Hop-by-hop filtering: drops `Connection`, `Keep-Alive`, `Transfer-Encoding`, `Upgrade`, the other hop-by-hop headers and every header that `Connection` names, in both directions.
 - Forwarded headers: sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` on upstream requests and drops the forwarding headers a client sends.
@@ -31,7 +36,7 @@ What works today:
 - Targets: an endpoint may list several upstream URLs in `targets` instead of one `base`, and sends its requests to them in turn, round robin per endpoint.
 - Circuit breaker: an endpoint with `circuit_breaker` stops calling a target after `failures` failed attempts in a row, lets one trial request through after `open_ms`, and answers `503` at once when no target is left. The same per-target state is the passive health check.
 - Retries: an endpoint with `retries` repeats a `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT` or `DELETE` request without a body when an attempt ends without a response, on a target not yet tried, inside one `total_ms` and inside a per-endpoint retry budget refilled by `budget_percent`.
-- Emits JSON logs with the request ID as `trace_id`, method, path, status code, latency and upstream URL.
+- Emits JSON logs with the request ID as `trace_id`, method, path, status code, latency and upstream URL. No log line at any level holds a secret, a token, a request header value other than `x-request-id`, a query string or the user information of a URL.
 - Reports a startup failure in one error log line and exits with code `1`.
 - CI runs formatter, linter and tests on pull requests to `development`.
 
@@ -72,13 +77,13 @@ Defects in the existing code. These come first because every later feature build
 
 ## Milestone 3: Security
 
-- [ ] Secrets manager: load secrets from environment variables or files instead of plain text in `config.json`. Add a provider interface only when a second source is needed.
-- [ ] Compare authentication values in constant time.
-- [ ] Never write secret values or authentication headers to logs.
-- [ ] Input sanitization: reject path traversal, invalid header values, oversized headers and oversized URIs.
-- [ ] JWT validation as an authentication option.
-- [ ] TLS termination for incoming connections.
-- [ ] CORS configuration per endpoint.
+- [x] Secrets manager: load secrets from environment variables or files instead of plain text in `config.json`. Add a provider interface only when a second source is needed.
+- [x] Compare authentication values in constant time.
+- [x] Never write secret values or authentication headers to logs.
+- [x] Input sanitization: reject path traversal, invalid header values, oversized headers and oversized URIs.
+- [x] JWT validation as an authentication option.
+- [x] TLS termination for incoming connections.
+- [x] CORS configuration per endpoint.
 
 ## Milestone 4: Observability
 
