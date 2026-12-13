@@ -135,9 +135,7 @@ async fn proxy_handler(
     let mut headers = req.headers().clone();
     headers.remove(axum::http::header::HOST);
 
-    let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
 
     let start = Instant::now();
 
@@ -145,7 +143,7 @@ async fn proxy_handler(
         .http_client
         .request(method.clone(), &downstream_url)
         .headers(headers)
-        .body(body_bytes)
+        .body(body)
         .send()
         .await
         .map_err(|e| {
@@ -170,11 +168,6 @@ async fn proxy_handler(
         }
     }
 
-    let res_bytes = res
-        .bytes()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
     tracing::info!(
         "trace_id" = %trace_id,
         "http.method" = %method,
@@ -184,7 +177,9 @@ async fn proxy_handler(
         "gateway.upstream_url" = %downstream_url
     );
 
-    Ok(response_builder.body(Body::from(res_bytes)).unwrap())
+    Ok(response_builder
+        .body(Body::from_stream(res.bytes_stream()))
+        .unwrap())
 }
 
 // ==========================================
