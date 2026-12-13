@@ -337,6 +337,24 @@ async fn proxy_handler(
         return Err(StatusCode::NOT_FOUND);
     };
 
+    if let Some(methods) = &endpoint.methods
+        && !methods.iter().any(|allowed| allowed == method.as_str())
+    {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 405,
+            "Method not allowed for endpoint"
+        );
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        if let Ok(allow) = HeaderValue::from_str(&methods.join(", ")) {
+            response.headers_mut().insert(header::ALLOW, allow);
+        }
+        return Ok(response);
+    }
+
     if let Some(auth) = &endpoint.auth {
         let header_value = req.headers().get(&auth.header_name);
         let is_authorized = match header_value {
@@ -817,6 +835,147 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn spawn_counting_upstream() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().fallback(move |method: axum::http::Method| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            async move { format!("upstream saw {method}") }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, hits)
+    }
+
+    fn gateway_with_methods(upstream: SocketAddr) -> Router {
+        let raw_config = format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/some", "methods": ["GET", "POST"] }},
+                {{ "base": "http://{upstream}", "path": "/read", "methods": ["GET"] }},
+                {{ "base": "http://{upstream}", "path": "/any" }},
+                {{ "base": "http://{upstream}", "path": "/locked", "methods": ["GET"],
+                   "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}
+            ] }}"#
+        );
+        app_router(parse_config_from_str(&raw_config).unwrap())
+    }
+
+    fn with_method(method: &str, uri: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_listed_methods_are_proxied() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+
+        for (method, uri) in [("GET", "/some"), ("POST", "/some/1"), ("GET", "/read")] {
+            let (status, headers, body) =
+                send(gateway_with_methods(upstream), with_method(method, uri)).await;
+
+            assert_eq!(status, StatusCode::OK, "{method} {uri}");
+            assert_eq!(body, format!("upstream saw {method}"));
+            assert!(!headers.contains_key(header::ALLOW));
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn test_endpoint_without_methods_forwards_every_method() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let methods = [
+            "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "PROPFIND",
+        ];
+
+        for method in methods {
+            let (status, _, body) =
+                send(gateway_with_methods(upstream), with_method(method, "/any")).await;
+
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(body, format!("upstream saw {method}"));
+        }
+        let (status, _, _) =
+            send(gateway_with_methods(upstream), with_method("HEAD", "/any")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::Relaxed), methods.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn test_unlisted_method_gets_405_with_allow() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let logs = captured_logs();
+        let cases = [
+            ("DELETE", "/some", "GET, POST"),
+            ("PUT", "/some/1", "GET, POST"),
+            ("get", "/some", "GET, POST"),
+            ("HEAD", "/read", "GET"),
+            ("POST", "/read", "GET"),
+            ("PROPFIND", "/read", "GET"),
+        ];
+
+        for (method, uri, allow) in cases {
+            let (status, headers, body) =
+                send(gateway_with_methods(upstream), with_method(method, uri)).await;
+
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+            assert_eq!(headers[header::ALLOW], allow);
+            assert_eq!(body, "");
+            let ids = request_ids(&headers);
+            assert_eq!(ids.len(), 1);
+            assert!(is_uuid_v4(&ids[0]));
+            let lines = logs.lines_for(&ids[0]);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+            assert!(lines[0].contains(r#""http.status_code":405"#), "{lines:?}");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_method_check_runs_after_matching_and_before_auth() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+
+        let (status, headers, _) = send(
+            gateway_with_methods(upstream),
+            with_method("POST", "/locked"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers[header::ALLOW], "GET");
+
+        let (status, headers, _) = send(
+            gateway_with_methods(upstream),
+            with_method("GET", "/locked"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!headers.contains_key(header::ALLOW));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let request = Request::builder()
+            .uri("/locked")
+            .header("x-key", "open")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(gateway_with_methods(upstream), request).await;
+        assert_eq!(status, StatusCode::OK);
+
+        for method in ["GET", "HEAD", "POST", "DELETE", "PROPFIND"] {
+            let (status, headers, _) = send(
+                gateway_with_methods(upstream),
+                with_method(method, "/missing"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            assert!(!headers.contains_key(header::ALLOW));
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     async fn post_chunked(max_body_bytes: usize, body_len: usize) -> String {

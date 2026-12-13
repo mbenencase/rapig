@@ -16,6 +16,8 @@ pub struct Endpoint {
     #[serde(default)]
     pub strip_prefix: bool,
 
+    pub methods: Option<Vec<String>>,
+
     pub auth: Option<AuthConfig>,
 }
 
@@ -27,6 +29,10 @@ pub struct Config {
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
 }
+
+const METHODS: [&str; 9] = [
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+];
 
 fn default_max_body_bytes() -> usize {
     10 * 1024 * 1024
@@ -63,6 +69,18 @@ fn base_problem(base: &str) -> Option<String> {
     }
 }
 
+fn methods_problem(methods: &[String]) -> Option<String> {
+    if methods.is_empty() {
+        Some("must not be empty".to_string())
+    } else if methods.iter().any(|m| !METHODS.contains(&m.as_str())) {
+        Some(format!("must hold only {}", METHODS.join(", ")))
+    } else if (1..methods.len()).any(|i| methods[..i].contains(&methods[i])) {
+        Some("must not hold a method twice".to_string())
+    } else {
+        None
+    }
+}
+
 fn validate(config: &Config) -> Result<(), String> {
     let mut problems = Vec::new();
     for (index, endpoint) in config.endpoints.iter().enumerate() {
@@ -71,6 +89,9 @@ fn validate(config: &Config) -> Result<(), String> {
         }
         if !endpoint.path.starts_with('/') {
             problems.push(format!("endpoints[{index}].path must start with `/`"));
+        }
+        if let Some(cause) = endpoint.methods.as_deref().and_then(methods_problem) {
+            problems.push(format!("endpoints[{index}].methods {cause}"));
         }
         let same_path = config.endpoints[..index]
             .iter()
@@ -356,6 +377,42 @@ mod tests {
         let error = parse_config_from_str(raw).expect_err("the config must not load");
         assert!(error.contains("line 1 column"), "{error}");
         assert!(!error.contains("123456789"), "{error}");
+    }
+
+    #[test]
+    fn test_methods_must_be_distinct_known_upper_case_methods() {
+        let rejected = [
+            "[]",
+            r#"["get"]"#,
+            r#"["Get"]"#,
+            r#"["GET", "GET"]"#,
+            r#"["GET", "POST", "GET"]"#,
+            r#"["FETCH"]"#,
+            r#"["GET", "PROPFIND"]"#,
+            r#"["GET "]"#,
+            r#"[""]"#,
+        ];
+        for methods in rejected {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "methods": {methods} }}"#
+            ));
+            assert!(
+                problems.starts_with("endpoints[1].methods "),
+                "{methods}: {problems}"
+            );
+        }
+
+        let raw = r#"{ "endpoints": [
+            { "base": "http://a", "path": "/a", "methods":
+              ["TRACE", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT"] },
+            { "base": "http://a", "path": "/b", "methods": ["GET"] },
+            { "base": "http://a", "path": "/c" }
+        ] }"#;
+        let config = parse_config_from_str(raw).unwrap();
+        assert_eq!(config.endpoints[0].methods.as_ref().unwrap().len(), 9);
+        assert_eq!(config.endpoints[0].methods.as_ref().unwrap()[0], "TRACE");
+        assert_eq!(config.endpoints[2].methods, None);
     }
 
     #[test]
