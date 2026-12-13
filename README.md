@@ -60,7 +60,7 @@ Top-level fields:
 
 | Field | Type | Required | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `endpoints` | list of endpoints | yes | none | The routes the gateway serves. A request goes to the endpoint with the longest `path` that matches the request path on segment boundaries. A request that matches no endpoint gets `404`. The list may be empty. |
+| `endpoints` | list of endpoints | yes | none | The routes the gateway serves. A request goes to the endpoint with the longest `path` that matches the request path on segment boundaries. A request that matches no endpoint gets `404`. A request path that holds a `.` or `..` segment, also when written as `%2e`, gets `400`, so a request cannot leave the endpoint it matched. The list may be empty. |
 | `max_body_bytes` | integer | no | `10485760` (10 MiB) | The largest request body the gateway forwards. A larger body gets `413`. |
 
 Endpoint fields:

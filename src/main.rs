@@ -309,6 +309,13 @@ fn match_endpoint<'a>(
         .min_by_key(|e| std::cmp::Reverse(e.path.len()))
 }
 
+fn has_dot_segment(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        segment == "." || segment == ".."
+    })
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -323,6 +330,17 @@ async fn proxy_handler(
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default()
         .to_string();
+
+    if has_dot_segment(&path) {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 400,
+            "Request path holds a dot segment"
+        );
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     let endpoint = match_endpoint(&state.config.endpoints, &path);
 
@@ -717,6 +735,46 @@ mod tests {
         assert_eq!(ids.len(), 1);
         assert!(is_uuid_v4(&ids[0]));
         assert_eq!(upstream_saw.matches("x-request-id: ").count(), 1);
+    }
+
+    #[test]
+    fn test_dot_segments_are_detected() {
+        for path in [
+            "/up/../locked",
+            "/up/%2e%2E/locked",
+            "/up/.%2e/locked",
+            "/up\\..\\locked",
+            "/up/./x",
+            "/up/..",
+        ] {
+            assert!(has_dot_segment(path), "{path} was let through");
+        }
+        for path in ["/up", "/up/..x", "/up/a.b/c", "/up/.../x", "/"] {
+            assert!(!has_dot_segment(path), "{path} was refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dot_segment_path_cannot_reach_another_endpoint() {
+        let upstream = spawn_echo_upstream().await;
+        let logs = captured_logs();
+        for uri in ["/up/../locked", "/up/%2e%2E/locked"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+
+            let (status, headers, body) = send(gateway_to(upstream), request).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(body.is_empty(), "{uri} reached the upstream: {body}");
+            let ids = request_ids(&headers);
+            assert_eq!(ids.len(), 1);
+            let lines = logs.lines_for(&ids[0]);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains(r#""http.status_code":400"#));
+        }
     }
 
     #[tokio::test]

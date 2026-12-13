@@ -2,8 +2,8 @@
 
 **Approved**: 2026-12-13 - user: "Yes, delegate it to a Fable 5.2 agent."
 **Settled mid-build:** none
-**Review:** 
-**Fix pass:** 
+**Review:** sent at 9b7617a
+**Fix pass:** done - F1: a request path with a `.` or `..` segment, written plainly, as `%2e` in either letter case or behind a backslash, now gets `400` before the endpoint is matched, so it can no longer enter through one endpoint and reach the upstream path that another endpoint guards with `methods` or `auth`. The auth half of the bypass existed before this milestone. Two tests hold the probe; the README names the `400`. Notes are not fixed
 **Break the plan:** round 1 - critical: 0, high: 3 - H1 a type error from the JSON parser quotes the offending value, so an unquoted or misplaced secret reached the error line: criterion 15 and Must never row 5 now cover parser messages too. H2 a variable that is set but empty replaced the default and stopped the gateway: criterion 1 now treats empty as not set, asked with the names question. H3 a config that still holds `port`, required until Milestone 0, stops loading with no warning, and a binary rollback after a later field is added fails the same way: Must never row 3 is narrowed, criterion 28 adds an upgrade note, door 2 names the rollback cost, asked with the `port` question. Below the bar: `tracing::Level` also parses `1` to `5`, so criterion 6 now rejects digits
 
 ## Problem

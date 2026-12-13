@@ -15,6 +15,7 @@ What works today:
 - Config validation at startup: every upstream URL is an absolute `http` or `https` URL, every path starts with `/` and no path appears twice.
 - Unknown field rejection: a config field the gateway does not read stops it at startup.
 - Method restriction: an endpoint with `methods` answers `405` with `Allow` to every other method.
+- Rejects a request path that holds a `.` or `..` segment with `400`, so a request cannot leave the endpoint it matched.
 - Routes a request to the endpoint with the longest `path` that matches the request path on segment boundaries.
 - Optional per-endpoint authentication by comparing one header against a static value.
 - Forwards method, headers, query string and body to the upstream and returns the upstream response, streaming both bodies.
