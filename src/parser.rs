@@ -29,6 +29,15 @@ pub struct Endpoint {
     pub rate_limit: Option<RateLimit>,
 
     pub circuit_breaker: Option<CircuitBreaker>,
+
+    pub retries: Option<Retries>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Retries {
+    pub per_request: u64,
+    pub budget_percent: u64,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -94,6 +103,8 @@ const MAX_RATE_LIMIT_REQUESTS: u64 = 1_000_000;
 const MAX_RATE_LIMIT_PER_SECONDS: u64 = 86_400;
 const MAX_BREAKER_FAILURES: u64 = 1000;
 const MAX_BREAKER_OPEN_MS: u64 = 86_400_000;
+const MAX_RETRIES_PER_REQUEST: u64 = 10;
+const MAX_RETRY_BUDGET_PERCENT: u64 = 100;
 
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
     limit
@@ -223,6 +234,22 @@ fn validate(config: &Config) -> Result<(), String> {
                 if !(1..=max).contains(&value) {
                     problems.push(format!(
                         "endpoints[{index}].circuit_breaker.{field} must be from 1 to {max}"
+                    ));
+                }
+            }
+        }
+        if let Some(retries) = &endpoint.retries {
+            for (field, value, max) in [
+                ("per_request", retries.per_request, MAX_RETRIES_PER_REQUEST),
+                (
+                    "budget_percent",
+                    retries.budget_percent,
+                    MAX_RETRY_BUDGET_PERCENT,
+                ),
+            ] {
+                if !(1..=max).contains(&value) {
+                    problems.push(format!(
+                        "endpoints[{index}].retries.{field} must be from 1 to {max}"
                     ));
                 }
             }
@@ -598,6 +625,9 @@ mod tests {
             "circuit_breaker",
             "failures",
             "open_ms",
+            "retries",
+            "per_request",
+            "budget_percent",
         ] {
             assert!(example.contains(&format!("\"{field}\":")), "{field}");
         }
@@ -614,6 +644,13 @@ mod tests {
             Some(CircuitBreaker {
                 failures: 5,
                 open_ms: 30000
+            })
+        );
+        assert_eq!(
+            config.endpoints[0].retries,
+            Some(Retries {
+                per_request: 2,
+                budget_percent: 20
             })
         );
         assert_eq!(config.max_body_bytes, 1048576);
@@ -971,6 +1008,69 @@ mod tests {
             "circuit_breaker": { "failures": 5, "open_ms": 1, "half_open": 2 } }] }"#;
         let error = parse_config_from_str(raw).expect_err("the config must not load");
         assert!(error.contains("unknown field `half_open`"), "{error}");
+    }
+
+    #[test]
+    fn test_retries_must_be_in_range() {
+        let cases = [
+            (
+                r#""per_request": 0, "budget_percent": 1"#,
+                "retries.per_request must be from 1 to 10",
+            ),
+            (
+                r#""per_request": 11, "budget_percent": 1"#,
+                "retries.per_request must be from 1 to 10",
+            ),
+            (
+                r#""per_request": 1, "budget_percent": 0"#,
+                "retries.budget_percent must be from 1 to 100",
+            ),
+            (
+                r#""per_request": 1, "budget_percent": 101"#,
+                "retries.budget_percent must be from 1 to 100",
+            ),
+        ];
+        for (retries, problem) in cases {
+            let problems = problems_of(&format!(
+                r#"{{ "base": "http://a", "path": "/a" }},
+                   {{ "base": "http://a", "path": "/b", "retries": {{ {retries} }} }}"#
+            ));
+            assert_eq!(problems, format!("endpoints[1].{problem}"));
+        }
+
+        for (per_request, budget_percent) in [(1, 1), (10, 100)] {
+            let raw = format!(
+                r#"{{ "endpoints": [{{ "base": "http://a", "path": "/a",
+                     "retries": {{ "per_request": {per_request}, "budget_percent": {budget_percent} }} }}] }}"#
+            );
+            let config = parse_config_from_str(&raw).unwrap();
+            assert_eq!(
+                config.endpoints[0].retries,
+                Some(Retries {
+                    per_request,
+                    budget_percent
+                })
+            );
+        }
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a" }] }"#;
+        assert_eq!(
+            parse_config_from_str(raw).unwrap().endpoints[0].retries,
+            None
+        );
+    }
+
+    #[test]
+    fn test_retries_need_both_fields_and_no_other() {
+        let raw = "{ \"endpoints\": [\n{ \"base\": \"http://a\", \"path\": \"/a\",\n\"retries\": { \"per_request\": 2 } }\n] }";
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("missing field `budget_percent`"), "{error}");
+        assert!(error.contains("line 3 column"), "{error}");
+
+        let raw = r#"{ "endpoints": [{ "base": "http://a", "path": "/a",
+            "retries": { "per_request": 2, "budget_percent": 20, "backoff_ms": 5 } }] }"#;
+        let error = parse_config_from_str(raw).expect_err("the config must not load");
+        assert!(error.contains("unknown field `backoff_ms`"), "{error}");
     }
 
     #[test]
