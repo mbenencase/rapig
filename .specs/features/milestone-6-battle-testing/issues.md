@@ -44,32 +44,36 @@ These are issue texts for the owner to file on GitHub. Nothing here was sent any
 
 **Seen on:** `44db7c5`. A new log line and a new status are contracts of their own, outside the bound of criterion 41.
 
-## 5. test_sighup_before_the_gateway_listens_leads_to_one_reload fails when every CPU is busy
+## 5. Resident memory of a long run grows with memory glibc keeps, and the fix costs throughput
 
-**What happens:** with 20 busy loops on this 20 CPU machine, `cargo +1.92.0 test` fails this test at `tests/startup.rs` in `wait_for_line`: the gateway with 300 endpoints does not write its reload line within 5 seconds. It passes on an idle machine.
+**What happens:** in the soak of 1800 seconds over plain HTTP on `868280d`, resident memory went from about 54 MB at the first minute to about 72 MB at the end, and the median of the last fifth of the samples was 70984 kB against 62530 kB for the second fifth, above the bound of 10 percent, so the soak fails its rule. The review of the build found that the heap in use stayed level near 23 MB: glibc keeps freed memory in one arena per thread and returns none of it. It is not a leak.
 
-**What was expected:** a test that holds under load, with a wider time limit.
+**Measured in the fix pass, at `816ce55`, with the committed scripts:** `MALLOC_ARENA_MAX=2 scripts/soak-test.sh --duration 600` passed (`rss_kb` medians 40244 and 41772), and so did `MALLOC_ARENA_MAX=1` (35404 and 35894). `MALLOC_ARENA_MAX=2 scripts/load-test.sh` passed with a `plain` closed loop of 51700 requests per second, against 61100 for the same commit without the variable, about 15 percent less, so the setting was not put into the scripts or the image.
 
-**Steps:** `for i in $(seq 20); do timeout 120 sh -c 'while :; do :; done' & done; cargo +1.92.0 test --test startup`.
+**What was expected:** a level memory after the warm-up, by the rule of `scripts/check-samples.sh`, without losing throughput.
 
-**Seen on:** `c792cfa` (before this milestone) and `44db7c5`.
+**Options for the owner:** set `MALLOC_ARENA_MAX` in the image and accept the throughput; keep the default and judge a long soak by the heap in use instead of the resident memory; or use another allocator, which is a new dependency.
 
-## 6. Inbound HTTP/2 connections hold about 1.3 MB of memory each
+**Steps:** `RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 1800`, then the same with `MALLOC_ARENA_MAX=2` in the environment; `scripts/load-test.sh` with and without it.
 
-**What happens:** in the soak of 600 seconds over TLS on `868280d`, `k6` held about 640 client connections over HTTP/2 while it downloaded 1048576 byte bodies 20 times a second and uploaded 65536 byte bodies 50 times a second. The gateway's resident memory rose to about 840 MB, stayed near it from the fourth minute, and was still about 710 MB once the load had ended. A diagnostic run of the same script for 150 seconds over TLS with `GODEBUG=http2client=0`, so over HTTP/1.1 with the same number of connections, stayed near 56 MB and passed every check.
+**Seen on:** `868280d` and `816ce55`.
 
-**What was expected:** memory per connection close to that of HTTP/1.1, and bounded by a setting.
+## 6. The gateway has no limit on the number of inbound connections
 
-**Steps:** `RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 600 --tls`, then read `samples.csv`; for the comparison, the same command with `GODEBUG=http2client=0` in the environment. The output of the run is in `docs/battle-testing.md` under `## Soak test`.
+**What happens:** `axum::serve` 0.8.9 accepts every connection, and nothing in the gateway bounds how many are open. Memory and descriptors grow with the connections clients keep open; together with issue 2, a client can hold as many idle connections as the descriptor limit allows.
 
-**Seen on:** `868280d`. A likely cause is the flow control windows and send buffers of the `hyper` HTTP/2 server, which `axum::serve` 0.8.9 does not let the gateway set; a fix needs its own connection builder, beyond the bound of criterion 41. Not confirmed with a heap profile.
+**What was expected:** a limit on open inbound connections, past which new connections wait or are refused.
 
-## 7. Resident memory kept growing through the 30 minute soak over plain HTTP
+**Steps:** open 1000 connections to the gateway and keep them open; read `/proc/<pid>/fd` and the resident memory.
 
-**What happens:** in the soak of 1800 seconds over plain HTTP on `868280d`, resident memory went from about 54 MB at the first minute to about 72 MB at the end, slowly and with dips, and the median of the last fifth of the samples was 70984 kB against 62530 kB for the second fifth, above the bound of 10 percent. Descriptors and threads stayed level. Whether this is a leak or the allocator settling under the mix of 1 MB and 64 kB bodies was not found.
+**Seen on:** `816ce55`. A limit needs the gateway's own accept loop and a config field or a setting, so a plan of its own.
 
-**What was expected:** a level memory after the warm-up, by the rule of `scripts/check-samples.sh`.
+## 7. Startup time grows with the number of endpoints
 
-**Steps:** `RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 1800`, or longer, then read `samples.csv`. A heap profile, and a run with `MALLOC_ARENA_MAX=2` to tell the allocator from a leak, are the next steps.
+**What happens:** each endpoint builds its own `reqwest` client, which is the bulk of the startup. Timed by hand on this machine at `816ce55` with a config of 300 endpoints, the gateway wrote its listening line after about 1.2 s in a release build and 6.5 s in a debug build on an idle machine, and after 4.2 s and 17 s with 40 busy loops. A reload that changes every endpoint builds them all again.
 
-**Seen on:** `868280d`.
+**What was expected:** a startup that does not grow by several milliseconds for every endpoint, for example by sharing the TLS setup between the clients.
+
+**Steps:** write a config with 300 endpoints and time the listening line of `target/release/rapig --config <file>`.
+
+**Seen on:** `816ce55`. `test_sighup_before_the_gateway_listens_leads_to_one_reload` relies on this slow start and now waits 60 s for it.
