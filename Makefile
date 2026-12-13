@@ -1,4 +1,4 @@
-.PHONY: build release load check-scripts
+.PHONY: build release load soak check-scripts
 
 
 release:
@@ -17,6 +17,9 @@ check:
 
 load:
 	scripts/load-test.sh
+
+soak:
+	scripts/soak-test.sh $(if $(DURATION),--duration "$(DURATION)")
 
 check-scripts:
 	if command -v shellcheck >/dev/null 2>&1; then \

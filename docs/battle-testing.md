@@ -88,6 +88,35 @@ The load generator, the gateway and the upstream ran on one machine.
 
 ## Soak test
 
+Commands:
+
+```sh
+RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 1800
+RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 600 --tls
+```
+
+`make soak` runs the script with `cargo` from the path, and `make soak DURATION=86400` runs it for 24 hours. The arguments are `--duration <seconds>` (1800, at least 120), `--tls` and `--out <directory>`. Like the load test, the script refuses a tree with uncommitted changes.
+
+Method: the script starts two example upstreams, A and B, and the gateway on `127.0.0.1` with a metrics address and `--log-level warn`, its output kept in `gateway.log`. `scripts/sample-gateway.sh` writes one line to `samples.csv` every 10 seconds: resident memory, open descriptors, threads, established client and upstream connections, and the sums of the in-flight gauge, the requests, the `5xx` answers and the upstream errors. `scripts/k6/soak.js` drives this mix at fixed arrival rates for the whole duration:
+
+| Part | Requests per second | Expected answers |
+| --- | --- | --- |
+| `steady`: `GET` on a plain endpoint to upstream A | 1000 | `200` |
+| `auth`: header `auth` with the right secret, and with a wrong one | 100 and 10 | `200`, and `401` |
+| `upload`: `POST` with a 65536 byte body | 50 | `200` |
+| `download`: `GET /bytes/1048576` | 20 | `200` |
+| `timeout`: an endpoint with `response_ms: 200` to `/delay/1000` | 10 | `504` |
+| `gone`: `GET /delay/500` with a client timeout of 50 ms, so the client closes first | 10 | none, the client gave up |
+| `limited`: an endpoint with a `rate_limit` of 5 per second | 20 | `200` or `429` |
+| `flapping`: an endpoint with `circuit_breaker`, `retries` and the targets B and A | 50 | `200`, `502`, `503` or `504` |
+| `unmatched`: a path no endpoint has | 5 | `404` |
+
+While it runs, the script stops upstream B for 10 seconds out of every 40 and makes about one reload every 20 seconds, in turn by `SIGHUP` after rewriting the config, by a rename over the config file, and by writing a file that does not load and restoring the good one 5 seconds later. Each good config adds or removes the endpoint `/toggle`, and the script checks that `/toggle` answers `200` or `404` as the new config says, and that a file that does not load leaves the running config in place.
+
+The rule, fixed before any run: once the load has ended and 5 seconds have passed, a run passes only when every answer of `k6` is in the expected set of its part, the gateway is still the process the script started, its log holds no `panicked`, every in-flight gauge reads `0`, no client connection to the listen port is left, `/steady` and `/flapping`, the endpoints with a concurrency limit, answer `200`, every reload took effect and every bad file left the running config in place, `scripts/check-samples.sh` exits `0`, and the gateway exits with code `0` within 30 seconds of `SIGTERM`. `scripts/check-samples.sh` treats the first fifth of the samples as warm-up and compares the median of the last fifth with the median of the second fifth: resident memory may grow by at most the larger of 10 percent and 4096 kB, open descriptors by at most 8 and threads by at most 2. A column that holds `NA` is skipped and named. The upstream connections are sampled and reported but not judged, because the pool keeps idle connections for 90 seconds by design.
+
+Both runs below are short soaks. A growth that needs hours to show is not excluded by them. The roadmap item stays open until a run of at least 24 hours (`make soak DURATION=86400` or `scripts/soak-test.sh --duration 86400`) has passed and its report is added to this section by the owner.
+
 Result: not run yet.
 
 ## Failure tests
