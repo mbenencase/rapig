@@ -31,7 +31,60 @@ Each run is one `k6` process: its requests are tagged `warmup` for the first 5 s
 
 What the setup does to the numbers: the three programs share one machine, its caches and its memory bandwidth, so the numbers are lower and less steady than on separate machines. The loopback interface has no network latency and no packet loss. The frequency governor was the one the report names and was not changed. The upstream answers from memory in microseconds, so the table shows what the gateway adds and not what a real service takes. A closed loop number is the throughput at 64 connections and not a maximum. Numbers from another machine or another commit are not comparable with these.
 
-Result: not run yet.
+Result: the report below is the output of `RAPIG_CARGO="cargo +1.92.0" scripts/load-test.sh` with the defaults, on a clean tree at the commit it names, word for word. A first run of the same command on the same commit, at 14:32 UTC, also passed and is not published, because a `shellcheck` container ran on the machine during it.
+
+### Load test run of 2026-12-13T14:57:03Z
+
+- Date (UTC): 2026-12-13
+- Commit: `093b894`
+- CPU: 13th Gen Intel(R) Core(TM) i5-13500T, 20 CPUs
+- CPU lists: gateway `0-7`, upstream `8-11`, load generator `12-19`
+- Kernel: 6.8.0-149-generic
+- Frequency governor: powersave
+- rustc: rustc 1.92.0 (ded5c06cf 2025-12-08)
+- cargo: cargo 1.92.0 (344c4567c 2025-10-21)
+- k6: k6 v2.0.0 (commit/8c3be52cc1, go1.26.3, linux/amd64)
+- Build profile: release, `--locked`
+- Duration: 30 s per run after a warm-up of 5 s that is not recorded
+- Closed loop: 64 virtual users; open loop: 1000 pre-allocated virtual users for the small request, 100 for the bodies
+- Open loop rate: 5000 per second for the small request, 200 per second for the 1048576 byte bodies
+
+Config of the gateways (`configs/gateway.json`):
+
+```json
+{ "max_body_bytes": 2097152, "endpoints": [
+    { "base": "http://127.0.0.1:18080", "path": "/plain" },
+    { "base": "http://127.0.0.1:18080", "path": "/guarded",
+      "auth": { "header_name": "x-bench-key", "expected_value": "bench-key-for-tests-only" },
+      "rate_limit": { "requests": 1000000, "per_seconds": 1 },
+      "max_concurrent_requests": 100000 },
+    { "base": "http://127.0.0.1:18080/bytes", "path": "/download", "strip_prefix": true },
+    { "base": "http://127.0.0.1:18080", "path": "/upload" }
+] }
+```
+
+Flags of the three gateway processes:
+
+```text
+main: --listen-addr 127.0.0.1:18081 --metrics-addr 127.0.0.1:18091
+warn: --listen-addr 127.0.0.1:18082 --metrics-addr 127.0.0.1:18092 --log-level warn
+tls: --listen-addr 127.0.0.1:18083 --metrics-addr 127.0.0.1:18093 --tls-cert tests/fixtures/tls-cert.pem --tls-key tests/fixtures/tls-key.pem
+```
+
+| Row | Closed loop requests per second | Ratio to its baseline | Open loop requests per second held | med ms | p(90) ms | p(99) ms | p(99.9) ms | max ms | med minus its baseline ms | p(99) minus its baseline ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline` | 73900 | - | 5000 | 0.128 | 0.182 | 0.510 | 1.33 | 6.16 | - | - |
+| `plain` | 61400 | 0.831 | 5000 | 0.224 | 0.295 | 0.823 | 1.37 | 3.71 | 0.0964 | 0.314 |
+| `plain-warn` | 61800 | 0.837 | 5000 | 0.217 | 0.286 | 0.834 | 1.55 | 14.7 | 0.0890 | 0.324 |
+| `guarded` | 60800 | 0.823 | 5000 | 0.232 | 0.306 | 0.860 | 1.51 | 5.32 | 0.105 | 0.351 |
+| `tls-h1` | 58300 | 0.789 | 5000 | 0.255 | 0.334 | 0.972 | 1.63 | 9.31 | 0.128 | 0.462 |
+| `tls-h2` | 58500 | 0.792 | 5000 | 0.340 | 0.437 | 0.990 | 1.58 | 2.46 | 0.213 | 0.480 |
+| `baseline-download` | 12400 | - | 200 | 0.861 | 0.932 | 1.02 | 1.38 | 4.19 | - | - |
+| `download` | 3940 | 0.318 | 200 | 1.21 | 1.33 | 1.64 | 2.05 | 4.48 | 0.351 | 0.619 |
+| `baseline-upload` | 1860 | - | 200 | 1.40 | 1.53 | 2.57 | 3.80 | 4.73 | - | - |
+| `upload` | 1320 | 0.707 | 200 | 1.54 | 1.76 | 2.45 | 3.90 | 5.80 | 0.138 | -0.120 |
+
+The load generator, the gateway and the upstream ran on one machine.
 
 ## Soak test
 
