@@ -62,6 +62,33 @@ With tracing on, the gateway then sends the spans that wait for the collector, u
 
 The health probes are refused while the gateway drains, because the listener is already closed. Set the shutdown timeout below the grace period of your orchestrator, so the gateway ends the drain itself before it is killed.
 
+### Reloading the config
+
+`SIGHUP` makes the gateway load its config again without a restart:
+
+```sh
+kill -HUP <pid>
+```
+
+Each `SIGHUP` makes one reload attempt. An attempt reads the config file at the config path again, and every `expected_value_file` and JWT `key_file` it names; reads every `expected_value_env` and `key_env` variable again from the environment of the gateway, which a running process cannot change; validates the result exactly as at startup; and builds the complete new state of the gateway. Only then does it take the new config in use, in one step. Requests that arrive from then on use the new config. A request that started before keeps the config it started with until its response body ends: its upstream, its limits and its timeouts stay those of the old config. No listener and no connection is closed, and the next request on an open connection is answered by the new config.
+
+A file that does not load changes nothing: the gateway keeps the running config, unchanged in every part, writes one error log line and goes on serving. It loads the next file that is valid. An attempt writes exactly one of these log lines:
+
+| Line | Level | Fields |
+| --- | --- | --- |
+| `Config reloaded` | `INFO` | `gateway.config_path`, `gateway.reload_trigger` (`SIGHUP`), `gateway.endpoints` (the number of endpoints now in use) |
+| `Config reload failed; the running config is kept` | `ERROR` | `gateway.config_path`, `gateway.reload_trigger`, `error` (the text a startup with the same file would write) |
+
+Neither line ever holds a secret, a token, a key or the user information of a URL.
+
+The attempts run one at a time. Signals that arrive while an attempt runs lead to one more attempt at most, which reads the files as they are after the last signal.
+
+The listen address, the TLS certificate and key files, the metrics address, the OTLP endpoint, the log level, the shutdown timeout and the config path are startup settings. A reload never reads or changes them, so a change to one of them, a new TLS certificate included, needs a restart.
+
+From the `Shutdown signal received` line on, `SIGHUP` does nothing: no attempt is made, and it never counts as the second signal that ends the drain. Windows has no `SIGHUP`.
+
+Whoever can write the config file or a secret file changes the routing and the secrets of the running gateway, so both must be writable by the operator only.
+
 ### Health probes
 
 The gateway answers two paths itself, on its listen address:
@@ -287,7 +314,7 @@ The secret of an endpoint comes from exactly one of three fields of `auth`:
 - `expected_value_env` names an environment variable, such as `RAPIG_USERS_KEY`, whose value is the secret.
 - `expected_value_file` names a file whose content is the secret. The file is read up to 65536 bytes; a larger file, an empty file, a path that is not a regular file, such as a directory, a named pipe or a device, or a file that cannot be read stops the start. The same rule holds for a JWT `key_file`, the TLS files and the config file. One trailing `\n` or `\r\n` is removed, so a file written by `echo` works.
 
-A variable or a file is read once, when the gateway starts. Changing it later has no effect until a restart.
+A variable or a file is read at startup and at each reload, see [Reloading the config](#reloading-the-config). A changed file is used from the reload on; a variable cannot change while the gateway runs.
 
 The secret must not be empty, must not start or end with a space or a tab, and must hold only bytes a header value can hold, so no line feed or other control character. A secret that breaks one of these rules, a variable that is not set, empty or not UTF-8, and a file that cannot be used stop the start with one error log line that names the field and the variable or the path, never the secret.
 
@@ -354,7 +381,7 @@ The client is the peer address of the connection. An IPv4-mapped IPv6 address co
 An endpoint whose `auth` holds `jwt` passes a request only when it holds exactly one `Authorization` header of the form `Bearer <token>`, the scheme in any letter case, and the token is a JWT that meets every rule below. The check runs at the place of `auth`, after the rate limit. The token is forwarded to the upstream unchanged, in the same `Authorization` header.
 
 - Algorithm: the endpoint names exactly one of `HS256`, `RS256` and `ES256`, and a token whose header names any other algorithm, `none` included, or none at all, is refused. A key is never used for another algorithm, so an `HS256` token signed with an RSA public key is refused by an `RS256` endpoint.
-- Key: it comes from `key_env` or `key_file`, read once at startup by the rules of [Secrets](#secrets), and the same text works from either. For `HS256` it is the shared secret and must hold at least 32 bytes. For `RS256` it is a PEM RSA public key, and for `ES256` a PEM P-256 public key, as `-----BEGIN PUBLIC KEY-----`; a PEM that holds a private key does not load. Keys are not fetched from a JWKS URL, and a new key needs a restart.
+- Key: it comes from `key_env` or `key_file`, read at startup and at each reload by the rules of [Secrets](#secrets), and the same text works from either. For `HS256` it is the shared secret and must hold at least 32 bytes. For `RS256` it is a PEM RSA public key, and for `ES256` a PEM P-256 public key, as `-----BEGIN PUBLIC KEY-----`; a PEM that holds a private key does not load. Keys are not fetched from a JWKS URL, and a new key in `key_file` needs a reload.
 - Signature: it must verify with the key before any claim is read.
 - Time: the claim `exp` is required and must be a number, and a token whose `exp` is more than 60 seconds in the past is refused. A token with `nbf` more than 60 seconds ahead is refused.
 - Issuer: with `issuer`, the `iss` claim must be present and equal to it. Without `issuer`, `iss` is not checked.
@@ -430,6 +457,8 @@ The gateway now refuses requests it used to forward: a request target above 8192
 The log field `gateway.upstream_url` no longer holds the query string or the user information of the URL, and the `error` field of the `Upstream request failed` line no longer holds the URL. A log query that read a parameter from them must read it elsewhere.
 
 Every request log line now carries `request_id`, which holds the value of `x-request-id`. A log query for a request ID should read `request_id` from now on: `trace_id` still holds the request ID while tracing is off, but changes to the W3C trace ID once tracing is turned on with `--otlp-endpoint`. With tracing on, a client's `traceparent` is replaced on the way to the upstream by the gateway's own, and its `tracestate` is dropped when its `traceparent` is missing or not valid.
+
+`SIGHUP` no longer ends the gateway: it reloads the config. A supervisor that sent `SIGHUP` to stop the gateway must send `SIGTERM` instead, and a gateway started from a terminal keeps running when the terminal closes.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 

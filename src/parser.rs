@@ -673,6 +673,7 @@ pub fn parse_config(json_str: &str, sources: &Sources) -> Result<Config, String>
     Ok(config)
 }
 
+#[cfg(test)]
 pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
     let sources = Sources {
         var: &|name| std::env::var_os(name),
@@ -681,10 +682,29 @@ pub fn parse_config_from_str(json_str: &str) -> Result<Config, String> {
     parse_config(json_str, &sources)
 }
 
+pub fn load_config_file(
+    file_path: &str,
+    seen: &mut dyn FnMut(&str, &std::io::Result<Vec<u8>>),
+) -> Result<Config, String> {
+    let raw = regular_file(file_path).and_then(|()| std::fs::read(file_path));
+    seen(file_path, &raw);
+    let raw = String::from_utf8(raw.map_err(|e| e.to_string())?)
+        .map_err(|_| "stream did not contain valid UTF-8".to_string())?;
+    let seen = std::cell::RefCell::new(seen);
+    let sources = Sources {
+        var: &|name| std::env::var_os(name),
+        file: &|path| {
+            let read = read_secret_file(path);
+            (seen.borrow_mut())(path, &read);
+            read
+        },
+    };
+    parse_config(&raw, &sources)
+}
+
+#[cfg(test)]
 pub fn parse_config_from_file(file_path: &str) -> Result<Config, String> {
-    regular_file(file_path).map_err(|e| e.to_string())?;
-    let raw = std::fs::read_to_string(file_path).map_err(|e| e.to_string())?;
-    parse_config_from_str(&raw)
+    load_config_file(file_path, &mut |_, _| {})
 }
 
 #[cfg(test)]
@@ -1376,10 +1396,12 @@ mod tests {
             ("metrics.rs", include_str!("metrics.rs")),
             ("trace.rs", include_str!("trace.rs")),
             ("export.rs", include_str!("export.rs")),
+            ("reload.rs", include_str!("reload.rs")),
             (
                 "tests/observability.rs",
                 include_str!("tests/observability.rs"),
             ),
+            ("tests/reload.rs", include_str!("tests/reload.rs")),
             ("startup.rs", include_str!("../tests/startup.rs")),
         ] {
             assert!(
@@ -1389,6 +1411,31 @@ mod tests {
                 "{name} holds a comment line"
             );
         }
+    }
+
+    #[test]
+    fn test_readme_documents_the_reload() {
+        let readme = include_str!("../README.md");
+        let (_, reloading) = readme
+            .split_once("### Reloading the config")
+            .expect("the README must hold the section Reloading the config");
+        let (reloading, _) = reloading.split_once("\n### ").unwrap();
+        for part in [
+            "SIGHUP",
+            "Config reloaded",
+            "Config reload failed; the running config is kept",
+            "expected_value_file",
+            "key_file",
+            "TLS",
+            "Windows",
+            "writable by the operator only",
+        ] {
+            assert!(reloading.contains(part), "{part} is missing in the section");
+        }
+        assert!(!readme.contains("read once, when the gateway starts"));
+        let (_, upgrade) = readme.split_once("### Upgrade note").unwrap();
+        assert!(upgrade.contains("`SIGHUP` no longer ends the gateway"));
+        assert!(upgrade.contains("must send `SIGTERM`"));
     }
 
     #[test]
