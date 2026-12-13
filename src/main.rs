@@ -858,6 +858,17 @@ fn upstream_url(target: &str, endpoint: &parser::Endpoint, path: &str, query: &s
     }
 }
 
+fn log_url(url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(url) else {
+        return String::new();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
 fn match_endpoint<'a>(
     endpoints: &'a [parser::Endpoint],
     path: &str,
@@ -1108,7 +1119,7 @@ async fn proxy_handler(
         tracing::error!(
             "trace_id" = %trace_id,
             "http.path" = %path,
-            "gateway.upstream_url" = %downstream_url,
+            "gateway.upstream_url" = %log_url(downstream_url),
             "gateway.timeout" = cause,
             "http.status_code" = 504,
             "Upstream did not answer in time"
@@ -1181,7 +1192,7 @@ async fn proxy_handler(
                     "trace_id" = %trace_id,
                     "http.path" = %path,
                     "gateway.attempt" = tried.len(),
-                    "gateway.upstream_url" = %downstream_url,
+                    "gateway.upstream_url" = %log_url(&downstream_url),
                     "Retrying upstream call"
                 );
                 ticket = next;
@@ -1197,8 +1208,8 @@ async fn proxy_handler(
                 tracing::error!(
                     "trace_id" = %trace_id,
                     "http.path" = %path,
-                    "gateway.upstream_url" = %downstream_url,
-                    "error" = %e,
+                    "gateway.upstream_url" = %log_url(&downstream_url),
+                    "error" = %e.without_url(),
                     "http.status_code" = 502,
                     "Upstream request failed"
                 );
@@ -1221,7 +1232,7 @@ async fn proxy_handler(
         "http.path" = %path,
         "http.status_code" = status_code.as_u16(),
         "http.latency_ms" = request_time.as_millis(),
-        "gateway.upstream_url" = %downstream_url
+        "gateway.upstream_url" = %log_url(&downstream_url)
     );
 
     let body_trace_id = trace_id.clone();
@@ -4637,6 +4648,116 @@ mod tests {
         assert_eq!(include_str!("main.rs").matches(compare).count(), 1);
         assert!(!include_str!("parser.rs").contains(compare));
         assert_eq!(sha256(b"open-sesame").as_ref().len(), 32);
+    }
+
+    #[test]
+    fn test_log_url_is_scheme_host_port_and_path() {
+        assert_eq!(
+            log_url("http://user:hunter2@users:8000/api/users/1?token=s3cret#top"),
+            "http://users:8000/api/users/1"
+        );
+        assert_eq!(log_url("https://users/a/b"), "https://users/a/b");
+        assert_eq!(log_url("http://hunter2"), "http://hunter2/");
+        assert_eq!(log_url("not a url hunter2"), "");
+    }
+
+    fn assert_clean_lines(request_id: &str, count: usize) -> Vec<String> {
+        let lines = captured_logs().lines_for(request_id);
+        assert_eq!(lines.len(), count, "{lines:?}");
+        for line in &lines {
+            for marker in ["hunter2", "s3cret", "user:", "token"] {
+                assert!(!line.contains(marker), "{marker} in {line}");
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn test_logged_upstream_url_has_no_user_information_and_no_query() {
+        let upstream = spawn_uri_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://user:hunter2@{upstream}/api", "path": "/users" }}"#
+        ));
+
+        let (status, _, upstream_saw) =
+            send(app, get_with_id("/users/1?token=s3cret", "clean-final")).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(upstream_saw, "/api/users/1?token=s3cret");
+        let lines = assert_clean_lines("clean-final", 1);
+        assert!(
+            lines[0].contains(&format!(
+                r#""gateway.upstream_url":"http://{upstream}/api/users/1""#
+            )),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_502_and_504_lines_have_no_user_information_and_no_query() {
+        let closing = spawn_mock(CLOSING).await;
+        let answering = spawn_mock(ANSWERING).await;
+        let silent = spawn_mock(SILENT).await;
+        let app = gateway_with(&format!(
+            r#"{{ "path": "/retried", "retries": {{ "per_request": 1, "budget_percent": 100 }},
+                  "targets": ["http://user:hunter2@{}/api", "http://user:hunter2@{}/api"] }},
+               {{ "path": "/failed", "base": "http://user:hunter2@127.0.0.1:1/api" }},
+               {{ "path": "/silent", "base": "http://user:hunter2@{}/api",
+                  "timeouts": {{ "response_ms": 200 }} }}"#,
+            closing.addr, answering.addr, silent.addr
+        ));
+
+        let (status, _, _) = send(
+            app.clone(),
+            get_with_id("/retried/1?token=s3cret", "clean-retry"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let lines = assert_clean_lines("clean-retry", 2);
+        assert!(lines[0].contains("Retrying upstream call"), "{lines:?}");
+        assert!(
+            lines[0].contains(&format!(
+                r#""gateway.upstream_url":"http://{}/api/retried/1""#,
+                closing.addr
+            )),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains(&format!(
+                r#""gateway.upstream_url":"http://{}/api/retried/1""#,
+                answering.addr
+            )),
+            "{lines:?}"
+        );
+
+        let (status, _, _) = send(
+            app.clone(),
+            get_with_id("/failed/p?token=s3cret", "clean-502"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let lines = assert_clean_lines("clean-502", 1);
+        assert!(lines[0].contains("Upstream request failed"), "{lines:?}");
+        assert!(
+            lines[0].contains(r#""error":"error sending request""#),
+            "{lines:?}"
+        );
+        assert_eq!(lines[0].matches("127.0.0.1:1/").count(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(r#""gateway.upstream_url":"http://127.0.0.1:1/api/failed/p""#),
+            "{lines:?}"
+        );
+
+        let (status, _, _) = send(app, get_with_id("/silent/p?token=s3cret", "clean-504")).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        let lines = assert_clean_lines("clean-504", 1);
+        assert!(
+            lines[0].contains(&format!(
+                r#""gateway.upstream_url":"http://{}/api/silent/p""#,
+                silent.addr
+            )),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]

@@ -204,6 +204,19 @@ The rate limit is checked before `auth`, so a request with a wrong secret takes 
 
 The client is the peer address of the connection. An IPv4-mapped IPv6 address counts as its IPv4 address, and an IPv6 address counts by its first 64 bits. The gateway does not read `X-Forwarded-For`, `Forwarded` or `X-Real-IP` for this, so every client behind one proxy, load balancer or NAT address shares one bucket. Each endpoint tracks at most 100000 clients; when that many are tracked, the buckets that are full again are dropped, and a new client that still does not fit is forwarded without being counted.
 
+### Logs and secrets
+
+The gateway writes its logs as JSON lines, and no line, at any log level and from the gateway or from the libraries it uses, holds:
+
+- the value of a request header, other than `x-request-id`, which is written as `trace_id`; the `401` line names the header that carries the secret as `gateway.auth_header`, never its value;
+- a query string;
+- a secret, nor the content of a variable or of a file a secret comes from;
+- a bearer token, or a cookie.
+
+The field `gateway.upstream_url` holds the scheme, the host, the port and the path of the URL the gateway called, without user information such as `user:password@` and without the query string: a call to `http://user:pass@users:8000/api/users/1?token=abc` is written as `http://users:8000/api/users/1`. The `Upstream request failed` line writes the error without its URL, such as `error sending request`.
+
+The field `http.path` is written as the client sent it, so a secret must never be put in a path.
+
 ### Upgrade note
 
 The config is now strict. A config that holds `port` or any other field the gateway does not read no longer loads: the gateway names the field and exits. Remove `port` from every endpoint before you upgrade.
@@ -217,6 +230,8 @@ A config that uses none of `targets`, `circuit_breaker` and `retries` behaves as
 An endpoint may now name several upstream URLs with `targets` instead of `base`. An endpoint that holds neither is now reported as ``endpoints[<index>] must hold exactly one of `base` and `targets` `` instead of ``missing field `base` ``, and an endpoint that holds both no longer loads.
 
 A secret can now come from a variable or a file, and the header form of `auth` is stricter: a config with an empty `expected_value`, one that starts or ends with a space or a tab, or a `header_name` that is not a valid HTTP header name no longer loads. Such an endpoint could never be passed, or let a request with an empty header through.
+
+The log field `gateway.upstream_url` no longer holds the query string or the user information of the URL, and the `error` field of the `Upstream request failed` line no longer holds the URL. A log query that read a parameter from them must read it elsewhere.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 

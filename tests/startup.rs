@@ -1198,3 +1198,124 @@ fn test_endless_secret_file_stops_the_start_at_once() {
         ],
     );
 }
+
+fn output_of(mut child: Gateway) -> String {
+    child.kill();
+    let output = child.output();
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text
+}
+
+const MARKERS: [&str; 9] = [
+    "mkvariable71",
+    "mkfile72",
+    "mkplain73",
+    "mkwrong74",
+    "mkbearer75",
+    "mkcookie76",
+    "mkquery77",
+    "mkuserinfo78",
+    "mkquery79",
+];
+
+fn marker_config(dir: &Path, upstream: &str) {
+    fs::write(dir.join("key.txt"), format!("{}\n", MARKERS[1])).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{upstream}", "path": "/variable",
+                   "auth": {{ "header_name": "x-key", "expected_value_env": "RAPIG_MARKER_KEY" }} }},
+                {{ "base": "http://{upstream}", "path": "/file",
+                   "auth": {{ "header_name": "x-key", "expected_value_file": "key.txt" }} }},
+                {{ "base": "http://{upstream}", "path": "/plain",
+                   "auth": {{ "header_name": "x-key", "expected_value": "{}" }} }},
+                {{ "base": "http://user:{}@127.0.0.1:1", "path": "/dead" }}
+            ] }}"#,
+            MARKERS[2], MARKERS[7]
+        ),
+    )
+    .unwrap();
+}
+
+fn send_marker_requests(addr: &str) {
+    let expect = |response: String, status: &str| {
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    };
+    let key = |marker: &str| format!("x-key: {marker}");
+    expect(get(addr, "/variable", &[&key(MARKERS[0])]), "200");
+    expect(get(addr, "/file", &[&key(MARKERS[1])]), "200");
+    expect(get(addr, "/plain", &[&key(MARKERS[2])]), "200");
+    expect(get(addr, "/variable", &[&key(MARKERS[3])]), "401");
+    expect(
+        get(
+            addr,
+            &format!("/plain?q={}", MARKERS[6]),
+            &[
+                &key(MARKERS[2]),
+                &format!("Authorization: Bearer {}", MARKERS[4]),
+                &format!("Cookie: session={}", MARKERS[5]),
+            ],
+        ),
+        "200",
+    );
+    expect(get(addr, &format!("/dead?q={}", MARKERS[8]), &[]), "502");
+}
+
+fn assert_no_marker(output: &str) {
+    for marker in MARKERS {
+        assert!(!output.contains(marker), "{marker} is in {output}");
+    }
+}
+
+#[test]
+fn test_trace_logs_hold_no_secret_header_value_or_query() {
+    let dir = work_dir("marker-logs");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    marker_config(&dir, &upstream);
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--log-level", "trace"],
+        &[("RAPIG_MARKER_KEY", MARKERS[0])],
+        &addr,
+    );
+
+    send_marker_requests(&addr);
+    let output = output_of(child);
+
+    assert_no_marker(&output);
+    let unauthorized: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains(r#""http.status_code":401"#))
+        .collect();
+    assert_eq!(unauthorized.len(), 1, "{output}");
+    assert!(
+        unauthorized[0].contains(r#""gateway.auth_header":"x-key""#),
+        "{output}"
+    );
+    assert!(output.contains(r#""http.status_code":502"#), "{output}");
+    assert_eq!(
+        output.matches(r#""http.status_code":200"#).count(),
+        4,
+        "{output}"
+    );
+    assert!(output.contains(r#""level":"TRACE""#), "{output}");
+}
+
+#[test]
+fn test_secret_source_error_holds_no_marker() {
+    let dir = work_dir("marker-startup");
+    locked_config(&dir, "127.0.0.1:1", r#""expected_value_file": "key.txt""#);
+    fs::write(dir.join("key.txt"), "mkstartup80\n\n").unwrap();
+
+    let (code, output) = run_gateway(&dir, &[], &[]);
+
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &["endpoints[0].auth.expected_value_file"]);
+    assert!(!output.contains("mkstartup80"), "{output}");
+}
