@@ -1,4 +1,5 @@
 verified_sha: 04a03619384f6d7d4c64ffaaeced377661c19c60
+fix_pass_sha: 816ce5588b058d0c097f703f888423f4d88d1537
 
 # Review: Milestone 6 Battle Testing
 

@@ -199,6 +199,78 @@ time_s,rss_kb,fds,threads,client_conns,upstream_conns,in_flight,requests_total,r
 
 `k6` speaks HTTP/2 over TLS, and with about 640 client connections the gateway's resident memory rose to the level above and stayed near it from the fourth minute, and stayed high after the load ended. The review of this milestone found the cause: the response header values the gateway relayed were slices of the upstream read buffer, which grows to about 400 kB while a large body is read, and the header table of each inbound HTTP/2 connection kept about 26 of them, so a connection that downloads held about 10 MB until it closed. Commit `816ce55` copies each relayed header value into its own allocation, with a regression test that holds one HTTP/2 connection through 50 downloads of 1 MB.
 
+Runs after the fix pass, on a clean tree at commit `04f822c`, whose code is that of `816ce55`. The run of 1800 seconds over plain HTTP, `RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 1800`, failed the same rule on resident memory, for the allocator cause given above, so it wrote no report and none is published. The run of 600 seconds over TLS, `RAPIG_CARGO="cargo +1.92.0" scripts/soak-test.sh --duration 600 --tls`, passed, and its report follows word for word. Its raw output stays under `target/battle/soak-<UTC time>/` on the machine that ran it and is not committed.
+
+### Soak test run of 2026-12-13T18:46:39Z, 601 seconds
+
+- Date (UTC): 2026-12-13
+- Commit: `04f822c`
+- CPU: 13th Gen Intel(R) Core(TM) i5-13500T, 20 CPUs, no CPU pinning
+- Kernel: 6.8.0-149-generic
+- Frequency governor: powersave
+- rustc: rustc 1.92.0 (ded5c06cf 2025-12-08)
+- cargo: cargo 1.92.0 (344c4567c 2025-10-21)
+- k6: k6 v2.0.0 (commit/8c3be52cc1, go1.26.3, linux/amd64)
+- Build profile: release, `--locked`
+- Duration asked: 600 s; measured from the start to the end of the load: 601 s
+- TLS: true
+- Mix, requests per second: steady 1000, auth 100 with the right secret and 10 with a wrong one, upload of 65536 bytes 50, download of 1048576 bytes 20, timeout 10, gone 10, limited 20, flapping 50, unmatched 5
+- Reloads made: 28 (about one every 20 seconds: SIGHUP, rename and a file that does not load, in turn); upstream B stops of 10 s: 14
+
+Config at the start (`config-with-toggle.json`; the reloads switch to `config-without-toggle.json` and back):
+
+```json
+{ "endpoints": [
+    { "base": "http://127.0.0.1:18182", "path": "/steady", "max_concurrent_requests": 1000 },
+    { "base": "http://127.0.0.1:18182", "path": "/auth",
+      "auth": { "header_name": "x-soak-key", "expected_value": "soak-key-for-tests-only" } },
+    { "base": "http://127.0.0.1:18182", "path": "/upload" },
+    { "base": "http://127.0.0.1:18182/bytes", "path": "/download", "strip_prefix": true },
+    { "base": "http://127.0.0.1:18182/delay", "path": "/timeout", "strip_prefix": true,
+      "timeouts": { "response_ms": 200 } },
+    { "base": "http://127.0.0.1:18182/delay", "path": "/gone", "strip_prefix": true },
+    { "base": "http://127.0.0.1:18182", "path": "/limited", "rate_limit": { "requests": 5, "per_seconds": 1 } },
+    { "targets": ["http://127.0.0.1:18183", "http://127.0.0.1:18182"], "path": "/flapping", "max_concurrent_requests": 1000,
+      "timeouts": { "response_ms": 1000 },
+      "circuit_breaker": { "failures": 3, "open_ms": 2000 },
+      "retries": { "per_request": 1, "budget_percent": 20 } },
+    { "base": "http://127.0.0.1:18182", "path": "/toggle" }
+] }
+```
+
+| Part and answer | Count |
+| --- | --- |
+| `auth_200` | 60001 |
+| `auth_wrong_401` | 6001 |
+| `download_200` | 12001 |
+| `flapping_200` | 30001 |
+| `gone_0` | 6001 |
+| `limited_200` | 3004 |
+| `limited_429` | 8997 |
+| `steady_200` | 600001 |
+| `timeout_504` | 6001 |
+| `unmatched_404` | 3001 |
+| `upload_200` | 30001 |
+
+First and last sample:
+
+```text
+time_s,rss_kb,fds,threads,client_conns,upstream_conns,in_flight,requests_total,responses_5xx,upstream_errors
+0,11560,11,21,0,0,0,0,0,0
+604,61440,30,22,0,19,0,759153,6001,6099
+```
+
+`scripts/check-samples.sh`:
+
+```text
+rss_kb: median of the second fifth 59386, median of the last fifth 61282
+fds: median of the second fifth 671.5, median of the last fifth 668
+threads: median of the second fifth 22, median of the last fifth 22
+check samples: no growth
+```
+
+This run lasted 10.0 minutes.
+
 ## Failure tests
 
 The failure tests run in `cargo test`, over real connections against raw upstreams written in the tests (`src/tests/failures.rs`) and through the built binary (`tests/startup.rs`). Each case asserts the status the client receives, the log line, the metrics, and that the in-flight gauge returns to `0` and a following request to an endpoint with `max_concurrent_requests: 1` is answered `200`.

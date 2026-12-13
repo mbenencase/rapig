@@ -115,7 +115,7 @@ Required before `main` is created and `v0.0.1` is released.
 - [x] Integration tests against a mock upstream covering routing, authentication, prefix stripping, timeouts and error paths.
 - [x] Load test with published throughput and latency numbers.
 - [ ] Soak test to detect memory growth and connection leaks.
-  `scripts/soak-test.sh` exists, and two short soaks, 30 minutes over plain HTTP and 10 minutes over TLS, ran and failed their memory rule (see `docs/battle-testing.md`). This closes with a run of at least 24 hours by the owner that passes.
+  `scripts/soak-test.sh` exists. After the fix pass the 10 minute soak over TLS passed, and the 30 minute soak over plain HTTP still fails its memory rule on memory the allocator keeps (see `docs/battle-testing.md`). This closes with a run of at least 24 hours by the owner that passes.
 - [x] Failure tests: slow upstream, upstream that resets connections, upstream that is down.
 - [ ] Run the gateway in front of a real service for a sustained period.
   `scripts/sustained-run.sh` and the runbook in `docs/battle-testing.md` exist. This closes with a run of at least 7 days by the owner.
