@@ -92,6 +92,7 @@ fn spawn_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Child
         .env_remove("RAPIG_TLS_CERT")
         .env_remove("RAPIG_TLS_KEY")
         .env_remove("RAPIG_METRICS_ADDR")
+        .env_remove("RAPIG_OTLP_ENDPOINT")
         .envs(variables.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -602,6 +603,8 @@ fn test_help_prints_the_settings_and_exits_with_zero() {
         "RAPIG_TLS_KEY",
         "--metrics-addr",
         "RAPIG_METRICS_ADDR",
+        "--otlp-endpoint",
+        "RAPIG_OTLP_ENDPOINT",
     ] {
         assert!(stdout.contains(part), "{part} is missing in {stdout}");
     }
@@ -2055,4 +2058,249 @@ fn test_shutdown_closes_the_metrics_address_without_waiting_for_it() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
     assert!(response.ends_with("slow ok"), "{response}");
     assert_eq!(code, Some(0), "{output}");
+}
+
+struct Collector {
+    addr: String,
+    connections: mpsc::Receiver<()>,
+    bodies: mpsc::Receiver<(String, String)>,
+}
+
+fn collector(answer: &'static str) -> Collector {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (connected, connections) = mpsc::channel();
+    let (received, bodies) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = connected.send(());
+            let received = received.clone();
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .map(|value| value.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if seen.len() >= head_end + 4 + length {
+                            let head = text[..head_end].to_string();
+                            let body =
+                                String::from_utf8_lossy(&seen[head_end + 4..head_end + 4 + length])
+                                    .into_owned();
+                            let _ = received.send((head, body));
+                            if answer.is_empty() {
+                                sleep(Duration::from_secs(60));
+                                return;
+                            }
+                            let _ = stream.write_all(answer.as_bytes());
+                            seen.drain(..head_end + 4 + length);
+                            continue;
+                        }
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    Collector {
+        addr,
+        connections,
+        bodies,
+    }
+}
+
+const COLLECTOR_OK: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+
+fn echo_upstream() -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (seen_tx, seen) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let seen_tx = seen_tx.clone();
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let _ = seen_tx.send(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn up_config(dir: &Path, upstream: &str) {
+    fs::write(
+        dir.join("config.json"),
+        format!(r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/up" }}] }}"#),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_otlp_endpoint_is_resolved_like_every_setting() {
+    let dir = work_dir("otlp-endpoint");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let flag_url = format!("http://{}", free_addr());
+    let cases = [
+        (vec![], vec![], false),
+        (vec!["--otlp-endpoint", flag_url.as_str()], vec![], true),
+        (
+            vec![],
+            vec![("RAPIG_OTLP_ENDPOINT", flag_url.as_str())],
+            true,
+        ),
+        (vec![], vec![("RAPIG_OTLP_ENDPOINT", "")], false),
+        (
+            vec!["--otlp-endpoint", flag_url.as_str()],
+            vec![("RAPIG_OTLP_ENDPOINT", "not a url")],
+            true,
+        ),
+    ];
+    for (flags, variables, tracing) in cases {
+        let addr = free_addr();
+        let mut args = vec!["--listen-addr", addr.as_str()];
+        args.extend(flags);
+        let child = serving_gateway(&dir, &args, &variables, &addr);
+        let response = get(&addr, "/healthz", &[]);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let output = output_of(child);
+        assert!(
+            listening_line(&output).contains(&format!(r#""gateway.tracing":{tracing}"#)),
+            "{args:?} {variables:?}: {output}"
+        );
+    }
+}
+
+#[test]
+fn test_otel_variables_do_not_turn_tracing_on() {
+    let dir = work_dir("otel-variables");
+    let (upstream, seen) = echo_upstream();
+    up_config(&dir, &upstream);
+    let collector = collector(COLLECTOR_OK);
+    let url = format!("http://{}", collector.addr);
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr],
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", url.as_str()),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", url.as_str()),
+        ],
+        &addr,
+    );
+
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let head = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!head.contains("traceparent"), "{head}");
+    assert!(
+        collector
+            .connections
+            .recv_timeout(Duration::from_secs(1))
+            .is_err()
+    );
+    assert!(collector.bodies.try_recv().is_err());
+    let output = output_of(child);
+    assert!(
+        listening_line(&output).contains(r#""gateway.tracing":false"#),
+        "{output}"
+    );
+}
+
+#[test]
+fn test_a_collector_that_is_not_there_does_not_stop_the_gateway() {
+    let dir = work_dir("otlp-absent");
+    let (upstream, seen) = echo_upstream();
+    up_config(&dir, &upstream);
+    let (addr, absent) = (free_addr(), format!("http://{}", free_addr()));
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--otlp-endpoint", &absent],
+        &[],
+        &addr,
+    );
+
+    let response = get(&addr, "/up", &[]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let head = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.contains("traceparent: 00-"), "{head}");
+    let output = output_of(child);
+    assert!(
+        listening_line(&output).contains(r#""gateway.tracing":true"#),
+        "{output}"
+    );
+}
+
+#[test]
+fn test_unusable_otlp_endpoint_exits_with_one_error_line_without_the_value() {
+    let dir = work_dir("otlp-unusable");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let cases = [
+        ("collector:4318", "absolute http or https URL"),
+        ("ftp://collector", "absolute http or https URL"),
+        ("http://", "absolute http or https URL"),
+        ("not a url", "absolute http or https URL"),
+        ("http://user:hunter7@collector:4318", "user information"),
+        ("http://collector:4318?key=hunter7", "query string"),
+        ("http://collector:4318#hunter7", "fragment"),
+        ("http://collector:4318/v1/traces", "without `/v1/traces`"),
+        ("http://collector:4318/v1/traces/", "without `/v1/traces`"),
+        (
+            "http://collector:4318/otlp/v1/traces",
+            "without `/v1/traces`",
+        ),
+    ];
+    for (value, rule) in cases {
+        for (args, variables) in [
+            (vec!["--otlp-endpoint", value], vec![]),
+            (vec![], vec![("RAPIG_OTLP_ENDPOINT", value)]),
+        ] {
+            let (code, output) = run_gateway(&dir, &args, &variables);
+            assert_eq!(code, Some(1), "{value}: {output}");
+            assert_one_error_line(&output, &["--otlp-endpoint", rule]);
+            assert!(!output.contains("hunter7"), "{output}");
+            assert!(!output.contains(value), "{output}");
+        }
+    }
+
+    for value in [
+        "http://collector:4318",
+        "http://collector:4318/",
+        "https://collector.example/otlp",
+    ] {
+        let addr = free_addr();
+        let child = serving_gateway(
+            &dir,
+            &["--listen-addr", &addr, "--otlp-endpoint", value],
+            &[],
+            &addr,
+        );
+        let output = output_of(child);
+        assert!(
+            listening_line(&output).contains(r#""gateway.tracing":true"#),
+            "{output}"
+        );
+    }
 }

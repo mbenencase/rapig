@@ -1309,6 +1309,19 @@ mod tests {
     }
 
     #[test]
+    fn test_readme_documents_tracing() {
+        let readme = include_str!("../README.md");
+        for part in [
+            "--otlp-endpoint",
+            "RAPIG_OTLP_ENDPOINT",
+            "request_id",
+            "traceparent",
+        ] {
+            assert!(readme.contains(part), "{part} is missing in the README");
+        }
+    }
+
+    #[test]
     fn test_readme_lists_every_gateway_answer_in_check_order() {
         let readme = include_str!("../README.md");
         let (_, answers) = readme

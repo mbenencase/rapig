@@ -1,7 +1,17 @@
 use super::*;
 
 fn observed(raw_config: &str) -> (Router, Router) {
-    gateway_routers(parse_config_from_str(raw_config).unwrap()).unwrap()
+    gateway_routers(parse_config_from_str(raw_config).unwrap(), false).unwrap()
+}
+
+fn traced(raw_config: &str) -> Router {
+    gateway_routers(parse_config_from_str(raw_config).unwrap(), true)
+        .unwrap()
+        .0
+}
+
+fn traced_with(endpoints: &str) -> Router {
+    traced(&format!(r#"{{ "endpoints": [{endpoints}] }}"#))
 }
 
 fn observed_with(endpoints: &str) -> (Router, Router) {
@@ -779,5 +789,495 @@ async fn test_upstream_errors_are_counted_per_attempt_and_kind() {
             Some("1"),
             "{endpoint} {status} in {body}"
         );
+    }
+}
+
+const W3C_TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const W3C_PARENT: &str = "00f067aa0ba902b7";
+
+fn w3c_traceparent(flags: &str) -> String {
+    format!("00-{W3C_TRACE}-{W3C_PARENT}-{flags}")
+}
+
+fn with_headers(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut request = get_request(uri);
+    for (name, value) in headers {
+        request.headers_mut().append(
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
+    }
+    request
+}
+
+fn header_values(upstream_saw: &str, name: &str) -> Vec<String> {
+    upstream_saw
+        .lines()
+        .filter_map(|line| line.strip_prefix(&format!("{name}: ")))
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_traceparent(value: &str, trace_id: Option<&str>, flags: &str) -> bool {
+    let parts: Vec<&str> = value.split('-').collect();
+    let lower_hex = |part: &str, len: usize| {
+        part.len() == len
+            && part
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && part.bytes().any(|byte| byte != b'0')
+    };
+    parts.len() == 4
+        && parts[0] == "00"
+        && lower_hex(parts[1], 32)
+        && trace_id.is_none_or(|trace_id| parts[1] == trace_id)
+        && lower_hex(parts[2], 16)
+        && parts[3] == flags
+}
+
+fn trace_id_of(traceparent: &str) -> String {
+    traceparent.split('-').nth(1).unwrap().to_string()
+}
+
+fn span_id_of(traceparent: &str) -> String {
+    traceparent.split('-').nth(2).unwrap().to_string()
+}
+
+async fn upstream_traceparent(app: &Router, request: Request<Body>) -> (Vec<String>, String) {
+    let (status, _, upstream_saw) = send(app.clone(), request).await;
+    assert_eq!(status, StatusCode::OK, "{upstream_saw}");
+    (header_values(&upstream_saw, "traceparent"), upstream_saw)
+}
+
+#[tokio::test]
+async fn test_a_valid_traceparent_is_continued() {
+    let echo = spawn_echo_upstream().await;
+    let app = traced_with(&format!(r#"{{ "base": "http://{echo}", "path": "/up" }}"#));
+
+    let traceparent = w3c_traceparent("01");
+    let (sent, upstream_saw) = upstream_traceparent(
+        &app,
+        with_headers(
+            "/up",
+            &[
+                ("traceparent", &traceparent),
+                ("tracestate", "vendor=value"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(sent.len(), 1, "{upstream_saw}");
+    assert!(is_traceparent(&sent[0], Some(W3C_TRACE), "01"), "{sent:?}");
+    assert_ne!(span_id_of(&sent[0]), W3C_PARENT);
+    assert_eq!(header_values(&upstream_saw, "tracestate"), ["vendor=value"]);
+
+    for (inbound_flags, outbound_flags) in [("00", "00"), ("03", "01"), ("02", "00")] {
+        let (sent, _) = upstream_traceparent(
+            &app,
+            with_headers("/up", &[("traceparent", &w3c_traceparent(inbound_flags))]),
+        )
+        .await;
+        assert!(
+            is_traceparent(&sent[0], Some(W3C_TRACE), outbound_flags),
+            "{inbound_flags}: {sent:?}"
+        );
+    }
+
+    let future = format!("01-{W3C_TRACE}-{W3C_PARENT}-01-future");
+    let (sent, _) =
+        upstream_traceparent(&app, with_headers("/up", &[("traceparent", &future)])).await;
+    assert!(is_traceparent(&sent[0], Some(W3C_TRACE), "01"), "{sent:?}");
+
+    let (first, _) =
+        upstream_traceparent(&app, with_headers("/up", &[("traceparent", &traceparent)])).await;
+    let (second, _) =
+        upstream_traceparent(&app, with_headers("/up", &[("traceparent", &traceparent)])).await;
+    assert_ne!(span_id_of(&first[0]), span_id_of(&second[0]));
+}
+
+#[tokio::test]
+async fn test_a_missing_or_invalid_traceparent_starts_a_new_trace() {
+    let echo = spawn_echo_upstream().await;
+    let app = traced_with(&format!(r#"{{ "base": "http://{echo}", "path": "/up" }}"#));
+
+    let (sent, upstream_saw) =
+        upstream_traceparent(&app, with_headers("/up", &[("tracestate", "vendor=value")])).await;
+    assert_eq!(sent.len(), 1, "{upstream_saw}");
+    assert!(is_traceparent(&sent[0], None, "01"), "{sent:?}");
+    assert!(header_values(&upstream_saw, "tracestate").is_empty());
+
+    let invalid = [
+        format!("ff-{W3C_TRACE}-{W3C_PARENT}-01"),
+        format!("00-{}-{W3C_PARENT}-01", W3C_TRACE.to_ascii_uppercase()),
+        format!("00-{}-{W3C_PARENT}-01", "0".repeat(32)),
+        format!("00-{W3C_TRACE}-{}-01", "0".repeat(16)),
+        format!("00-{W3C_TRACE}-{W3C_PARENT}"),
+        format!("00-{W3C_TRACE}-{W3C_PARENT}-01-extra"),
+        format!("00-{}g-{W3C_PARENT}-01", &W3C_TRACE[..31]),
+        "hunter7".to_string(),
+        String::new(),
+    ];
+    for value in invalid {
+        let (sent, upstream_saw) = upstream_traceparent(
+            &app,
+            with_headers(
+                "/up",
+                &[("traceparent", &value), ("tracestate", "vendor=value")],
+            ),
+        )
+        .await;
+        assert_eq!(sent.len(), 1, "{value}: {upstream_saw}");
+        assert!(is_traceparent(&sent[0], None, "01"), "{value}: {sent:?}");
+        assert_ne!(trace_id_of(&sent[0]), W3C_TRACE, "{value}");
+        assert!(!upstream_saw.contains("hunter7"), "{upstream_saw}");
+        assert!(
+            !upstream_saw.contains(W3C_PARENT),
+            "{value}: {upstream_saw}"
+        );
+        assert!(
+            header_values(&upstream_saw, "tracestate").is_empty(),
+            "{value}"
+        );
+    }
+
+    let other = format!("00-{}-{W3C_PARENT}-01", "1".repeat(32));
+    let (sent, _) = upstream_traceparent(
+        &app,
+        with_headers(
+            "/up",
+            &[
+                ("traceparent", &w3c_traceparent("01")),
+                ("traceparent", &other),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(sent.len(), 1);
+    assert!(is_traceparent(&sent[0], None, "01"), "{sent:?}");
+    assert_ne!(trace_id_of(&sent[0]), W3C_TRACE);
+    assert_ne!(trace_id_of(&sent[0]), "1".repeat(32));
+
+    let (first, _) = upstream_traceparent(&app, get_request("/up")).await;
+    let (second, _) = upstream_traceparent(&app, get_request("/up")).await;
+    assert_ne!(trace_id_of(&first[0]), trace_id_of(&second[0]));
+}
+
+#[tokio::test]
+async fn test_the_gateway_traceparent_survives_the_header_filter_and_retries() {
+    let echo = spawn_echo_upstream().await;
+    let app = traced_with(&format!(r#"{{ "base": "http://{echo}", "path": "/up" }}"#));
+
+    let traceparent = w3c_traceparent("01");
+    let (sent, upstream_saw) = upstream_traceparent(
+        &app,
+        with_headers(
+            "/up",
+            &[("connection", "traceparent"), ("traceparent", &traceparent)],
+        ),
+    )
+    .await;
+    assert_eq!(sent.len(), 1, "{upstream_saw}");
+    assert!(is_traceparent(&sent[0], Some(W3C_TRACE), "01"), "{sent:?}");
+    assert_ne!(sent[0], traceparent);
+
+    let (sent, upstream_saw) = upstream_traceparent(
+        &app,
+        with_headers(
+            "/up",
+            &[
+                ("connection", "tracestate"),
+                ("traceparent", &traceparent),
+                ("tracestate", "vendor=value"),
+            ],
+        ),
+    )
+    .await;
+    assert!(is_traceparent(&sent[0], Some(W3C_TRACE), "01"), "{sent:?}");
+    assert!(header_values(&upstream_saw, "tracestate").is_empty());
+
+    let (status, headers, _) = send(
+        app.clone(),
+        with_headers("/up", &[("traceparent", &traceparent)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("traceparent"), "{headers:?}");
+
+    let closing = spawn_mock(CLOSING).await;
+    let relaying = spawn_raw_upstream(
+        "HTTP/1.1 200 OK\r\ntraceparent: from-upstream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let app = traced_with(&format!(
+        r#"{{ "targets": ["{}", "http://{echo}"], "path": "/r",
+              "retries": {{ "per_request": 1, "budget_percent": 100 }} }},
+           {{ "base": "http://{relaying}", "path": "/relay" }}"#,
+        closing.url()
+    ));
+    let (sent, _) = upstream_traceparent(&app, get_request("/r")).await;
+    let first_attempt = last_head(&closing).to_ascii_lowercase();
+    assert!(
+        first_attempt.contains(&format!("traceparent: {}\r\n", sent[0])),
+        "{first_attempt} {sent:?}"
+    );
+    let (_, headers, _) = send(app, get_request("/relay")).await;
+    assert_eq!(headers["traceparent"], "from-upstream");
+}
+
+#[tokio::test]
+async fn test_without_tracing_traceparent_and_tracestate_pass_untouched() {
+    let echo = spawn_echo_upstream().await;
+    let app = gateway_with(&format!(r#"{{ "base": "http://{echo}", "path": "/up" }}"#));
+
+    let (_, _, upstream_saw) = send(
+        app.clone(),
+        with_headers(
+            "/up",
+            &[("traceparent", "hunter7"), ("tracestate", "vendor=value")],
+        ),
+    )
+    .await;
+    assert_eq!(header_values(&upstream_saw, "traceparent"), ["hunter7"]);
+    assert_eq!(header_values(&upstream_saw, "tracestate"), ["vendor=value"]);
+
+    let (_, _, upstream_saw) = send(app, get_request("/up")).await;
+    assert!(header_values(&upstream_saw, "traceparent").is_empty());
+    assert!(header_values(&upstream_saw, "tracestate").is_empty());
+}
+
+fn lines_with_request_id(request_id: &str) -> Vec<String> {
+    let field = format!(r#""request_id":"{request_id}""#);
+    String::from_utf8_lossy(&captured_logs().0.lock().unwrap())
+        .lines()
+        .filter(|line| line.contains(&field))
+        .map(str::to_string)
+        .collect()
+}
+
+fn refusal_cases(prefix: &str) -> Vec<(String, Request<Body>, StatusCode)> {
+    let id = |name: &str| format!("{prefix}-{name}");
+    let mut long_headers = get_with_id("/up", &id("431"));
+    long_headers
+        .headers_mut()
+        .insert("x-big", HeaderValue::from_str(&"v".repeat(16385)).unwrap());
+    let mut too_large = get_with_id("/up", &id("413"));
+    *too_large.method_mut() = Method::POST;
+    *too_large.body_mut() = Body::from("0123456789");
+    vec![
+        (
+            id("404"),
+            get_with_id("/nope", &id("404")),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            id("final"),
+            get_with_id("/up", &id("final")),
+            StatusCode::OK,
+        ),
+        (
+            id("401"),
+            get_with_id("/locked", &id("401")),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            id("405"),
+            {
+                let mut request = get_with_id("/read", &id("405"));
+                *request.method_mut() = Method::POST;
+                request
+            },
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (id("413"), too_large, StatusCode::PAYLOAD_TOO_LARGE),
+        (
+            id("414"),
+            get_with_id(&format!("/up/{}", "a".repeat(8200)), &id("414")),
+            StatusCode::URI_TOO_LONG,
+        ),
+        (
+            id("429a"),
+            get_with_id("/limited", &id("429a")),
+            StatusCode::OK,
+        ),
+        (
+            id("429"),
+            get_with_id("/limited", &id("429")),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (
+            id("431"),
+            long_headers,
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        ),
+        (
+            id("502"),
+            get_with_id("/dead", &id("502")),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            id("503"),
+            get_with_id("/open", &id("503")),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            id("504"),
+            get_with_id("/silent", &id("504")),
+            StatusCode::GATEWAY_TIMEOUT,
+        ),
+        (
+            id("retry"),
+            get_with_id("/retried", &id("retry")),
+            StatusCode::OK,
+        ),
+    ]
+}
+
+async fn logged_gateway_config() -> String {
+    let echo = spawn_echo_upstream().await;
+    let (silent, _) = spawn_silent_upstream().await;
+    format!(
+        r#"{{ "max_body_bytes": 8, "endpoints": [
+            {{ "base": "http://{echo}", "path": "/up" }},
+            {{ "base": "http://{echo}", "path": "/locked",
+               "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+            {{ "base": "http://{echo}", "path": "/read", "methods": ["GET"] }},
+            {{ "base": "http://{echo}", "path": "/limited",
+               "rate_limit": {{ "requests": 1, "per_seconds": 60 }} }},
+            {{ "base": "http://127.0.0.1:1", "path": "/dead" }},
+            {{ "base": "http://127.0.0.1:1", "path": "/open", "max_concurrent_requests": 1,
+               "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }} }},
+            {{ "base": "http://{silent}", "path": "/silent",
+               "timeouts": {{ "response_ms": 100 }} }},
+            {{ "targets": ["http://127.0.0.1:1", "http://{echo}"], "path": "/retried",
+               "retries": {{ "per_request": 1, "budget_percent": 100 }} }}
+        ] }}"#
+    )
+}
+
+#[tokio::test]
+async fn test_every_request_log_line_holds_request_id() {
+    captured_logs();
+    let config = logged_gateway_config().await;
+    let app = gateway_routers(parse_config_from_str(&config).unwrap(), false)
+        .unwrap()
+        .0;
+    send(app.clone(), get_request("/open")).await;
+
+    for (request_id, request, expected) in refusal_cases("c17-off") {
+        let (status, _, _) = send(app.clone(), request).await;
+        assert_eq!(status, expected, "{request_id}");
+        let lines = lines_with_request_id(&request_id);
+        assert!(!lines.is_empty(), "{request_id}");
+        for line in &lines {
+            assert!(
+                line.contains(&format!(r#""trace_id":"{request_id}""#)),
+                "{line}"
+            );
+        }
+        assert_eq!(captured_logs().lines_for(&request_id), lines);
+    }
+    let retry_lines = lines_with_request_id("c17-off-retry");
+    assert!(
+        retry_lines
+            .iter()
+            .any(|line| line.contains("Retrying upstream call")),
+        "{retry_lines:?}"
+    );
+
+    let source = include_str!("../main.rs");
+    let (production, _) = source.split_once("#[cfg(test)]\nmod tests").unwrap();
+    let trace_fields = production.matches(r#""trace_id""#).count();
+    assert!(trace_fields >= 19, "{trace_fields}");
+    assert_eq!(production.matches(r#""request_id""#).count(), trace_fields);
+}
+
+#[tokio::test]
+async fn test_with_tracing_every_log_line_holds_the_trace_id() {
+    captured_logs();
+    let config = logged_gateway_config().await;
+    let app = traced(&config);
+    send(app.clone(), get_request("/open")).await;
+
+    for (request_id, request, expected) in refusal_cases("c18-on") {
+        let (status, _, upstream_saw) = send(app.clone(), request).await;
+        assert_eq!(status, expected, "{request_id}");
+        let lines = lines_with_request_id(&request_id);
+        assert!(!lines.is_empty(), "{request_id}");
+        let trace_id = lines[0]
+            .split(r#""trace_id":""#)
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            trace_id.len() == 32 && trace_id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                line.contains(&format!(r#""trace_id":"{trace_id}""#)),
+                "{line}"
+            );
+        }
+        if request_id.ends_with("-final") {
+            let sent = header_values(&upstream_saw, "traceparent");
+            assert_eq!(trace_id_of(&sent[0]), trace_id);
+        }
+    }
+
+    for flags in ["01", "00"] {
+        let request_id = format!("c18-w3c-{flags}");
+        let request = with_headers(
+            "/nope",
+            &[
+                ("traceparent", &w3c_traceparent(flags)),
+                ("x-request-id", &request_id),
+            ],
+        );
+        let (status, headers, _) = send(app.clone(), request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(request_ids(&headers), [request_id.as_str()]);
+        let lines = lines_with_request_id(&request_id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!(r#""trace_id":"{W3C_TRACE}""#)),
+            "{lines:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_with_tracing_the_request_id_is_kept_as_before() {
+    let echo = spawn_echo_upstream().await;
+    let app = traced_with(&format!(
+        r#"{{ "base": "http://{echo}", "path": "/up" }},
+           {{ "base": "http://{echo}", "path": "/locked",
+              "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#
+    ));
+
+    let (status, headers, upstream_saw) =
+        send(app.clone(), get_with_id("/up", "c19-abc-123")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(request_ids(&headers), ["c19-abc-123"]);
+    assert_eq!(
+        header_values(&upstream_saw, "x-request-id"),
+        ["c19-abc-123"]
+    );
+
+    let (_, headers, upstream_saw) = send(app.clone(), get_request("/up")).await;
+    let generated = request_ids(&headers);
+    assert_eq!(generated.len(), 1);
+    assert!(is_uuid_v4(&generated[0]), "{generated:?}");
+    assert_eq!(header_values(&upstream_saw, "x-request-id"), generated);
+
+    for (uri, expected) in [
+        ("/nope", StatusCode::NOT_FOUND),
+        ("/locked", StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, headers, _) = send(app.clone(), get_with_id(uri, "c19-refused")).await;
+        assert_eq!(status, expected);
+        assert_eq!(request_ids(&headers), ["c19-refused"]);
     }
 }

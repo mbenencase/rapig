@@ -27,6 +27,7 @@ Each startup setting is read from its flag, then from its environment variable, 
 | TLS certificate chain, PEM | `--tls-cert <path>` | `RAPIG_TLS_CERT` | none: plain HTTP |
 | TLS private key, PEM | `--tls-key <path>` | `RAPIG_TLS_KEY` | none: plain HTTP |
 | Metrics address | `--metrics-addr <addr>` | `RAPIG_METRICS_ADDR` | none: no metrics listener |
+| OTLP collector, base URL | `--otlp-endpoint <url>` | `RAPIG_OTLP_ENDPOINT` | none: tracing is off |
 
 A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case. The shutdown timeout is a whole number of seconds from `0` to `3600`, and the `Gateway listening on` log line shows the value in use as `gateway.shutdown_timeout_s`.
 
@@ -122,6 +123,29 @@ rapig_http_requests_total{endpoint="unmatched",status="404"} 1
 # TYPE rapig_upstream_errors_total counter
 rapig_upstream_errors_total{endpoint="/todos",error="connect"} 1
 ```
+
+### Tracing
+
+Tracing is off unless the OTLP endpoint is set, with `--otlp-endpoint` or `RAPIG_OTLP_ENDPOINT`:
+
+```sh
+rapig --otlp-endpoint http://collector:4318
+```
+
+- The value is the base address of an OpenTelemetry collector: an absolute `http` or `https` URL with a host, such as `http://collector:4318` or `https://collector.example/otlp`, without user information such as `user:password@`, without a query string and without a fragment. It is not the full `/v1/traces` address: the gateway adds `/v1/traces` itself, and a value whose path ends in `/v1/traces` stops the start. A value that breaks one of these rules stops the start with one error log line that names `--otlp-endpoint` and the rule, never the value.
+- No `OTEL_*` variable is read, such as `OTEL_EXPORTER_OTLP_ENDPOINT`: a variable set for other programs never turns tracing on.
+- The export goes straight to that address, through no proxy named by `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, and follows no redirect.
+- A collector that is down does not stop the start: the gateway starts and serves.
+- The `Gateway listening on` log line holds `"gateway.tracing":true` when tracing is on, and `false` otherwise.
+
+With tracing on, the gateway reads the W3C `traceparent` header of each proxied request:
+
+- A request with exactly one `traceparent` that is valid by the W3C Trace Context rules is continued: the gateway keeps its trace ID and its `sampled` flag, makes a new span ID of its own, and forwards the client's `tracestate` unchanged.
+- A request without `traceparent`, with more than one, or with one that is not valid, such as one in upper case, one of version `ff` or one with an all-zero ID, starts a new trace with a random trace ID, sampled. The client's `tracestate` is then dropped.
+- The upstream receives exactly one `traceparent: 00-<trace id>-<span id of the gateway>-<flags>`, with the flags `01` when the trace is sampled and `00` otherwise, set after the forwarded headers, so a client cannot remove it with `Connection: traceparent`. Every attempt of one request carries the same `traceparent`. The response to the client gets no `traceparent` of the gateway.
+- Any client may send a `traceparent`, and so choose the trace ID its request is logged under and continue a trace of its own.
+
+With tracing off, `traceparent` and `tracestate` are forwarded like any other header, unchanged. The health routes and the metrics address are never traced.
 
 ## Configuration
 
@@ -361,7 +385,7 @@ Header values with bytes from `0x80` to `0xff`, such as UTF-8 text, are forwarde
 
 The gateway writes its logs as JSON lines, and no line, at any log level and from the gateway or from the libraries it uses, holds:
 
-- the value of a request header, other than `x-request-id`, which is written as `trace_id`; the `401` line names the header that carries the secret as `gateway.auth_header`, never its value;
+- the value of a request header, other than `x-request-id`, which is written as `request_id`; the `401` line names the header that carries the secret as `gateway.auth_header`, never its value;
 - a query string;
 - a secret, nor the content of a variable or of a file a secret comes from;
 - a bearer token, a JWT claim, or a cookie.
@@ -369,6 +393,8 @@ The gateway writes its logs as JSON lines, and no line, at any log level and fro
 The field `gateway.upstream_url` holds the scheme, the host, the port and the path of the URL the gateway called, without user information such as `user:password@` and without the query string: a call to `http://user:pass@users:8000/api/users/1?token=abc` is written as `http://users:8000/api/users/1`. The `Upstream request failed` line writes the error without its URL, such as `error sending request`.
 
 The field `http.path` is written as the client sent it, so a secret must never be put in a path.
+
+Every log line of a request carries `request_id`, which holds the value of `x-request-id`, and `trace_id`. With tracing off, `trace_id` holds the same value as `request_id`. With tracing on, `trace_id` holds the W3C trace ID of the request, 32 lowercase hexadecimal characters, so a log line and a trace can be joined.
 
 ### Upgrade note
 
@@ -387,6 +413,8 @@ A secret can now come from a variable or a file, and the header form of `auth` i
 The gateway now refuses requests it used to forward: a request target above 8192 bytes gets `414`, header fields above 16384 bytes get `431`, a request with both `Content-Length` and `Transfer-Encoding` or with two `Host` headers gets `400`, and a path with an invalid percent escape, with a `\` or `%5c`, or with a dot segment written with `%2f` or `;` gets `400`. A request can now match a longer endpoint than before, because its path is compared in canonical form, so `/api/%61dmin` now reaches the endpoint `/api/admin` and its `auth`. Two endpoint paths that differ only in how they escape a character are now the same path. A secret, key, TLS or config file that is not a regular file no longer loads. An endpoint `path` that is not in canonical form, such as `/a//b` or `/a;b`, no longer loads.
 
 The log field `gateway.upstream_url` no longer holds the query string or the user information of the URL, and the `error` field of the `Upstream request failed` line no longer holds the URL. A log query that read a parameter from them must read it elsewhere.
+
+Every request log line now carries `request_id`, which holds the value of `x-request-id`. A log query for a request ID should read `request_id` from now on: `trace_id` still holds the request ID while tracing is off, but changes to the W3C trace ID once tracing is turned on with `--otlp-endpoint`. With tracing on, a client's `traceparent` is replaced on the way to the upstream by the gateway's own, and its `tracestate` is dropped when its `traceparent` is missing or not valid.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
