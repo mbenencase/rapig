@@ -47,6 +47,34 @@ fn app_router(config: Config) -> Router {
         .with_state(state)
 }
 
+fn upstream_url(endpoint: &parser::Endpoint, path: &str, query: &str) -> String {
+    let path = if endpoint.strip_prefix {
+        path.strip_prefix(&endpoint.path).unwrap_or(path)
+    } else {
+        path
+    };
+
+    if query.is_empty() {
+        format!("{}{}", endpoint.base, path)
+    } else {
+        format!("{}{}?{}", endpoint.base, path, query)
+    }
+}
+
+fn match_endpoint<'a>(
+    endpoints: &'a [parser::Endpoint],
+    path: &str,
+) -> Option<&'a parser::Endpoint> {
+    endpoints
+        .iter()
+        .filter(|e| {
+            path.strip_prefix(e.path.as_str()).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('/') || e.path.ends_with('/')
+            })
+        })
+        .min_by_key(|e| std::cmp::Reverse(e.path.len()))
+}
+
 async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -65,11 +93,7 @@ async fn proxy_handler(
         .map(|s| s.to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let endpoint = state
-        .config
-        .endpoints
-        .iter()
-        .find(|e| path.starts_with(&e.path));
+    let endpoint = match_endpoint(&state.config.endpoints, &path);
 
     let Some(endpoint) = endpoint else {
         // STRUCTURED LOG: 404 Error
@@ -106,11 +130,7 @@ async fn proxy_handler(
         }
     }
 
-    let downstream_url = if query.is_empty() {
-        format!("{}{}", endpoint.base, path)
-    } else {
-        format!("{}{}?{}", endpoint.base, path, query)
-    };
+    let downstream_url = upstream_url(endpoint, &path, &query);
 
     let mut headers = req.headers().clone();
     headers.remove(axum::http::header::HOST);
@@ -170,6 +190,45 @@ mod tests {
     use super::*;
     use crate::parser::parse_config_from_str;
     use tower::ServiceExt;
+
+    #[test]
+    fn test_upstream_url_applies_strip_prefix() {
+        let raw_config = r#"{ "endpoints": [
+            { "base": "http://up/users", "path": "/secure-users", "port": 80, "strip_prefix": true },
+            { "base": "http://up", "path": "/todos", "port": 80 }
+        ] }"#;
+        let config = parse_config_from_str(raw_config).unwrap();
+        let stripped = &config.endpoints[0];
+        let kept = &config.endpoints[1];
+
+        assert_eq!(
+            upstream_url(stripped, "/secure-users", ""),
+            "http://up/users"
+        );
+        assert_eq!(
+            upstream_url(stripped, "/secure-users/1", "a=b"),
+            "http://up/users/1?a=b"
+        );
+        assert_eq!(upstream_url(kept, "/todos/1", ""), "http://up/todos/1");
+    }
+
+    #[test]
+    fn test_match_endpoint_uses_segments_and_longest_prefix() {
+        let raw_config = r#"{ "endpoints": [
+            { "base": "http://a", "path": "/api", "port": 80 },
+            { "base": "http://b", "path": "/api/v1/users", "port": 80 },
+            { "base": "http://c", "path": "/todos", "port": 80 }
+        ] }"#;
+        let config = parse_config_from_str(raw_config).unwrap();
+        let matched = |path| match_endpoint(&config.endpoints, path).map(|e| e.base.as_str());
+
+        assert_eq!(matched("/todos"), Some("http://c"));
+        assert_eq!(matched("/todos/1"), Some("http://c"));
+        assert_eq!(matched("/todos-anything"), None);
+        assert_eq!(matched("/api/v1"), Some("http://a"));
+        assert_eq!(matched("/api/v1/users/7"), Some("http://b"));
+        assert_eq!(matched("/api/v1/users-x"), Some("http://a"));
+    }
 
     #[tokio::test]
     async fn test_not_found_endpoint() {
