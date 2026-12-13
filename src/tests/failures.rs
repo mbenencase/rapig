@@ -818,16 +818,14 @@ async fn test_an_idle_connection_the_upstream_closed_is_replaced() {
 
 #[tokio::test]
 async fn test_a_target_that_comes_back_is_used_again_without_a_reload() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = reserved.local_addr().unwrap().port();
     let (app, metrics) = observed(&format!(
         r#"{{ "endpoints": [
             {{ "base": "http://127.0.0.1:{port}", "path": "/plain" }},
             {{ "base": "http://127.0.0.1:{port}", "path": "/guarded",
-               "circuit_breaker": {{ "failures": 1, "open_ms": 300 }} }}
+               "circuit_breaker": {{ "failures": 1, "open_ms": 2000 }} }}
         ] }}"#
     ));
     let gateway = serve_gateway(app).await;
@@ -843,9 +841,7 @@ async fn test_a_target_that_comes_back_is_used_again_without_a_reload() {
         assert_eq!(count(&body, &upstream_errors(path, "connect")), 1, "{body}");
     }
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
+    let listener = reserved.listen(128).unwrap();
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -861,7 +857,7 @@ async fn test_a_target_that_comes_back_is_used_again_without_a_reload() {
     });
     let response = exchange(gateway, &get_closing("/plain", "c15-back")).await;
     assert_eq!(response.status(), 200, "{}", response.head);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     for _ in 0..2 {
         let response = exchange(gateway, &get_closing("/guarded", "c15-closed")).await;
         assert_eq!(response.status(), 200, "{}", response.head);

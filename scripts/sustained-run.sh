@@ -40,15 +40,19 @@ mkdir -p "$out"
 
 logs_pid=""
 sampler_pid=""
+waiter=""
 cleanup() {
     local pid
-    for pid in $sampler_pid $logs_pid; do
+    for pid in $waiter $sampler_pid $logs_pid; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
     docker rm -f "$name" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 docker build --tag "$tag" .
 docker run --detach --name "$name" \
@@ -66,13 +70,18 @@ sampler_pid="$!"
 echo "sustained run: the gateway of $commit listens on port $port, metrics on 127.0.0.1:$metrics_port; Ctrl-C stops it"
 
 stopped=false
-trap 'stopped=true' INT TERM
+trap 'stopped=true' INT TERM HUP
 while [ "$stopped" = false ]; do
     [ "$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null || echo false)" = true ] || break
     sleep 5 &
-    wait "$!" || true
+    waiter="$!"
+    wait "$waiter" || true
+    kill "$waiter" 2>/dev/null || true
+    waiter=""
 done
-trap - INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 if [ "$stopped" = true ]; then
     docker stop --signal SIGTERM "$name" >/dev/null || true

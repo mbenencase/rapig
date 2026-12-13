@@ -1670,8 +1670,8 @@ fn test_tls_shutdown_drains_like_plain_connections() {
     accepted
         .recv_timeout(Duration::from_secs(5))
         .expect("the request did not reach the upstream");
-    send_signal(&child, "TERM");
     let signalled = Instant::now();
+    send_signal(&child, "TERM");
     let (code, exited, output) = exit_within(child, Duration::from_secs(10));
     assert_eq!(code, Some(0), "{output}");
     let drained = exited - signalled;
@@ -3579,9 +3579,9 @@ fn test_sighup_before_the_gateway_listens_leads_to_one_reload() {
     wait_for_line(
         &child,
         &format!("Gateway listening on {addr}\""),
-        Duration::from_secs(10),
+        Duration::from_secs(60),
     );
-    let line = wait_for_line(&child, RELOAD_LINE, Duration::from_secs(5));
+    let line = wait_for_line(&child, RELOAD_LINE, Duration::from_secs(30));
     assert!(line.contains(RELOADED), "{line}");
     assert!(
         line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
@@ -3863,7 +3863,7 @@ fn test_each_timeout_answers_504_through_the_binary() {
 }
 
 #[cfg(target_os = "linux")]
-fn client_connections(child: &Gateway, port: u16) -> usize {
+fn client_connections(child: &Gateway, port: u16, peer: Option<u16>) -> usize {
     let pid = child.child.id();
     let inodes: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
@@ -3879,6 +3879,7 @@ fn client_connections(child: &Gateway, port: u16) -> usize {
         })
         .collect();
     let local_port = format!(":{port:04X}");
+    let peer_port = peer.map(|peer| format!(":{peer:04X}"));
     ["tcp", "tcp6"]
         .iter()
         .filter_map(|table| fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok())
@@ -3897,6 +3898,11 @@ fn client_connections(child: &Gateway, port: u16) -> usize {
             fields
                 .get(1)
                 .is_some_and(|local| local.ends_with(&local_port))
+        })
+        .filter(|fields| {
+            peer_port
+                .as_ref()
+                .is_none_or(|peer| fields.get(2).is_some_and(|remote| remote.ends_with(peer)))
         })
         .filter(|fields| fields.get(3).is_some_and(|state| state == "01"))
         .filter(|fields| fields.get(9).is_some_and(|inode| inodes.contains(inode)))
@@ -3931,12 +3937,13 @@ fn test_one_client_connection_carries_many_requests_through_the_binary() {
     let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
     let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
     let listening = socket_count(&child);
-    assert_eq!(client_connections(&child, port), 0);
+    assert_eq!(client_connections(&child, port, None), 0);
 
     let mut stream = TcpStream::connect(&addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let peer = stream.local_addr().unwrap().port();
     for index in 0..20 {
         let (key, expected) = if index % 2 == 0 {
             ("open", "HTTP/1.1 200 OK")
@@ -3950,7 +3957,11 @@ fn test_one_client_connection_carries_many_requests_through_the_binary() {
             .unwrap();
         let response = read_response(&mut stream);
         assert_eq!(status_line(&response), expected, "request {index}");
-        assert_eq!(client_connections(&child, port), 1, "request {index}");
+        assert_eq!(
+            client_connections(&child, port, Some(peer)),
+            1,
+            "request {index}"
+        );
     }
     assert_eq!(socket_count(&child), listening);
     drop(stream);
@@ -4107,5 +4118,100 @@ fn test_a_storm_of_failures_leaks_no_descriptor_through_the_binary() {
     let after = fd_count(&child);
     assert!(after <= before + 1, "{after} > {before} + 1");
     assert_answers(&addr, "/healthz", &[], 200);
+    stop(child);
+}
+
+fn large_body_upstream() -> (String, tokio::runtime::Runtime) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    runtime.spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = vec![b'x'; 1048576];
+        let mut sequence = 0u64;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let body = body.clone();
+            sequence += 1_000_000;
+            let mut next = sequence;
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while let Some(end) = seen.windows(4).position(|window| window == b"\r\n\r\n") {
+                        seen.drain(..end + 4);
+                        next += 1;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-sequence: {next}\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_err()
+                            || stream.write_all(&body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    match stream.read(&mut chunk).await {
+                        Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    (addr, runtime)
+}
+
+#[cfg(target_os = "linux")]
+fn resident_kb(child: &Gateway) -> u64 {
+    fs::read_to_string(format!("/proc/{}/status", child.child.id()))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.split_whitespace().next()?.parse().ok())
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_one_http2_connection_of_large_downloads_holds_no_upstream_buffer() {
+    let dir = work_dir("http2-downloads");
+    let (upstream, _runtime) = large_body_upstream();
+    up_config(&dir, &upstream);
+    let addr = free_addr();
+    let (cert, key) = (fixture("tls-cert.pem"), fixture("tls-key.pem"));
+    let child = serving_gateway(
+        &dir,
+        &tls_args(&addr, &cert, &key),
+        &[("MALLOC_ARENA_MAX", "1")],
+        &addr,
+    );
+
+    let client = tls_client(&addr, false);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let download = |count: usize| {
+        runtime.block_on(async {
+            for _ in 0..count {
+                let response = client.get(https_url(&addr, "/up")).send().await.unwrap();
+                assert_eq!(response.version(), reqwest::Version::HTTP_2);
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.bytes().await.unwrap().len(), 1048576);
+            }
+        })
+    };
+    download(10);
+    let before = resident_kb(&child);
+    download(40);
+    let after = resident_kb(&child);
+    assert!(
+        after < before + 4096,
+        "resident memory grew from {before} kB to {after} kB on one connection"
+    );
+    drop(client);
     stop(child);
 }

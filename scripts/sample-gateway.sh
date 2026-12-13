@@ -41,7 +41,8 @@ if [ -n "$container" ]; then
 fi
 [[ "$pid" =~ ^[1-9][0-9]*$ ]] || unusable "'$pid' is not a process ID"
 
-trap 'exit 0' INT TERM
+sleeper=""
+trap 'if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null || true; fi; exit 0' INT TERM
 
 if [ ! -s "$out" ]; then
     echo "time_s,rss_kb,fds,threads,client_conns,upstream_conns,in_flight,requests_total,responses_5xx,upstream_errors" >"$out"
@@ -109,6 +110,8 @@ while kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; do
     fi
     echo "$(($(date +%s) - started)),$rss,$fds,$threads,$clients,$upstreams,$counts" >>"$out"
     sleep "$interval" &
-    wait "$!" || true
+    sleeper="$!"
+    wait "$sleeper" || true
+    sleeper=""
 done
 exit 0

@@ -1893,6 +1893,13 @@ async fn endpoint_handler(
     let mut response_headers = parts.headers;
     remove_hop_by_hop_headers(&mut response_headers);
     response_headers.remove(&REQUEST_ID);
+    for value in response_headers.values_mut() {
+        let sensitive = value.is_sensitive();
+        if let Ok(mut owned) = HeaderValue::from_bytes(value.as_bytes()) {
+            owned.set_sensitive(sensitive);
+            *value = owned;
+        }
+    }
     if route.cors.is_some() {
         let upstream_cors: Vec<HeaderName> = response_headers
             .keys()
