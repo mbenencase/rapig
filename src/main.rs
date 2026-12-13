@@ -11,6 +11,7 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use parser::Config;
 use std::{
     net::{IpAddr, SocketAddr},
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,8 @@ use tower_http::{
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
+const CONFIG_PATH: &str = "./config.json";
+const LISTEN_ADDR: &str = "0.0.0.0:3000";
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -43,27 +46,57 @@ struct AppState {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
         .with_max_level(tracing::Level::INFO)
         .init();
 
-    let config = parser::parse_config_from_file("./config.json").unwrap();
+    let config = match parser::parse_config_from_file(CONFIG_PATH) {
+        Ok(config) => config,
+        Err(e) => {
+            tracing::error!(
+                "gateway.config_path" = CONFIG_PATH,
+                "error" = %e,
+                "Failed to load the config file"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
     let app = app_router(config);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    let listener = match tokio::net::TcpListener::bind(LISTEN_ADDR).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!(
+                "gateway.listen_addr" = LISTEN_ADDR,
+                "error" = %e,
+                "Failed to bind the listen address"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
 
-    tracing::info!("Gateway listening on {}", listener.local_addr().unwrap());
+    tracing::info!("Gateway listening on {}", LISTEN_ADDR);
 
-    axum::serve(
+    let served = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
-    .unwrap();
+    .await;
+
+    if let Err(e) = served {
+        tracing::error!(
+            "gateway.listen_addr" = LISTEN_ADDR,
+            "error" = %e,
+            "Gateway stopped serving"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn app_router(config: Config) -> Router {
