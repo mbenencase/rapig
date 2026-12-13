@@ -583,6 +583,16 @@ The workflow has not run on GitHub yet, so the first release is the first real t
 
 A tag is never published twice: the workflow stops when the release or the image tag exists already. A release that failed half way is repeated under a new version, not under the same tag.
 
+## Battle testing
+
+What was measured and tested before the first release, with the machine, the commit and the date of each run, is in [docs/battle-testing.md](./docs/battle-testing.md). The three commands that produce it:
+
+- `scripts/load-test.sh` (`make load`): throughput and latency of the gateway against an upstream that answers from memory.
+- `scripts/soak-test.sh --duration <seconds>` (`make soak DURATION=<seconds>`): a mixed load with reloads and an upstream that comes and goes, judged on memory, descriptors and threads.
+- `scripts/sustained-run.sh --config-dir <directory>`: the image in front of a real service, sampled until it is stopped.
+
+Each script refuses a tree with uncommitted changes and writes a report only when its checks pass. None of them runs in `cargo test` or CI.
+
 ## Roadmap
 
 See [ROADMAP.md](./ROADMAP.md).

@@ -1589,6 +1589,96 @@ mod tests {
     }
 
     #[test]
+    fn test_battle_testing_page_holds_its_sections_and_no_placeholder() {
+        let page = include_str!("../docs/battle-testing.md");
+        let mut at = 0;
+        for heading in [
+            "## Load test",
+            "## Soak test",
+            "## Failure tests",
+            "## Sustained run",
+            "## Known limits",
+        ] {
+            let found = page[at..]
+                .find(&format!("\n{heading}\n"))
+                .unwrap_or_else(|| panic!("{heading} is missing or out of order"));
+            at += found + heading.len();
+        }
+        let section = |heading: &str| {
+            let (_, rest) = page.split_once(&format!("\n{heading}\n")).unwrap();
+            rest.split("\n## ").next().unwrap()
+        };
+        let sustained = section("## Sustained run");
+        let row = sustained
+            .lines()
+            .find(|line| line.starts_with("| not run yet |"))
+            .expect("the sustained run table must read not run yet");
+        assert_eq!(row.matches("not run yet").count(), 8, "{row}");
+        assert!(sustained.contains("| Started | Ended | Commit | Service | Requests | Answers by class | Memory first and last | Verdict |"));
+
+        let load = section("## Load test");
+        if !load.contains("Result: not run yet.") {
+            for field in [
+                "Date (UTC):",
+                "Commit: `",
+                "CPU:",
+                "CPU lists:",
+                "Kernel:",
+                "Frequency governor:",
+                "rustc:",
+                "cargo:",
+                "k6:",
+                "Build profile: release, `--locked`",
+                "Duration:",
+                "Closed loop:",
+                "Open loop rate:",
+                "configs/gateway.json",
+                "The load generator, the gateway and the upstream ran on one machine.",
+            ] {
+                assert!(
+                    load.contains(field),
+                    "{field} is missing under the load test"
+                );
+            }
+        }
+        for line in page.lines().filter(|line| line.contains("Commit: `")) {
+            let commit = line.split('`').nth(1).unwrap();
+            assert!(
+                commit.len() >= 7 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{line}"
+            );
+        }
+        for line in page.lines().filter(|line| line.starts_with('|')) {
+            for word in ["TODO", "TBD", "expected"] {
+                assert!(!line.contains(word), "{line}");
+            }
+            assert!(
+                !line
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| pair[0] == b'<' && pair[1].is_ascii_alphabetic()),
+                "{line}"
+            );
+        }
+
+        let readme = include_str!("../README.md");
+        let (_, battle) = readme.split_once("\n## Battle testing\n").unwrap();
+        let battle = battle.split("\n## ").next().unwrap();
+        assert!(battle.contains("(./docs/battle-testing.md)"));
+        for command in [
+            "scripts/load-test.sh",
+            "scripts/soak-test.sh",
+            "scripts/sustained-run.sh",
+        ] {
+            assert!(battle.contains(command), "{command}");
+        }
+        assert!(
+            !battle.bytes().any(|byte| byte.is_ascii_digit()),
+            "{battle}"
+        );
+    }
+
+    #[test]
     fn test_readme_lists_every_gateway_answer_in_check_order() {
         let readme = include_str!("../README.md");
         let (_, answers) = readme

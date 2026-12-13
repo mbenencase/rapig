@@ -231,8 +231,41 @@ Defects found by these tests and fixed in this milestone, each with a regression
 
 ## Sustained run
 
-Not run yet.
+The sustained run has not been made. Only the owner can make it, because it needs a real service and at least 7 days.
+
+Command:
+
+```sh
+scripts/sustained-run.sh --config-dir <directory> --port 3000 --out <directory>
+```
+
+It builds the image from the `Dockerfile` and starts one container from it with `--read-only`, `--cap-drop ALL` and `--security-opt no-new-privileges`, the config directory mounted read-only at `/etc/rapig`, port `3000` published on `--port`, `--metrics-addr 0.0.0.0:9090` published on `127.0.0.1` only, `--restart no`, so a crash is not hidden by a restart, and a stop timeout of 30 seconds. It writes the container's log to `gateway.log` and runs `scripts/sample-gateway.sh --container` every 60 seconds into `samples.csv` until `Ctrl-C`. Then it stops the container with `SIGTERM`, prints its exit code, `OOMKilled` and restart count, runs `scripts/check-samples.sh`, removes the container and keeps the image and the output directory. It exits `1` when the gateway ended by itself, was killed for memory, or exited with a code other than `0`.
+
+What to put in front of what: the gateway in front of one real service that takes real traffic every day, with a config whose endpoints name that service, the way production would run it.
+
+What to watch on `/metrics`, and why:
+
+- `rapig_http_requests_in_flight` returns to its idle level between bursts; a level that only rises is a leak of slots.
+- `rapig_http_requests_total` by status: every `5xx` is explained by the service or by `rapig_upstream_errors_total`.
+- `rapig_upstream_errors_total` by `error`: `connect`, `timeout`, `failed` and `body` each point at a different part of the path.
+- `rapig_http_request_duration_seconds`: the latency the gateway shows to its clients, by status class.
+
+What to watch outside it: `rss_kb`, `threads` and the connections in `samples.csv`; the restart count and `OOMKilled` of the container; `ERROR` lines and `panicked` in `gateway.log`. Inside the container `fds` reads `NA`, because its descriptors are not readable without root.
+
+Pass rule: at least 7 days without a stop, real traffic on every one of those days, the container never restarted or killed, no `panicked` in the log, `scripts/check-samples.sh` exits `0`, and every `502`, `503` and `504` traced to a cause.
+
+| Started | Ended | Commit | Service | Requests | Answers by class | Memory first and last | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet | not run yet |
 
 ## Known limits
 
+The texts of these limits, for the owner to file as issues, are in `.specs/features/milestone-6-battle-testing/issues.md`.
+
 - A request that meets an upstream connection the upstream is closing gets `502` when the endpoint has no `retries`, and always when the request has a body or a method that is not retried; the pool keeps an idle connection for 90 seconds. Set `retries` and an upstream keep-alive time above 90 seconds. See the README section "Retries".
+- An inbound connection has no header read timeout and no idle limit, so a client that sends nothing holds a connection and a descriptor without end.
+- The upstream clients read `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` from the environment.
+- A client that leaves during its upload counts no upstream error, but is still logged as `Upstream request failed` and counted as a `502`.
+- Inbound HTTP/2 connections held about 1.3 MB of memory each in the TLS soak.
+- Resident memory kept growing through the 30 minute soak over plain HTTP; the cause is not found.
+- `test_sighup_before_the_gateway_listens_leads_to_one_reload` fails when every CPU is busy.
