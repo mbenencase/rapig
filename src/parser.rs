@@ -13,7 +13,6 @@ pub struct AuthConfig {
 pub struct Endpoint {
     pub base: String,
     pub path: String,
-    pub port: u32,
 
     #[serde(default)]
     pub strip_prefix: bool,
@@ -45,9 +44,6 @@ pub fn parse_config_from_file(file_path: &str) -> Result<Config, Box<dyn Error>>
     Ok(config)
 }
 
-// ========================================
-// TESTS
-// ========================================
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,8 +53,8 @@ mod tests {
         let raw_json = r#"
         {
             "endpoints": [
-                { "base": "http://localhost:8000", "path": "/api/v1/users", "port": 8081 },
-                { "base": "http://localhost:8001", "path": "/api/v1/payments", "port": 8082 }
+                { "base": "http://localhost:8000", "path": "/api/v1/users" },
+                { "base": "http://localhost:8001", "path": "/api/v1/payments" }
             ]
         }
         "#;
@@ -68,7 +64,6 @@ mod tests {
         assert_eq!(config.endpoints.len(), 2);
         assert_eq!(config.endpoints[0].base, "http://localhost:8000");
         assert_eq!(config.endpoints[0].path, "/api/v1/users");
-        assert_eq!(config.endpoints[0].port, 8081);
         assert_eq!(config.max_body_bytes, 10 * 1024 * 1024);
     }
 
@@ -77,12 +72,30 @@ mod tests {
         let raw_json = r#"
         {
             "endpoints": [
-                { "path": "/api/v1/users", "port": "1234" }
+                { "path": "/api/v1/users" }
             ]
         }
         "#;
 
         let result = parse_config_from_str(raw_json);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_ignores_port() {
+        let raw_json = r#"
+        {
+            "endpoints": [
+                { "base": "https://host:8443", "path": "/todos", "port": 443 },
+                { "base": "https://host:8443", "path": "/users", "port": "443" }
+            ]
+        }
+        "#;
+
+        let config = parse_config_from_str(raw_json).expect("Failed to parse a config with port");
+
+        assert_eq!(config.endpoints.len(), 2);
+        assert_eq!(config.endpoints[0].base, "https://host:8443");
+        assert_eq!(config.endpoints[1].path, "/users");
     }
 }
