@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -20,7 +20,68 @@ fn work_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Child {
+struct Gateway {
+    child: Child,
+    stdout: Option<JoinHandle<Vec<u8>>>,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Gateway {
+    fn exited(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_some()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+
+    fn output(mut self) -> Output {
+        let status = self.child.wait().unwrap();
+        let stdout = self.stdout.take().unwrap().join().unwrap();
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            pipe.read_to_end(&mut stderr).unwrap();
+        }
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Gateway {
+    let mut child = spawn_gateway(dir, args, variables);
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (sender, lines) = mpsc::channel();
+    let stdout = thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut line = Vec::new();
+        while stdout
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
+        {
+            let _ = sender.send(String::from_utf8_lossy(&line).into_owned());
+            all.append(&mut line);
+        }
+        all
+    });
+    Gateway {
+        child,
+        stdout: Some(stdout),
+        lines,
+    }
+}
+
+fn spawn_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Child {
+    let _forking = forking();
     Command::new(env!("CARGO_BIN_EXE_rapig"))
         .current_dir(dir)
         .args(args)
@@ -39,15 +100,15 @@ fn gateway_output(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Outp
     let mut child = gateway(dir, args, variables);
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
+    while !child.exited() {
         if Instant::now() > deadline {
-            child.kill().unwrap();
+            child.kill();
             break;
         }
         sleep(Duration::from_millis(20));
     }
 
-    child.wait_with_output().unwrap()
+    child.output()
 }
 
 fn run_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> (Option<i32>, String) {
@@ -68,7 +129,7 @@ fn request_gateway(
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut response = String::new();
-    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+    while !child.exited() && Instant::now() < deadline {
         let request = format!("GET {path} HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n");
         let answered = TcpStream::connect(addr).and_then(|mut stream| {
             stream.write_all(request.as_bytes())?;
@@ -81,8 +142,8 @@ fn request_gateway(
         sleep(Duration::from_millis(20));
     }
 
-    let _ = child.kill();
-    let output = child.wait_with_output().unwrap();
+    child.kill();
+    let output = child.output();
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (response, text)
@@ -94,6 +155,7 @@ fn free_addr() -> String {
     loop {
         let offset = (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10000;
         let port = 20000 + offset as u16;
+        let _forking = forking();
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
             return listener.local_addr().unwrap().to_string();
         }
@@ -103,6 +165,24 @@ fn free_addr() -> String {
 fn hold_port_3000() -> MutexGuard<'static, ()> {
     static PORT_3000: Mutex<()> = Mutex::new(());
     PORT_3000.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn forking() -> MutexGuard<'static, ()> {
+    static FORKING: Mutex<()> = Mutex::new(());
+    FORKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct HeldPort(Option<TcpListener>);
+
+impl Drop for HeldPort {
+    fn drop(&mut self) {
+        let _forking = forking();
+        self.0.take();
+    }
+}
+
+fn bind_port_3000() -> HeldPort {
+    HeldPort(Some(TcpListener::bind("0.0.0.0:3000").unwrap()))
 }
 
 const EMPTY_CONFIG: &str = r#"{ "endpoints": [] }"#;
@@ -229,7 +309,7 @@ fn test_busy_address_exits_with_one_error_line() {
     let dir = work_dir("busy-address");
     fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
     let _port_3000 = hold_port_3000();
-    let _held = TcpListener::bind("0.0.0.0:3000");
+    let _held = bind_port_3000();
 
     let (code, output) = run_gateway(&dir, &[], &[]);
 
@@ -269,7 +349,7 @@ fn test_listen_addr_is_bound_and_named() {
     let dir = work_dir("listen-addr");
     fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
     let _port_3000 = hold_port_3000();
-    let _held = TcpListener::bind("0.0.0.0:3000");
+    let _held = bind_port_3000();
 
     let addr = free_addr();
     let (response, output) =
@@ -493,7 +573,7 @@ fn test_last_of_a_repeated_flag_wins() {
 fn test_help_prints_the_settings_and_exits_with_zero() {
     let dir = work_dir("help");
     let _port_3000 = hold_port_3000();
-    let _held = TcpListener::bind("0.0.0.0:3000");
+    let _held = bind_port_3000();
 
     let output = gateway_output(&dir, &["--help"], &[]);
 
@@ -655,32 +735,37 @@ fn upstream(answer_after: Option<Duration>) -> (String, mpsc::Receiver<()>) {
     (addr, accepted)
 }
 
-fn serving_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)], addr: &str) -> Child {
+fn serving_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)], addr: &str) -> Gateway {
     let mut child = gateway(dir, args, variables);
+    let listening = format!("Gateway listening on {addr}\"");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(addr).is_err() {
-        assert!(child.try_wait().unwrap().is_none(), "the gateway exited");
+    loop {
+        match child.lines.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) if line.contains(&listening) => return child,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the gateway exited"),
+        }
+        assert!(!child.exited(), "the gateway exited");
         assert!(Instant::now() < deadline, "the gateway did not listen");
-        sleep(Duration::from_millis(20));
     }
-    child
 }
 
-fn send_signal(child: &Child, signal: &str) {
+fn send_signal(child: &Gateway, signal: &str) {
+    let _forking = forking();
     let status = Command::new("kill")
         .arg(format!("-{signal}"))
-        .arg(child.id().to_string())
+        .arg(child.child.id().to_string())
         .status()
         .unwrap();
     assert!(status.success());
 }
 
-fn exit_within(mut child: Child, limit: Duration) -> (Option<i32>, Instant, String) {
+fn exit_within(mut child: Gateway, limit: Duration) -> (Option<i32>, Instant, String) {
     let deadline = Instant::now() + limit;
-    while child.try_wait().unwrap().is_none() {
+    while !child.exited() {
         if Instant::now() > deadline {
-            child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
+            child.kill();
+            let output = child.output();
             panic!(
                 "the gateway did not exit in time: {}{}",
                 String::from_utf8_lossy(&output.stdout),
@@ -690,7 +775,7 @@ fn exit_within(mut child: Child, limit: Duration) -> (Option<i32>, Instant, Stri
         sleep(Duration::from_millis(10));
     }
     let exited = Instant::now();
-    let output = child.wait_with_output().unwrap();
+    let output = child.output();
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.code(), exited, text)
