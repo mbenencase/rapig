@@ -24,6 +24,13 @@ pub struct Endpoint {
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Config {
     pub endpoints: Vec<Endpoint>,
+
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+}
+
+fn default_max_body_bytes() -> usize {
+    10 * 1024 * 1024
 }
 
 #[cfg(test)]
@@ -62,6 +69,7 @@ mod tests {
         assert_eq!(config.endpoints[0].base, "http://localhost:8000");
         assert_eq!(config.endpoints[0].path, "/api/v1/users");
         assert_eq!(config.endpoints[0].port, 8081);
+        assert_eq!(config.max_body_bytes, 10 * 1024 * 1024);
     }
 
     #[test]
