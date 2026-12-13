@@ -1430,6 +1430,7 @@ mod tests {
             "TLS",
             "Windows",
             "writable by the operator only",
+            "before the `Gateway listening on` line never ends the gateway",
             "runtime state",
             "strip_prefix",
             "old requests in flight plus its new limit",

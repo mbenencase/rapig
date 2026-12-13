@@ -3076,10 +3076,12 @@ fn test_signals_during_an_attempt_lead_to_one_more_attempt_at_most() {
     let addr = free_addr();
     let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
 
+    let staged = work_dir("reload-burst-staged");
+    routes_to(&staged, &upstream, &["/y"]);
     for _ in 0..20 {
         send_signal(&child, "HUP");
     }
-    routes_to(&dir, &upstream, &["/y"]);
+    fs::rename(staged.join("config.json"), dir.join("config.json")).unwrap();
     send_signal(&child, "HUP");
     wait_for_line(&child, RELOADED, Duration::from_secs(5));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3560,4 +3562,32 @@ fn test_file_changed_during_the_drain_is_not_loaded() {
     assert!(response.ends_with("slow ok"), "{response}{output}");
     assert_eq!(code, Some(0), "{output}");
     assert_eq!(count_lines(&output, RELOAD_LINE), 0, "{output}");
+}
+
+#[test]
+fn test_sighup_before_the_gateway_listens_leads_to_one_reload() {
+    let dir = work_dir("reload-early");
+    let (upstream, _accepted) = upstream(Some(Duration::ZERO));
+    let paths: Vec<String> = (0..300).map(|index| format!("/e{index}")).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    routes_to(&dir, &upstream, &paths);
+    let addr = free_addr();
+
+    let mut child = gateway(&dir, &["--listen-addr", &addr], &[]);
+    sleep(Duration::from_millis(50));
+    send_signal(&child, "HUP");
+    wait_for_line(
+        &child,
+        &format!("Gateway listening on {addr}\""),
+        Duration::from_secs(10),
+    );
+    let line = wait_for_line(&child, RELOAD_LINE, Duration::from_secs(5));
+    assert!(line.contains(RELOADED), "{line}");
+    assert!(
+        line.contains(r#""gateway.reload_trigger":"SIGHUP""#),
+        "{line}"
+    );
+    assert_answers(&addr, "/e299", &[], 200);
+    assert_no_reload_line(&child, Duration::from_secs(1));
+    assert!(!child.exited());
 }

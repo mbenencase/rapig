@@ -835,6 +835,7 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> ExitCode {
+    let hangup = reload::Hangup::install();
     let settings = match resolve_settings() {
         Ok(Startup::Run(settings)) => settings,
         Ok(Startup::Print(text)) => {
@@ -889,7 +890,7 @@ async fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let hangup = match reload::Hangup::install() {
+    let hangup = match hangup {
         Ok(hangup) => hangup,
         Err(e) => {
             tracing::error!("error" = %e, "Failed to install the reload signal handler");

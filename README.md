@@ -95,7 +95,7 @@ The attempts run one at a time. Signals that arrive while an attempt runs lead t
 
 The listen address, the TLS certificate and key files, the metrics address, the OTLP endpoint, the log level, the shutdown timeout and the config path are startup settings. A reload never reads or changes them, so a change to one of them, a new TLS certificate included, needs a restart.
 
-From the `Shutdown signal received` line on, `SIGHUP` does nothing: no attempt is made, and it never counts as the second signal that ends the drain. Windows has no `SIGHUP`.
+The gateway takes `SIGHUP` from the moment it starts. A `SIGHUP` that arrives before the `Gateway listening on` line never ends the gateway: it leads to one reload attempt right after that line, however many arrived. From the `Shutdown signal received` line on, `SIGHUP` does nothing: no attempt is made, and it never counts as the second signal that ends the drain. Windows has no `SIGHUP`.
 
 Whoever can write the config file or a secret file changes the routing and the secrets of the running gateway, so both must be writable by the operator only.
 
