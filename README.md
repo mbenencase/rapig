@@ -23,12 +23,32 @@ Each startup setting is read from its flag, then from its environment variable, 
 | Listen address | `--listen-addr <addr>` | `RAPIG_LISTEN_ADDR` | `0.0.0.0:3000` |
 | Config file path | `--config <path>` | `RAPIG_CONFIG` | `./config.json` |
 | Log level | `--log-level <level>` | `RAPIG_LOG_LEVEL` | `info` |
+| Shutdown timeout | `--shutdown-timeout <seconds>` | `RAPIG_SHUTDOWN_TIMEOUT` | `25` |
 
-A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case.
+A flag takes its value as the next argument or after `=`, so `--config=/etc/rapig/config.json` works too. When a flag is given twice, the last one wins. The log level is one of `trace`, `debug`, `info`, `warn` or `error`, in any letter case. The shutdown timeout is a whole number of seconds from `0` to `3600`, and the `Gateway listening on` log line shows the value in use as `gateway.shutdown_timeout_s`.
 
 `--help` prints the settings and `--version` prints the version. Both exit with code `0`.
 
 A startup problem, such as an unknown flag, a config that does not load or a listen address that cannot be bound, is written as one JSON `ERROR` log line and the gateway exits with code `1`.
+
+### Shutdown
+
+On `SIGTERM` or `SIGINT` the gateway writes the `Shutdown signal received` log line, closes its listener so new connections are refused, closes idle connections and lets every request in flight finish. It exits with code `0` when the last one ends.
+
+When requests are still in flight once the shutdown timeout has passed since the signal, the gateway writes the `Shutdown timeout passed` warning and exits with code `0` without waiting for them. A second `SIGTERM` or `SIGINT` during the drain makes the gateway exit with code `0` at once.
+
+The health probes are refused while the gateway drains, because the listener is already closed. Set the shutdown timeout below the grace period of your orchestrator, so the gateway ends the drain itself before it is killed.
+
+### Health probes
+
+The gateway answers two paths itself, on its listen address:
+
+| Path | Probe | Answer |
+| --- | --- | --- |
+| `/healthz` | liveness | `200` with the body `ok` while the gateway serves |
+| `/readyz` | readiness | `200` with the body `ok` while the gateway serves |
+
+Both answer `GET` and `HEAD`, and any other method gets `405` with `Allow: GET,HEAD`. A query string does not change the answer. A probe never reaches an upstream, never passes `auth`, a concurrency limit or a rate limit, and writes no log line. Only the exact paths are health routes: `/healthz/` or `/healthz/x` go to the endpoints like any other path. Both probes answer the same today, but a later version may make `/readyz` fail while `/healthz` still passes, so point each probe of your orchestrator at the path that matches its purpose.
 
 ## Configuration
 
@@ -37,6 +57,7 @@ The config file is a JSON document. This example uses every field:
 ```json
 {
     "max_body_bytes": 1048576,
+    "max_concurrent_requests": 1000,
     "endpoints": [
         {
             "base": "https://jsonplaceholder.typicode.com",
@@ -50,6 +71,16 @@ The config file is a JSON document. This example uses every field:
             "auth": {
                 "header_name": "my-auth-header",
                 "expected_value": "let-me-in-123"
+            },
+            "timeouts": {
+                "connect_ms": 2000,
+                "response_ms": 10000,
+                "total_ms": 30000
+            },
+            "max_concurrent_requests": 100,
+            "rate_limit": {
+                "requests": 100,
+                "per_seconds": 60
             }
         }
     ]
@@ -62,26 +93,75 @@ Top-level fields:
 | --- | --- | --- | --- | --- |
 | `endpoints` | list of endpoints | yes | none | The routes the gateway serves. A request goes to the endpoint with the longest `path` that matches the request path on segment boundaries. A request that matches no endpoint gets `404`. A request path that holds a `.` or `..` segment, also when written as `%2e`, gets `400`, so a request cannot leave the endpoint it matched. The list may be empty. |
 | `max_body_bytes` | integer | no | `10485760` (10 MiB) | The largest request body the gateway forwards. A larger body gets `413`. |
+| `max_concurrent_requests` | integer from `1` to `1000000` | no | no limit | The most proxied requests in flight at once across every endpoint. A request over the limit gets `503` at once. |
 
 Endpoint fields:
 
 | Field | Type | Required | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `base` | string | yes | none | The upstream URL the request is forwarded to. It must be an absolute `http` or `https` URL with a host and without a query string or a fragment. The request path is appended to it. |
-| `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, and two endpoints cannot hold the same `path`. |
+| `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, two endpoints cannot hold the same `path`, and it cannot be `/healthz` or `/readyz`, which the gateway keeps for itself. |
 | `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base`. |
 | `methods` | list of strings | no | every method is forwarded | The HTTP methods this endpoint accepts. Each value is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` or `CONNECT` in upper case, the list cannot be empty and no value may appear twice. A request with any other method gets `405` with an `Allow` header and does not reach the upstream. The method is checked before `auth`. |
 | `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. |
 | `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. |
 | `auth.expected_value` | string | yes, inside `auth` | none | The value the header must hold. |
+| `timeouts` | object | no | every field at its default | How long the gateway waits on the upstream. Each timeout is counted from the start of the upstream call, and a field left out takes its default. |
+| `timeouts.connect_ms` | integer, at least `1` | no | `5000` | Milliseconds to open the connection to the upstream. |
+| `timeouts.response_ms` | integer, at least `1` | no | `30000` | Milliseconds until the upstream sends its response headers. |
+| `timeouts.total_ms` | integer, at least `1` | no | `60000` | Milliseconds until the last byte of the upstream response body. |
+| `max_concurrent_requests` | integer from `1` to `1000000` | no | no limit | The most requests to this endpoint in flight at once. A request over the limit gets `503` at once. |
+| `rate_limit` | object | no | no rate limit | Limits how often one client may call this endpoint. A client over the limit gets `429` with `Retry-After`. |
+| `rate_limit.requests` | integer from `1` to `1000000` | yes, inside `rate_limit` | none | The number of requests a client may make in `per_seconds` seconds, and the largest burst it may send at once. |
+| `rate_limit.per_seconds` | integer from `1` to `86400` | yes, inside `rate_limit` | none | The number of seconds in which a client's allowance of `requests` refills. |
 
-The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path` or a bad `methods` list stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+The config is checked at startup. An unknown field, a `base` that is not a usable URL, a `path` without a leading `/`, a duplicate `path`, a `path` of `/healthz` or `/readyz`, a bad `methods` list, a timeout of `0`, or a `max_concurrent_requests` or `rate_limit` value out of range stops the gateway with one error log line that names every problem by its location, such as `endpoints[0].base`. The line never holds the value of `base` or of `auth.expected_value`.
+
+### Timeouts
+
+A timeout that passes before the upstream sends its response headers gets the client `504` with an empty body. A `total_ms` that passes after the headers were sent closes the client connection in the middle of the body, because the status is already on its way. An HTTP/1.1 client, or any client of a response with `Content-Length`, sees that the body is incomplete. An HTTP/1.0 client of a response without `Content-Length` cannot tell the cut body from a complete one, so a proxy in front of the gateway must speak HTTP/1.1 to it (for nginx, `proxy_http_version 1.1`).
+
+The request body is sent inside the upstream call, and the upstream answers only after it has the whole body. The time a client takes to upload its request body therefore counts against `response_ms` and `total_ms`.
+
+### Concurrency limits
+
+A request that passes the path, method and `auth` checks takes a slot in the top-level limit first, then a slot in its endpoint's limit. When a limit is full, the request gets `503` with an empty body at once: there is no queue and the upstream is not called. A request counts as in flight from the moment it takes its slots until its response body is fully sent to the client or the client goes away, whatever the answer. Health probes never take a slot.
+
+### Rate limits
+
+Each endpoint with `rate_limit` keeps one token bucket per client. A bucket starts with `requests` tokens, never holds more, and gains `requests` tokens every `per_seconds` seconds at an even rate. Every request that passes the path and method checks takes one token. When the bucket holds less than one token, the request gets `429` with an empty body and a `Retry-After` header that holds the whole number of seconds, rounded up, until the bucket holds one token again. A rejected request takes no token and does not reach the upstream. Health probes never take a token.
+
+The rate limit is checked before `auth`, so a request with a wrong secret takes a token too and a client cannot guess secrets faster than its limit. It is also checked before the concurrency limits.
+
+The client is the peer address of the connection. An IPv4-mapped IPv6 address counts as its IPv4 address, and an IPv6 address counts by its first 64 bits. The gateway does not read `X-Forwarded-For`, `Forwarded` or `X-Real-IP` for this, so every client behind one proxy, load balancer or NAT address shares one bucket. Each endpoint tracks at most 100000 clients; when that many are tracked, the buckets that are full again are dropped, and a new client that still does not fit is forwarded without being counted.
 
 ### Upgrade note
 
 The config is now strict. A config that holds `port` or any other field the gateway does not read no longer loads: the gateway names the field and exits. Remove `port` from every endpoint before you upgrade.
 
+Every endpoint now has a timeout. An endpoint that names no `timeouts` waits `5000` ms to connect, `30000` ms for the response headers and `60000` ms for the whole response. An endpoint that streams a response for longer than a minute must raise `total_ms`. An endpoint that takes uploads longer than 30 s must raise both `response_ms` and `total_ms`. A proxy in front of the gateway must speak HTTP/1.1 to it, so its clients can see a body cut by `total_ms`.
+
+The gateway now answers `/healthz` and `/readyz` itself. An upstream route at `/healthz` or `/readyz` behind an endpoint such as `/` is no longer reachable through the gateway, and a config with an endpoint whose `path` is exactly `/healthz` or `/readyz` no longer loads.
+
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
+
+## Gateway answers
+
+The gateway checks each proxied request in this order, and the first check that fails gives the answer. Every answer carries `x-request-id`, and only `405` and `429` carry a header of their own.
+
+| Order | Check | Status | Cause |
+| --- | --- | --- | --- |
+| 1 | path | `400` | The request path holds a `.` or `..` segment, also when written as `%2e`. |
+| 2 | endpoint match | `404` | No endpoint `path` matches the request path. |
+| 3 | method | `405` | The endpoint has `methods` and the request method is not in it. The answer carries `Allow`. |
+| 4 | rate limit | `429` | The client's bucket for the endpoint is empty. The answer carries `Retry-After`. |
+| 5 | auth | `401` | The endpoint has `auth` and the request lacks the header or holds a wrong value. |
+| 6 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
+| 7 | body size | `413` | The request body is larger than `max_body_bytes`. |
+| 8 | upstream | `502` | The upstream call failed for a reason other than a timeout, such as a refused connection. |
+| 8 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
+
+A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
 
 ## Roadmap
 

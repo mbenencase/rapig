@@ -4,8 +4,12 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Mutex, MutexGuard},
-    thread::sleep,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle, sleep},
     time::{Duration, Instant},
 };
 
@@ -23,6 +27,7 @@ fn gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)]) -> Child {
         .env_remove("RAPIG_LISTEN_ADDR")
         .env_remove("RAPIG_CONFIG")
         .env_remove("RAPIG_LOG_LEVEL")
+        .env_remove("RAPIG_SHUTDOWN_TIMEOUT")
         .envs(variables.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -84,8 +89,15 @@ fn request_gateway(
 }
 
 fn free_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let first = std::process::id() % 100 * 100;
+    loop {
+        let offset = (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10000;
+        let port = 20000 + offset as u16;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return listener.local_addr().unwrap().to_string();
+        }
+    }
 }
 
 fn hold_port_3000() -> MutexGuard<'static, ()> {
@@ -437,6 +449,9 @@ fn test_help_prints_the_settings_and_exits_with_zero() {
         "--log-level",
         "RAPIG_LOG_LEVEL",
         "info",
+        "--shutdown-timeout",
+        "RAPIG_SHUTDOWN_TIMEOUT",
+        "[default: 25]",
     ] {
         assert!(stdout.contains(part), "{part} is missing in {stdout}");
     }
@@ -544,4 +559,336 @@ fn test_unknown_config_field_exits_with_one_error_line() {
         &output,
         &["./config.json", "unknown field `port`", "line 3 column 53"],
     );
+}
+
+fn upstream(answer_after: Option<Duration>) -> (String, mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (accepted_tx, accepted) = mpsc::channel();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = accepted_tx.send(());
+            match answer_after {
+                Some(delay) => {
+                    thread::spawn(move || {
+                        let mut seen = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(read) if read > 0 => seen.extend_from_slice(&chunk[..read]),
+                                _ => return,
+                            }
+                        }
+                        sleep(delay);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nslow ok",
+                        );
+                    });
+                }
+                None => held.push(stream),
+            }
+        }
+    });
+    (addr, accepted)
+}
+
+fn serving_gateway(dir: &Path, args: &[&str], variables: &[(&str, &str)], addr: &str) -> Child {
+    let mut child = gateway(dir, args, variables);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(addr).is_err() {
+        assert!(child.try_wait().unwrap().is_none(), "the gateway exited");
+        assert!(Instant::now() < deadline, "the gateway did not listen");
+        sleep(Duration::from_millis(20));
+    }
+    child
+}
+
+fn send_signal(child: &Child, signal: &str) {
+    let status = Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn exit_within(mut child: Child, limit: Duration) -> (Option<i32>, Instant, String) {
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the gateway did not exit in time: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        sleep(Duration::from_millis(10));
+    }
+    let exited = Instant::now();
+    let output = child.wait_with_output().unwrap();
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.code(), exited, text)
+}
+
+fn request_in_flight(addr: &str, accepted: &mpsc::Receiver<()>) -> JoinHandle<String> {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"GET /up HTTP/1.1\r\nHost: gateway\r\n\r\n")
+        .unwrap();
+    accepted
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request did not reach the upstream");
+    thread::spawn(move || {
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        String::from_utf8_lossy(&response).into_owned()
+    })
+}
+
+fn config_to(dir: &Path, upstream: &str) {
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [{{ "base": "http://{upstream}", "path": "/up",
+                 "timeouts": {{ "response_ms": 60000, "total_ms": 60000 }} }}] }}"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_shutdown_timeout_is_resolved_like_every_setting() {
+    let dir = work_dir("shutdown-timeout");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let cases = [
+        ("", None, "25"),
+        ("", Some(""), "25"),
+        ("", Some("7"), "7"),
+        ("--shutdown-timeout 1", Some("30"), "1"),
+        ("--shutdown-timeout=1", None, "1"),
+        ("--shutdown-timeout 0", None, "0"),
+        ("--shutdown-timeout 3600", None, "3600"),
+    ];
+
+    for (flags, variable, expected) in cases {
+        let addr = free_addr();
+        let mut args = vec!["--listen-addr", &addr];
+        args.extend(flags.split_whitespace());
+        let variables: Vec<(&str, &str)> = variable
+            .map(|value| ("RAPIG_SHUTDOWN_TIMEOUT", value))
+            .into_iter()
+            .collect();
+        let (response, output) = request_gateway(&dir, &args, &variables, &addr, "/missing");
+
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}{output}");
+        let listening = output
+            .lines()
+            .find(|line| line.contains("Gateway listening on"))
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(
+            listening.contains(&format!(r#""gateway.shutdown_timeout_s":{expected},"#)),
+            "{flags} {variable:?}: {listening}"
+        );
+    }
+}
+
+#[test]
+fn test_bad_shutdown_timeout_exits_with_one_error_line() {
+    let dir = work_dir("bad-shutdown-timeout");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    for value in ["abc", "-1", "1.5", "3601"] {
+        let (code, output) = run_gateway(&dir, &["--shutdown-timeout", value], &[]);
+        assert_eq!(code, Some(1), "{output}");
+        assert_one_error_line(&output, &[&format!("`{value}`")]);
+
+        let (code, output) = run_gateway(&dir, &[], &[("RAPIG_SHUTDOWN_TIMEOUT", value)]);
+        assert_eq!(code, Some(1), "{output}");
+        assert_one_error_line(&output, &[&format!("`{value}`")]);
+    }
+}
+
+#[test]
+fn test_signal_lets_the_request_in_flight_finish() {
+    for signal in ["TERM", "INT"] {
+        let dir = work_dir(&format!("drain-{signal}"));
+        let (upstream, accepted) = upstream(Some(Duration::from_millis(500)));
+        config_to(&dir, &upstream);
+        let addr = free_addr();
+        let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+        let client = request_in_flight(&addr, &accepted);
+        sleep(Duration::from_millis(100));
+        send_signal(&child, signal);
+        sleep(Duration::from_millis(100));
+        let refused = TcpStream::connect(&addr);
+        let response = client.join().unwrap();
+        let answered = Instant::now();
+        let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+
+        assert!(
+            refused.is_err(),
+            "a new connection was accepted while draining"
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+        assert!(response.ends_with("slow ok"), "{response}");
+        assert_eq!(code, Some(0), "{output}");
+        assert!(exited - answered < Duration::from_secs(2), "{output}");
+        let received: Vec<&str> = output
+            .lines()
+            .filter(|line| line.contains("Shutdown signal received"))
+            .collect();
+        assert_eq!(received.len(), 1, "{output}");
+        assert!(received[0].contains(r#""level":"INFO""#), "{output}");
+        assert!(
+            received[0].contains(&format!(r#""gateway.signal":"SIG{signal}""#)),
+            "{output}"
+        );
+        assert!(!output.contains(r#""level":"ERROR""#), "{output}");
+        assert!(!output.contains("Shutdown timeout passed"), "{output}");
+    }
+}
+
+#[test]
+fn test_signal_with_nothing_in_flight_exits_at_once() {
+    let dir = work_dir("drain-idle");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(5));
+
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+    assert!(output.contains("Shutdown signal received"), "{output}");
+    assert!(!output.contains(r#""level":"ERROR""#), "{output}");
+    assert!(!output.contains("panicked at"), "{output}");
+}
+
+#[test]
+fn test_zero_shutdown_timeout_with_no_request_in_flight_warns_nothing() {
+    let dir = work_dir("drain-zero-idle");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+
+    for _ in 0..5 {
+        let addr = free_addr();
+        let child = serving_gateway(
+            &dir,
+            &["--listen-addr", &addr, "--shutdown-timeout", "0"],
+            &[],
+            &addr,
+        );
+        let mut unfinished = TcpStream::connect(&addr).unwrap();
+        unfinished.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        sleep(Duration::from_millis(50));
+
+        send_signal(&child, "TERM");
+        let (code, _, output) = exit_within(child, Duration::from_secs(5));
+
+        assert_eq!(code, Some(0), "{output}");
+        assert!(output.contains("Shutdown signal received"), "{output}");
+        assert!(!output.contains("Shutdown timeout passed"), "{output}");
+        drop(unfinished);
+    }
+}
+
+#[test]
+fn test_shutdown_timeout_ends_the_drain() {
+    let dir = work_dir("drain-timeout");
+    let (upstream, accepted) = upstream(None);
+    config_to(&dir, &upstream);
+
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--shutdown-timeout", "1"],
+        &[("RAPIG_SHUTDOWN_TIMEOUT", "30")],
+        &addr,
+    );
+    let _client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+
+    assert_eq!(code, Some(0), "{output}");
+    let drained = exited - signalled;
+    assert!(drained >= Duration::from_secs(1), "{drained:?} {output}");
+    assert!(drained < Duration::from_secs(4), "{drained:?} {output}");
+    let passed: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("Shutdown timeout passed"))
+        .collect();
+    assert_eq!(passed.len(), 1, "{output}");
+    assert!(passed[0].contains(r#""level":"WARN""#), "{output}");
+
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--shutdown-timeout", "0"],
+        &[],
+        &addr,
+    );
+    let _client = request_in_flight(&addr, &accepted);
+    send_signal(&child, "TERM");
+    let signalled = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - signalled < Duration::from_secs(2), "{output}");
+}
+
+#[test]
+fn test_second_signal_ends_the_drain() {
+    let dir = work_dir("drain-second-signal");
+    let (upstream, accepted) = upstream(None);
+    config_to(&dir, &upstream);
+    let addr = free_addr();
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--shutdown-timeout", "30"],
+        &[],
+        &addr,
+    );
+    let _client = request_in_flight(&addr, &accepted);
+
+    send_signal(&child, "TERM");
+    sleep(Duration::from_millis(300));
+    assert!(TcpStream::connect(&addr).is_err());
+    send_signal(&child, "TERM");
+    let second = Instant::now();
+    let (code, exited, output) = exit_within(child, Duration::from_secs(10));
+
+    assert_eq!(code, Some(0), "{output}");
+    assert!(exited - second < Duration::from_secs(2), "{output}");
+    assert!(!output.contains("Shutdown timeout passed"), "{output}");
+}
+
+#[test]
+fn test_health_routes_belong_to_the_gateway() {
+    let dir = work_dir("health-routes");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let addr = free_addr();
+    let (response, output) =
+        request_gateway(&dir, &["--listen-addr", &addr], &[], &addr, "/healthz");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+    assert!(response.ends_with("\r\n\r\nok"), "{response}");
+
+    fs::write(
+        dir.join("config.json"),
+        r#"{ "endpoints": [{ "base": "http://host", "path": "/readyz" }] }"#,
+    )
+    .unwrap();
+    let (code, output) = run_gateway(&dir, &[], &[]);
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &["endpoints[0].path", "kept for the gateway"]);
 }
