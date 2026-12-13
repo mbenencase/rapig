@@ -27,6 +27,8 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 
 static REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const MAX_REQUEST_ID_BYTES: usize = 128;
+const MAX_TARGET_BYTES: usize = 8192;
+const MAX_HEADER_BYTES: usize = 16384;
 const DEFAULT_CONFIG_PATH: &str = "./config.json";
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_LOG_LEVEL: &str = "info";
@@ -869,6 +871,12 @@ fn log_url(url: &str) -> String {
     url.to_string()
 }
 
+fn starts_with_endpoint(path: &str, endpoint_path: &str) -> bool {
+    path.strip_prefix(endpoint_path).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with('/') || endpoint_path.ends_with('/')
+    })
+}
+
 fn match_endpoint<'a>(
     endpoints: &'a [parser::Endpoint],
     path: &str,
@@ -876,19 +884,31 @@ fn match_endpoint<'a>(
     endpoints
         .iter()
         .enumerate()
-        .filter(|(_, e)| {
-            path.strip_prefix(e.path.as_str()).is_some_and(|rest| {
-                rest.is_empty() || rest.starts_with('/') || e.path.ends_with('/')
-            })
-        })
+        .filter(|(_, e)| starts_with_endpoint(path, &e.path))
         .min_by_key(|(_, e)| std::cmp::Reverse(e.path.len()))
 }
 
 fn has_dot_segment(path: &str) -> bool {
-    path.split(['/', '\\']).any(|segment| {
-        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
-        segment == "." || segment == ".."
+    parser::decode_escapes(path, |byte| matches!(byte, b'.' | b'/' | b'\\')).is_none_or(|decoded| {
+        decoded.split(['/', '\\']).any(|segment| {
+            let segment = segment.split(';').next().unwrap_or_default();
+            segment == "." || segment == ".."
+        })
     })
+}
+
+fn header_bytes(headers: &HeaderMap) -> usize {
+    headers
+        .iter()
+        .filter(|(name, _)| **name != REQUEST_ID)
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum()
+}
+
+fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
+    (headers.contains_key(header::CONTENT_LENGTH)
+        && headers.contains_key(header::TRANSFER_ENCODING))
+        || headers.get_all(header::HOST).iter().count() > 1
 }
 
 async fn proxy_handler(
@@ -907,18 +927,55 @@ async fn proxy_handler(
         .unwrap_or_default()
         .to_string();
 
-    if has_dot_segment(&path) {
+    let target_bytes = path.len() + req.uri().query().map_or(0, |query| query.len() + 1);
+    if target_bytes > MAX_TARGET_BYTES {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.method" = %method,
+            "gateway.target_bytes" = target_bytes,
+            "http.status_code" = 414,
+            "Request target is too long"
+        );
+        return Err(StatusCode::URI_TOO_LONG);
+    }
+
+    let header_bytes = header_bytes(req.headers());
+    if header_bytes > MAX_HEADER_BYTES {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "gateway.header_bytes" = header_bytes,
+            "http.status_code" = 431,
+            "Request headers are too large"
+        );
+        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+
+    if has_ambiguous_framing(req.headers()) {
         tracing::warn!(
             "trace_id" = %trace_id,
             "http.path" = %path,
             "http.method" = %method,
             "http.status_code" = 400,
-            "Request path holds a dot segment"
+            "Request headers are not usable"
         );
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let endpoint = match_endpoint(&state.config.endpoints, &path);
+    let canonical = parser::canonical_path(&path).filter(|_| !has_dot_segment(&path));
+    let Some(canonical) = canonical else {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 400,
+            "Request path holds a dot segment or an invalid percent escape"
+        );
+        return Err(StatusCode::BAD_REQUEST);
+    };
+
+    let endpoint = match_endpoint(&state.config.endpoints, &canonical);
 
     let Some((index, endpoint)) = endpoint else {
         tracing::warn!(
@@ -930,6 +987,17 @@ async fn proxy_handler(
         );
         return Err(StatusCode::NOT_FOUND);
     };
+
+    if endpoint.strip_prefix && !starts_with_endpoint(&path, &endpoint.path) {
+        tracing::warn!(
+            "trace_id" = %trace_id,
+            "http.path" = %path,
+            "http.method" = %method,
+            "http.status_code" = 400,
+            "Request path does not start with the endpoint path as written"
+        );
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     if let Some(methods) = &endpoint.methods
         && !methods.iter().any(|allowed| allowed == method.as_str())
@@ -1525,10 +1593,40 @@ mod tests {
             "/up\\..\\locked",
             "/up/./x",
             "/up/..",
+            "/a/../b",
+            "/a/./b",
+            "/a/%2e%2e/b",
+            "/a/%2E./b",
+            "/a/..\\b",
+            "/a/..%2fb",
+            "/a/..%2Fb",
+            "/a/%2e%2e%5cb",
+            "/a/%2E%2E%5Cb",
+            "/a/..;/b",
+            "/a/..;x=1/b",
+            "/a/.;/b",
+            "/a/%2e%2e;/b",
+            "/a/%zz",
+            "/a/%4",
+            "/a/b%",
         ] {
             assert!(has_dot_segment(path), "{path} was let through");
         }
-        for path in ["/up", "/up/..x", "/up/a.b/c", "/up/.../x", "/"] {
+        for path in [
+            "/up",
+            "/up/..x",
+            "/up/a.b/c",
+            "/up/.../x",
+            "/",
+            "/a/...",
+            "/a/..b",
+            "/a/b..",
+            "/files/a%2fb",
+            "/a/b;..",
+            "/a/b;v=1/c",
+            "/a/%252e%252e/b",
+            "/a/%2e%2e%2e/b",
+        ] {
             assert!(!has_dot_segment(path), "{path} was refused");
         }
     }
@@ -4758,6 +4856,466 @@ mod tests {
             )),
             "{lines:?}"
         );
+    }
+
+    async fn raw_bytes_within(gateway: SocketAddr, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = tokio::net::TcpStream::connect(gateway).await.unwrap();
+            client.write_all(request).await.unwrap();
+            let mut response = Vec::new();
+            let _ = client.read_to_end(&mut response).await;
+            String::from_utf8_lossy(&response).into_owned()
+        })
+        .await
+        .expect("the gateway did not end the response in time")
+    }
+
+    fn assert_one_warning(request_id: &str, parts: &[&str]) {
+        let lines = captured_logs().lines_for(request_id);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(r#""level":"WARN""#), "{lines:?}");
+        for part in parts {
+            assert!(lines[0].contains(part), "{part} is missing in {lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_long_request_target_gets_414_before_every_other_check() {
+        captured_logs();
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/limited",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                  "rate_limit": {{ "requests": 1, "per_seconds": 3600 }} }}"#
+        ));
+
+        let longest = format!("/{}", "a".repeat(8191));
+        let (status, _, _) = send(app.clone(), get_with_id(&longest, "target-8192")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let over = format!("/{}", "a".repeat(8192));
+        let (status, headers, body) = send(app.clone(), get_with_id(&over, "target-8193")).await;
+        assert_eq!(status, StatusCode::URI_TOO_LONG);
+        assert!(body.is_empty());
+        assert_eq!(request_ids(&headers), ["target-8193"]);
+        assert_one_warning(
+            "target-8193",
+            &[
+                r#""http.status_code":414"#,
+                r#""gateway.target_bytes":8193"#,
+            ],
+        );
+        assert!(!captured_logs().lines_for("target-8193")[0].contains("aaaaaaaa"));
+
+        let path = format!("/limited/{}", "b".repeat(91));
+        let with_query = format!("{path}?q={}", "c".repeat(8090));
+        assert_eq!(path.len(), 100);
+        assert_eq!(with_query.len(), 8193);
+        let over_by_path = format!("/limited/{}", "d".repeat(8184));
+        assert_eq!(over_by_path.len(), 8193);
+        for uri in [&with_query, &over_by_path] {
+            let mut request = with_key(uri, &[b"open"]);
+            *request.uri_mut() = uri.parse().unwrap();
+            let (status, _, _) = send(app.clone(), request).await;
+            assert_eq!(status, StatusCode::URI_TOO_LONG);
+        }
+        let just_under = format!("{path}?q={}", "c".repeat(8089));
+        let (status, _, _) = send(app.clone(), with_key(&just_under, &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(app.clone(), with_key("/limited", &[b"open"])).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_target_limit_counts_path_and_query_over_http1_and_http2() {
+        let gateway = serve_gateway(gateway_with(
+            r#"{ "base": "http://127.0.0.1:1", "path": "/x" }"#,
+        ))
+        .await;
+        let longest = format!("/{}", "a".repeat(8191));
+        let over = format!("/{}", "a".repeat(8192));
+
+        for (path, status) in [(&longest, "404"), (&over, "414")] {
+            let response = raw_bytes_within(
+                gateway,
+                format!("GET {path} HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+            assert!(response.contains("x-request-id: "), "{response}");
+        }
+
+        let client = upstream_client(1000)
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        for (path, status) in [
+            (&longest, StatusCode::NOT_FOUND),
+            (&over, StatusCode::URI_TOO_LONG),
+        ] {
+            let response = client
+                .get(format!("http://{gateway}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.version(), reqwest::Version::HTTP_2);
+            assert_eq!(response.status(), status);
+            assert!(response.headers().contains_key("x-request-id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_large_headers_get_431_after_the_target_check() {
+        captured_logs();
+        let upstream = spawn_echo_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/up" }}"#
+        ));
+        let filled = |uri: &str, value_bytes: usize, request_id: Option<&str>| {
+            let mut request = with_method("GET", uri);
+            request.headers_mut().insert(
+                "x-fill",
+                HeaderValue::from_str(&"f".repeat(value_bytes)).unwrap(),
+            );
+            if let Some(request_id) = request_id {
+                request
+                    .headers_mut()
+                    .insert("x-request-id", HeaderValue::from_str(request_id).unwrap());
+            }
+            request
+        };
+
+        for request_id in [None, Some("header-431")] {
+            let exactly = request_id.map(|_| "header-16384");
+            let (status, _, _) = send(app.clone(), filled("/up", 16384 - 6, exactly)).await;
+            assert_eq!(status, StatusCode::OK, "{request_id:?}");
+
+            let (status, headers, body) =
+                send(app.clone(), filled("/up", 16384 - 5, request_id)).await;
+            assert_eq!(status, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            assert!(body.is_empty());
+            assert_eq!(request_ids(&headers).len(), 1);
+        }
+        assert_one_warning(
+            "header-431",
+            &[
+                r#""http.status_code":431"#,
+                r#""gateway.header_bytes":16385"#,
+            ],
+        );
+
+        let over = format!("/{}", "a".repeat(8192));
+        let (status, _, _) = send(app.clone(), filled(&over, 20000, None)).await;
+        assert_eq!(status, StatusCode::URI_TOO_LONG);
+    }
+
+    #[tokio::test]
+    async fn test_ambiguous_framing_gets_400_without_an_upstream_call() {
+        captured_logs();
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let gateway = serve_gateway(gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/up" }}"#
+        )))
+        .await;
+
+        let refused = [
+            (
+                "framing-both",
+                "POST /up HTTP/1.1\r\nHost: g\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\nx-request-id: framing-both\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+            ),
+            (
+                "framing-hosts",
+                "GET /up HTTP/1.1\r\nHost: a\r\nHost: b\r\nx-request-id: framing-hosts\r\nConnection: close\r\n\r\n",
+            ),
+        ];
+        for (request_id, request) in refused {
+            let response = raw_bytes_within(gateway, request.as_bytes()).await;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(
+                response.contains(&format!("x-request-id: {request_id}")),
+                "{response}"
+            );
+            assert!(response.ends_with("\r\n\r\n"), "{response}");
+            assert_one_warning(
+                request_id,
+                &[
+                    r#""http.status_code":400"#,
+                    "Request headers are not usable",
+                ],
+            );
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let accepted = [
+            "GET /up HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+            "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        ];
+        for request in accepted {
+            let response = raw_bytes_within(gateway, request.as_bytes()).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn test_chunked_before_content_length_is_proxied_as_chunked() {
+        let gateway = serve_gateway(gateway_to(spawn_echo_upstream().await)).await;
+
+        let response = raw_bytes_within(
+            gateway,
+            b"POST /up HTTP/1.1\r\nHost: g\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("body: hello\n"), "{response}");
+        assert!(!response.contains("content-length: 3"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_hyper_keeps_refusing_malformed_requests() {
+        let gateway = serve_gateway(gateway_to(spawn_echo_upstream().await)).await;
+        let with_header = |header: &[u8]| {
+            let mut request = b"GET /up HTTP/1.1\r\nHost: g\r\n".to_vec();
+            request.extend_from_slice(header);
+            request.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+            request
+        };
+        let mut long_target = b"GET /".to_vec();
+        long_target.extend(std::iter::repeat_n(b'a', 65534));
+        long_target.extend_from_slice(b" HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n");
+        let mut many_fields = b"GET /up HTTP/1.1\r\nHost: g\r\n".to_vec();
+        for field in 0..100 {
+            many_fields.extend_from_slice(format!("x-h{field}: 1\r\n").as_bytes());
+        }
+        many_fields.extend_from_slice(b"\r\n");
+        let cases = [
+            (with_header(b"x-a: a\0b"), "400"),
+            (with_header(b"x-a: a\rb"), "400"),
+            (with_header(b"x-a: a\x01b"), "400"),
+            (with_header(b"x-a: a\x7fb"), "400"),
+            (with_header(b"x a: 1"), "400"),
+            (with_header(b"x-a: a\r\n b"), "400"),
+            (
+                with_header(b"Content-Length: 1\r\nContent-Length: 2"),
+                "400",
+            ),
+            (with_header(b"Transfer-Encoding: gzip"), "400"),
+            (
+                b"GET /u p HTTP/1.1\r\nHost: g\r\nConnection: close\r\n\r\n".to_vec(),
+                "400",
+            ),
+            (long_target, "414"),
+            (many_fields, "431"),
+        ];
+        for (request, status) in cases {
+            let response = raw_bytes_within(gateway, &request).await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{}: {response}",
+                String::from_utf8_lossy(&request[..request.len().min(80)])
+            );
+        }
+
+        let response = raw_bytes_within(gateway, &with_header(b"x-name: caf\xc3\xa9")).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("x-name: caf\u{e9}\n"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn test_health_routes_skip_the_request_limits() {
+        let app = gateway_with(r#"{ "base": "http://127.0.0.1:1", "path": "/" }"#);
+
+        let uri = format!("/healthz?{}", "q".repeat(9000));
+        let (status, _, body) = send(app.clone(), with_method("GET", &uri)).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+
+        let mut request = with_method("GET", "/readyz");
+        request
+            .headers_mut()
+            .insert("x-fill", HeaderValue::from_str(&"f".repeat(20000)).unwrap());
+        let (status, _, body) = send(app.clone(), request).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+
+        let mut request = with_method("GET", "/healthz");
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        request.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        let (status, _, _) = send(app, request).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_encoded_separator_cannot_leave_the_endpoint() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/public" }},
+               {{ "base": "http://{upstream}", "path": "/private",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#
+        ));
+
+        for uri in [
+            "/public/..%2fprivate/x",
+            "/public/..%5Cprivate/x",
+            "/public/..;/private/x",
+            "/public/%2e%2e;x/private/x",
+            "/public/%zz",
+        ] {
+            let (status, headers, body) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(body.is_empty(), "{uri}");
+            assert_eq!(request_ids(&headers).len(), 1);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let (status, _, _) = send(app, with_method("GET", "/public/a%2fb;..")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    const PREFIX_BYPASSES: [&str; 4] = [
+        "/api/%61dmin/x",
+        "/api/admin;v=1/x",
+        "/api/admin%2fx",
+        "/api//admin/x",
+    ];
+
+    fn admin_gateway(mock: &Mock, open_path: &str, admin_fields: &str) -> Router {
+        gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "{open_path}" }},
+               {{ "base": "{url}", "path": "/api/admin",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} {admin_fields} }}"#,
+            url = mock.url()
+        ))
+    }
+
+    fn last_head(mock: &Mock) -> String {
+        mock.heads
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_a_prefix_written_another_way_cannot_skip_auth() {
+        for open_path in ["/api", "/"] {
+            let mock = spawn_mock(ANSWERING).await;
+            let app = admin_gateway(&mock, open_path, "");
+
+            for uri in PREFIX_BYPASSES {
+                let (status, headers, body) = send(app.clone(), with_method("GET", uri)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{open_path} {uri}");
+                assert!(body.is_empty());
+                assert_eq!(request_ids(&headers).len(), 1);
+            }
+            assert_eq!(mock.hits(), 0, "{open_path}");
+
+            for (count, uri) in PREFIX_BYPASSES.into_iter().enumerate() {
+                let (status, _, _) = send(app.clone(), with_key(uri, &[b"open"])).await;
+                assert_eq!(status, StatusCode::OK, "{open_path} {uri}");
+                assert_eq!(mock.hits(), count + 1);
+                assert!(
+                    last_head(&mock).starts_with(&format!("GET {uri} HTTP/1.1\r\n")),
+                    "{uri}: {}",
+                    last_head(&mock)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_escapes_that_are_not_decoded_keep_their_endpoint_and_bytes() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/api" }},
+               {{ "base": "{url}", "path": "/api/admin",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }},
+               {{ "base": "{url}", "path": "/files" }},
+               {{ "base": "{url}", "path": "/a" }}"#,
+            url = mock.url()
+        ));
+
+        for uri in ["/api/%2561dmin/x", "/files/a%2fb", "/a/b;v=1/c"] {
+            let (status, _, _) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                last_head(&mock).starts_with(&format!("GET {uri} HTTP/1.1\r\n")),
+                "{uri}: {}",
+                last_head(&mock)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_later_checks_follow_the_canonical_match() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = admin_gateway(&mock, "/api", r#", "methods": ["GET"]"#);
+        let mut request = with_key("/api/%61dmin/x", &[b"open"]);
+        *request.method_mut() = Method::POST;
+        let (status, headers, _) = send(app, request).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers.get(header::ALLOW).unwrap(), "GET");
+
+        let app = admin_gateway(
+            &mock,
+            "/api",
+            r#", "rate_limit": { "requests": 1, "per_seconds": 3600 }"#,
+        );
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let (status, _, _) = send(app.clone(), with_key("/api/admin;v=1/x", &[b"open"])).await;
+            statuses.push(status);
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
+        let (status, _, _) = send(app, with_key("/api/x", &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_strip_prefix_needs_the_endpoint_path_as_written() {
+        let mock = spawn_mock(ANSWERING).await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "{url}", "path": "/api/admin", "strip_prefix": true,
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }} }}"#,
+            url = mock.url()
+        ));
+
+        let (status, _, _) = send(app.clone(), with_key("/api/admin/x", &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            last_head(&mock).starts_with("GET /x HTTP/1.1\r\n"),
+            "{}",
+            last_head(&mock)
+        );
+        let (status, _, _) = send(app.clone(), with_key("/api/admin", &[b"open"])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            last_head(&mock).starts_with("GET / HTTP/1.1\r\n"),
+            "{}",
+            last_head(&mock)
+        );
+
+        for uri in PREFIX_BYPASSES {
+            for keys in [&[][..], &[&b"open"[..]][..]] {
+                let (status, headers, body) = send(app.clone(), with_key(uri, keys)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {keys:?}");
+                assert!(body.is_empty());
+                assert_eq!(request_ids(&headers).len(), 1);
+            }
+        }
+        assert_eq!(mock.hits(), 2);
     }
 
     #[tokio::test]

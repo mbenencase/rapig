@@ -236,6 +236,45 @@ fn auth_problems(index: usize, auth: &mut AuthConfig, sources: &Sources) -> Vec<
     problems
 }
 
+pub fn decode_escapes(path: &str, decode: impl Fn(u8) -> bool) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'%' {
+            decoded.push(bytes[at]);
+            at += 1;
+            continue;
+        }
+        let escape = bytes.get(at..at + 3)?;
+        if !escape[1..].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let value = u8::from_str_radix(std::str::from_utf8(&escape[1..]).ok()?, 16).ok()?;
+        if decode(value) {
+            decoded.push(value);
+        } else {
+            decoded.extend_from_slice(escape);
+        }
+        at += 3;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+pub fn canonical_path(path: &str) -> Option<String> {
+    let decoded = decode_escapes(path, |byte| {
+        byte.is_ascii_alphanumeric() || b"-._~/\\".contains(&byte)
+    })?;
+    let mut canonical = String::with_capacity(decoded.len());
+    for (index, segment) in decoded.split(['/', '\\']).enumerate() {
+        if index > 0 && !canonical.ends_with('/') {
+            canonical.push('/');
+        }
+        canonical.push_str(segment.split(';').next().unwrap_or_default());
+    }
+    Some(canonical)
+}
+
 fn concurrency_problem(limit: Option<usize>) -> Option<String> {
     limit
         .filter(|limit| !(1..=MAX_CONCURRENT_REQUESTS).contains(limit))
@@ -326,6 +365,10 @@ fn validate(config: &mut Config, sources: &Sources) -> Result<(), String> {
         }
         if !endpoint.path.starts_with('/') {
             problems.push(format!("endpoints[{index}].path must start with `/`"));
+        } else if canonical_path(&endpoint.path).as_deref() != Some(endpoint.path.as_str()) {
+            problems.push(format!(
+                "endpoints[{index}].path must be in canonical form: no `//`, `;` or `\\`, and no percent escape of a letter, a digit, `-`, `.`, `_`, `~`, `/` or `\\`, and no invalid one"
+            ));
         }
         if GATEWAY_PATHS.contains(&endpoint.path.as_str()) {
             problems.push(format!(
@@ -1017,8 +1060,12 @@ mod tests {
             .collect();
 
         let checks = [
+            ("request target size", "414"),
+            ("header size", "431"),
+            ("framing headers", "400"),
             ("path", "400"),
             ("endpoint match", "404"),
+            ("path prefix", "400"),
             ("method", "405"),
             ("rate limit", "429"),
             ("auth", "401"),
@@ -1563,6 +1610,52 @@ mod tests {
         }
         assert!(debug.contains("[redacted]"), "{debug}");
         assert!(debug.contains("RAPIG_KEY"), "{debug}");
+    }
+
+    #[test]
+    fn test_canonical_path_decodes_once_and_cuts_path_parameters() {
+        let cases = [
+            ("/api/%61dmin/x", "/api/admin/x"),
+            ("/api/%41dmin", "/api/Admin"),
+            ("/api/admin;v=1/x", "/api/admin/x"),
+            ("/api/admin%2fx", "/api/admin/x"),
+            ("/api/admin%2Fx", "/api/admin/x"),
+            ("/api/admin%5cx", "/api/admin/x"),
+            ("/api/admin%5Cx", "/api/admin/x"),
+            ("/api/admin\\x", "/api/admin/x"),
+            ("/api//admin///x", "/api/admin/x"),
+            ("/api/%2f/admin", "/api/admin"),
+            ("/api/;x/admin", "/api/admin"),
+            ("/a/b/", "/a/b/"),
+            ("/", "/"),
+            ("/api/%2561dmin", "/api/%2561dmin"),
+            ("/a/%20b", "/a/%20b"),
+            ("/a/%3fb", "/a/%3fb"),
+            ("/a/%7e%2D%5f%2E", "/a/~-_."),
+        ];
+        for (path, canonical) in cases {
+            assert_eq!(canonical_path(path).as_deref(), Some(canonical), "{path}");
+        }
+        for path in ["/a/%zz", "/a/%4", "/a/b%", "/a/%+1", "/a/%%41"] {
+            assert_eq!(canonical_path(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn test_endpoint_path_must_be_in_canonical_form() {
+        for path in [
+            "/a//b", "/a;b", "/%61", "/a\\\\b", "/a/%2fb", "/a/%zz", "/a//",
+        ] {
+            let problems = problems_of(&format!(r#"{{ "base": "http://a", "path": "{path}" }}"#));
+            assert!(
+                problems.starts_with("endpoints[0].path must be in canonical form"),
+                "{path}: {problems}"
+            );
+        }
+        for path in ["/a/", "/a%20b", "/", "/a/b", "/a%2561"] {
+            let raw = format!(r#"{{ "endpoints": [{{ "base": "http://a", "path": "{path}" }}] }}"#);
+            assert!(parse_config_from_str(&raw).is_ok(), "{path}");
+        }
     }
 
     #[test]

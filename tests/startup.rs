@@ -1319,3 +1319,18 @@ fn test_secret_source_error_holds_no_marker() {
     assert_one_error_line(&output, &["endpoints[0].auth.expected_value_file"]);
     assert!(!output.contains("mkstartup80"), "{output}");
 }
+
+#[test]
+fn test_endpoint_path_out_of_canonical_form_exits_with_one_error_line() {
+    let dir = work_dir("canonical-path");
+    fs::write(
+        dir.join("config.json"),
+        r#"{ "endpoints": [{ "base": "http://host", "path": "/api/%61dmin" }] }"#,
+    )
+    .unwrap();
+
+    let (code, output) = run_gateway(&dir, &[], &[]);
+
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &["endpoints[0].path must be in canonical form"]);
+}

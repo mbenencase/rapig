@@ -99,7 +99,7 @@ Top-level fields:
 
 | Field | Type | Required | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `endpoints` | list of endpoints | yes | none | The routes the gateway serves. A request goes to the endpoint with the longest `path` that matches the request path on segment boundaries. A request that matches no endpoint gets `404`. A request path that holds a `.` or `..` segment, also when written as `%2e`, gets `400`, so a request cannot leave the endpoint it matched. The list may be empty. |
+| `endpoints` | list of endpoints | yes | none | The routes the gateway serves. A request goes to the endpoint with the longest `path` that matches the canonical form of the request path on segment boundaries: see [Request limits](#request-limits). A request that matches no endpoint gets `404`. A request path that holds a `.` or `..` segment, also when written with `%2e`, `%2f` or `%5c` or followed by `;`, gets `400`, so a request cannot leave the endpoint it matched. The list may be empty. |
 | `max_body_bytes` | integer | no | `10485760` (10 MiB) | The largest request body the gateway forwards. A larger body gets `413`. |
 | `max_concurrent_requests` | integer from `1` to `1000000` | no | no limit | The most proxied requests in flight at once across every endpoint. A request over the limit gets `503` at once. |
 
@@ -109,8 +109,8 @@ Endpoint fields:
 | --- | --- | --- | --- | --- |
 | `base` | string | yes, unless `targets` is present | none | The upstream URL the request is forwarded to. It must be an absolute `http` or `https` URL with a host and without a query string or a fragment. The request path is appended to it. `base` is the short form of `targets` with one URL. |
 | `targets` | list of strings | yes, unless `base` is present | none | Several upstream URLs that serve the same requests, such as copies of one service. Each one follows the rules of `base`, the list cannot be empty and no string may appear twice. The gateway sends each request to one of them, in turn: see [Targets](#targets). An endpoint holds exactly one of `base` and `targets`. |
-| `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, two endpoints cannot hold the same `path`, and it cannot be `/healthz` or `/readyz`, which the gateway keeps for itself. |
-| `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base` or to the target. |
+| `path` | string | yes | none | The path prefix this endpoint serves. It must start with `/`, must be in canonical form, two endpoints cannot hold the same `path`, and it cannot be `/healthz` or `/readyz`, which the gateway keeps for itself. |
+| `strip_prefix` | boolean | no | `false` | When `true`, `path` is removed from the request path before it is appended to `base` or to the target. A request whose path matches the endpoint only in its canonical form, such as `/api/%61dmin/x` for `/api/admin`, gets `400`. |
 | `methods` | list of strings | no | every method is forwarded | The HTTP methods this endpoint accepts. Each value is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `TRACE` or `CONNECT` in upper case, the list cannot be empty and no value may appear twice. A request with any other method gets `405` with an `Allow` header and does not reach the upstream. The method is checked before `auth`. |
 | `auth` | object | no | no authentication | Requires a header on every request to this endpoint. A request without the right header gets `401`. It holds `header_name` and exactly one of `expected_value`, `expected_value_env` and `expected_value_file`: see [Secrets](#secrets). |
 | `auth.header_name` | string | yes, inside `auth` | none | The name of the request header that carries the secret. It must be a valid HTTP header name. |
@@ -204,6 +204,28 @@ The rate limit is checked before `auth`, so a request with a wrong secret takes 
 
 The client is the peer address of the connection. An IPv4-mapped IPv6 address counts as its IPv4 address, and an IPv6 address counts by its first 64 bits. The gateway does not read `X-Forwarded-For`, `Forwarded` or `X-Real-IP` for this, so every client behind one proxy, load balancer or NAT address shares one bucket. Each endpoint tracks at most 100000 clients; when that many are tracked, the buckets that are full again are dropped, and a new client that still does not fit is forwarded without being counted.
 
+### Request limits
+
+The gateway refuses a request that could confuse it or the upstream about where the request goes or where it ends, before it matches an endpoint and before any upstream is called. Each refusal has an empty body, carries `x-request-id` and writes one `WARN` log line.
+
+- Request target size: the path, plus `?` and the query string when there is one, may hold at most 8192 bytes. A longer one gets `414`, and the log line holds the length as `gateway.target_bytes`, not the path. Over HTTP/2 the scheme and the host are not counted.
+- Header size: the names and the values of every header field except `x-request-id` may hold at most 16384 bytes together. More gets `431`, and the log line holds the sum as `gateway.header_bytes`.
+- Framing headers: a request that holds both `Content-Length` and `Transfer-Encoding`, or more than one `Host` header, gets `400` with the log line `Request headers are not usable`. When `Transfer-Encoding` comes before `Content-Length`, the HTTP library of the gateway has already dropped `Content-Length` and reads the body as chunked, so such a request is proxied as a chunked request, without the client's `Content-Length`.
+- Dot segments: a path with a segment that is `.` or `..` gets `400`. The gateway first decodes `%2e`, `%2f` and `%5c` in any letter case, splits the path on `/` and `\`, and cuts each segment at its first `;`, so `/a/..%2fb`, `/a/%2e%2e%5cb` and `/a/..;/b` get `400` too. A `%` that is not followed by two hexadecimal digits, such as in `/a/%zz` or `/a/b%`, gets `400` as well.
+
+The endpoint of a request is chosen on the canonical form of its path: every percent escape of a letter, a digit, `-`, `.`, `_` or `~`, and every `%2f` and `%5c` in any letter case, is decoded once; every `\` is read as `/`; each segment is cut at its first `;`; and every run of `/` becomes one `/`. No other escape is decoded, and nothing is decoded twice, so `%2561` stays as it is. With an open endpoint `/api` and an endpoint `/api/admin` behind `auth`, the requests `/api/%61dmin/x`, `/api/admin;v=1/x`, `/api/admin%2fx` and `/api//admin/x` all match `/api/admin` and must pass its `auth`, `methods` and `rate_limit`.
+
+The upstream still receives the path exactly as the client wrote it: `/files/a%2fb` is forwarded as `/files/a%2fb`, and `/a/b;v=1/c` as `/a/b;v=1/c`. On an endpoint with `strip_prefix`, the gateway can only remove `path` from a request path that starts with it as written, so a request that matches only in canonical form, such as `/api/%61dmin/x` for `/api/admin`, gets `400` right after the endpoint match. An endpoint `path` must be in canonical form itself: `/a//b`, `/a;b`, `/%61` and `/a\b` do not load, while `/a/`, `/a%20b` and `/` do.
+
+The HTTP library of the gateway refuses some requests before the gateway sees them. These answers have an empty body, carry no `x-request-id` and write no log line:
+
+- `400` for a header value that holds NUL, a bare CR, another control byte or DEL; a header name with a space or a byte that is not ASCII; a folded header line; two `Content-Length` values that differ; a `Transfer-Encoding` that does not end in `chunked`; and a raw space in the request target;
+- `414` for a request target above 65534 bytes;
+- `431` for more than 100 header fields, or a header section of about a megabyte;
+- over HTTP/2, `431` for a header list above 16384 bytes, counted with 32 bytes per field and with the path, and a much larger one ends the connection.
+
+Header values with bytes from `0x80` to `0xff`, such as UTF-8 text, are forwarded unchanged.
+
 ### Logs and secrets
 
 The gateway writes its logs as JSON lines, and no line, at any log level and from the gateway or from the libraries it uses, holds:
@@ -231,26 +253,32 @@ An endpoint may now name several upstream URLs with `targets` instead of `base`.
 
 A secret can now come from a variable or a file, and the header form of `auth` is stricter: a config with an empty `expected_value`, one that starts or ends with a space or a tab, or a `header_name` that is not a valid HTTP header name no longer loads. Such an endpoint could never be passed, or let a request with an empty header through.
 
+The gateway now refuses requests it used to forward: a request target above 8192 bytes gets `414`, header fields above 16384 bytes get `431`, a request with both `Content-Length` and `Transfer-Encoding` or with two `Host` headers gets `400`, and a path with an invalid percent escape or with a dot segment written with `%2f`, `%5c` or `;` gets `400`. A request can now match a longer endpoint than before, because its path is compared in canonical form, so `/api/%61dmin` now reaches the endpoint `/api/admin` and its `auth`. An endpoint `path` that is not in canonical form, such as `/a//b` or `/a;b`, no longer loads.
+
 The log field `gateway.upstream_url` no longer holds the query string or the user information of the URL, and the `error` field of the `Upstream request failed` line no longer holds the URL. A log query that read a parameter from them must read it elsewhere.
 
 The same rule applies when you go back to an older version: an older binary does not load a config that uses a field added in a newer version, so roll the config back together with the binary.
 
 ## Gateway answers
 
-The gateway checks each proxied request in this order, and the first check that fails gives the answer. Every answer carries `x-request-id`, and only `405` and `429` carry a header of their own.
+The gateway checks each proxied request in this order, and the first check that fails gives the answer. Every answer the gateway gives carries `x-request-id`, and only `405` and `429` carry a header of their own. The one exception is a request the HTTP library refuses before the gateway sees it, as [Request limits](#request-limits) lists: that answer carries no `x-request-id`.
 
 | Order | Check | Status | Cause |
 | --- | --- | --- | --- |
-| 1 | path | `400` | The request path holds a `.` or `..` segment, also when written as `%2e`. |
-| 2 | endpoint match | `404` | No endpoint `path` matches the request path. |
-| 3 | method | `405` | The endpoint has `methods` and the request method is not in it. The answer carries `Allow`. |
-| 4 | rate limit | `429` | The client's bucket for the endpoint is empty. The answer carries `Retry-After`. |
-| 5 | auth | `401` | The endpoint has `auth` and the request lacks the header or holds a wrong value. |
-| 6 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
-| 7 | body size | `413` | The request body is larger than `max_body_bytes`. |
-| 8 | target selection | `503` | The endpoint has `circuit_breaker` and every one of its targets is open. No upstream is called. |
-| 9 | upstream | `502` | The last upstream attempt failed for a reason other than a timeout, such as a refused connection. |
-| 9 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
+| 1 | request target size | `414` | The path and the query string hold more than 8192 bytes. |
+| 2 | header size | `431` | The header fields other than `x-request-id` hold more than 16384 bytes. |
+| 3 | framing headers | `400` | The request holds both `Content-Length` and `Transfer-Encoding`, or more than one `Host`. |
+| 4 | path | `400` | The request path holds a `.` or `..` segment, also when written with `%2e`, `%2f` or `%5c` or followed by `;`, or an invalid percent escape. |
+| 5 | endpoint match | `404` | No endpoint `path` matches the canonical form of the request path. |
+| 6 | path prefix | `400` | The endpoint has `strip_prefix` and the request path matches it only in canonical form. |
+| 7 | method | `405` | The endpoint has `methods` and the request method is not in it. The answer carries `Allow`. |
+| 8 | rate limit | `429` | The client's bucket for the endpoint is empty. The answer carries `Retry-After`. |
+| 9 | auth | `401` | The endpoint has `auth` and the request lacks the header or holds a wrong value. |
+| 10 | concurrency limits | `503` | The top-level `max_concurrent_requests` is full, checked first, or the endpoint's is full. |
+| 11 | body size | `413` | The request body is larger than `max_body_bytes`. |
+| 12 | target selection | `503` | The endpoint has `circuit_breaker` and every one of its targets is open. No upstream is called. |
+| 13 | upstream | `502` | The last upstream attempt failed for a reason other than a timeout, such as a refused connection. |
+| 13 | upstream | `504` | `connect_ms`, `response_ms` or `total_ms` passed before the upstream sent its response headers. |
 
 A `total_ms` that passes after the headers closes the connection in the middle of the body instead. `/healthz` and `/readyz` are answered before every check above.
 
