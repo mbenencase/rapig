@@ -2,7 +2,7 @@
 
 **Approved**: 2026-12-13 - user: "Start working on it and follow all the recommended."
 **Settled mid-build:** none
-**Review:** not sent yet
+**Review:** sent at a710810 - reviewed: the work does what the plan asks; 1 finding, low: `--shutdown-timeout 0` can write `Shutdown timeout passed` with nothing in flight (1 of 6 probe runs); notes include a port race in the `free_addr` test helper that failed 1 of 3 runs under CPU load - see `review.md`
 **Fix pass:** not made yet
 **Break the plan:** round 1 - critical: 0, high: 2 - H1 a total timeout after the headers is invisible to an HTTP/1.0 client, which reads `200`, data and a clean end of stream, so a front proxy that speaks HTTP/1.0 relays a cut body as complete: criterion 5, Landing door 2 and the Assumptions row now promise a detectable cut only to an HTTP/1.1 client or a response with `Content-Length`, and criterion 8 makes the README and its upgrade note say a front proxy must speak HTTP/1.1. H2 the default `response_ms` of 30 s cuts an upload that takes longer, because the request body is sent inside the upstream call and the upstream answers only after it: criterion 3 names the upload time, and criterion 8 makes the upgrade note say an endpoint that takes uploads longer than 30 s must raise `response_ms` and `total_ms`. Checked and held: a stalled reader returns its concurrency slot at the timeout, the arithmetic of criteria 21, 22 and 25, the `/healthz/` example
 
