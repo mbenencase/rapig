@@ -2367,6 +2367,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_longest_matching_endpoint_gets_the_request_through_the_router() {
+        let upstreams = [
+            spawn_counting_upstream().await,
+            spawn_counting_upstream().await,
+            spawn_counting_upstream().await,
+        ];
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{}", "path": "/api" }},
+               {{ "base": "http://{}", "path": "/api/v1" }},
+               {{ "base": "http://{}", "path": "/api/v1/users" }}"#,
+            upstreams[0].0, upstreams[1].0, upstreams[2].0
+        ));
+
+        for (path, expected) in [
+            ("/api/v1/users/7", Some(2)),
+            ("/api/v1/usersx", Some(1)),
+            ("/api/v2", Some(0)),
+            ("/apix", None),
+        ] {
+            let before: Vec<usize> = upstreams
+                .iter()
+                .map(|(_, hits)| hits.load(Ordering::SeqCst))
+                .collect();
+            let (status, _, _) = send(app.clone(), with_method("GET", path)).await;
+            let after: Vec<usize> = upstreams
+                .iter()
+                .map(|(_, hits)| hits.load(Ordering::SeqCst))
+                .collect();
+            let grown: Vec<usize> = (0..3)
+                .filter(|&index| after[index] > before[index])
+                .collect();
+            match expected {
+                Some(index) => {
+                    assert_eq!(status, StatusCode::OK, "{path}");
+                    assert_eq!(grown, [index], "{path}");
+                }
+                None => {
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+                    assert!(grown.is_empty(), "{path}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_not_found_endpoint() {
         let raw_config = r#"{ "endpoints": [] }"#;
         let config = parse_config_from_str(raw_config).unwrap();

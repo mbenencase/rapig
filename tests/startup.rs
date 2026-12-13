@@ -3591,3 +3591,407 @@ fn test_sighup_before_the_gateway_listens_leads_to_one_reload() {
     assert_no_reload_line(&child, Duration::from_secs(1));
     assert!(!child.exited());
 }
+
+fn status_line(response: &str) -> &str {
+    response.lines().next().unwrap_or_default()
+}
+
+fn assert_nothing_seen(seen: &mpsc::Receiver<String>, what: &str) {
+    if let Ok(head) = seen.recv_timeout(Duration::from_millis(100)) {
+        panic!("{what} saw {head}");
+    }
+}
+
+fn lines_with_request_id(output: &str, request_id: &str) -> Vec<String> {
+    let field = format!(r#""request_id":"{request_id}""#);
+    output
+        .lines()
+        .filter(|line| line.contains(&field))
+        .map(str::to_string)
+        .collect()
+}
+
+fn stop(child: Gateway) -> String {
+    send_signal(&child, "TERM");
+    let (code, _, output) = exit_within(child, Duration::from_secs(10));
+    assert_eq!(code, Some(0), "{output}");
+    output
+}
+
+#[test]
+fn test_longest_matching_endpoint_gets_the_request_through_the_binary() {
+    let dir = work_dir("routing");
+    let upstreams = [echo_upstream(), echo_upstream(), echo_upstream()];
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{}", "path": "/api" }},
+                {{ "base": "http://{}", "path": "/api/v1" }},
+                {{ "base": "http://{}", "path": "/api/v1/users" }}
+            ] }}"#,
+            upstreams[0].0, upstreams[1].0, upstreams[2].0
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    for (path, expected) in [
+        ("/api/v1/users/7", Some(2)),
+        ("/api/v1/usersx", Some(1)),
+        ("/api/v2", Some(0)),
+        ("/apix", None),
+    ] {
+        let response = get(&addr, path, &[]);
+        match expected {
+            Some(index) => {
+                assert_eq!(status_line(&response), "HTTP/1.1 200 OK", "{path}");
+                let head = upstreams[index]
+                    .1
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                assert!(
+                    head.starts_with(&format!("get {path} http/1.1\r\n")),
+                    "{head}"
+                );
+            }
+            None => assert_eq!(status_line(&response), "HTTP/1.1 404 Not Found"),
+        }
+        for (_, seen) in &upstreams {
+            assert_nothing_seen(seen, path);
+        }
+    }
+    stop(child);
+}
+
+#[test]
+fn test_strip_prefix_sends_the_rest_of_the_path_and_the_query_through_the_binary() {
+    let dir = work_dir("strip-prefix");
+    let (upstream, seen) = echo_upstream();
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{upstream}/root", "path": "/svc", "strip_prefix": true }}
+            ] }}"#
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    for (path, upstream_path) in [
+        ("/svc/a/b?x=1", "/root/a/b?x=1"),
+        ("/svc/", "/root/"),
+        ("/svc", "/root"),
+    ] {
+        let response = get(&addr, path, &[]);
+        assert_eq!(status_line(&response), "HTTP/1.1 200 OK", "{path}");
+        let head = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            head.starts_with(&format!("get {upstream_path} http/1.1\r\n")),
+            "{head}"
+        );
+    }
+    stop(child);
+}
+
+#[test]
+fn test_refused_requests_get_the_documented_answer_through_the_binary() {
+    let dir = work_dir("refusals");
+    let (methods_up, methods_seen) = echo_upstream();
+    let (body_up, body_seen) = echo_upstream();
+    let (limited_up, limited_seen) = echo_upstream();
+    let (slow, accepted) = upstream(Some(Duration::from_secs(1)));
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "max_body_bytes": 8, "endpoints": [
+                {{ "base": "http://{methods_up}", "path": "/methods", "methods": ["GET"] }},
+                {{ "base": "http://{body_up}", "path": "/body" }},
+                {{ "base": "http://{limited_up}", "path": "/limited",
+                   "rate_limit": {{ "requests": 2, "per_seconds": 60 }} }},
+                {{ "base": "http://{slow}", "path": "/busy", "max_concurrent_requests": 1 }}
+            ] }}"#
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let refused = exchange(
+        &addr,
+        b"POST /methods HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\nx-request-id: c3-method\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(status_line(&refused), "HTTP/1.1 405 Method Not Allowed");
+    assert!(refused.contains("\r\nallow: GET\r\n"), "{refused}");
+    assert_nothing_seen(&methods_seen, "/methods");
+
+    let declared = exchange(
+        &addr,
+        b"POST /body HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\nx-request-id: c3-length\r\nContent-Length: 9\r\n\r\n123456789",
+    );
+    assert_eq!(status_line(&declared), "HTTP/1.1 413 Payload Too Large");
+    assert_nothing_seen(&body_seen, "/body with Content-Length");
+    let chunked = exchange(
+        &addr,
+        b"POST /body HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\nx-request-id: c3-chunked\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n",
+    );
+    assert_eq!(status_line(&chunked), "HTTP/1.1 413 Payload Too Large");
+    assert_nothing_seen(&body_seen, "/body chunked");
+
+    for _ in 0..2 {
+        assert_eq!(status_line(&get(&addr, "/limited", &[])), "HTTP/1.1 200 OK");
+        limited_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let limited = get(&addr, "/limited", &["x-request-id: c3-rate"]);
+    assert_eq!(status_line(&limited), "HTTP/1.1 429 Too Many Requests");
+    assert!(limited.contains("\r\nretry-after: "), "{limited}");
+    assert_nothing_seen(&limited_seen, "/limited");
+
+    let held_addr = addr.clone();
+    let held = thread::spawn(move || get(&held_addr, "/busy", &[]));
+    accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+    let busy = get(&addr, "/busy", &["x-request-id: c3-busy"]);
+    assert_eq!(status_line(&busy), "HTTP/1.1 503 Service Unavailable");
+    assert!(accepted.try_recv().is_err());
+    assert!(held.join().unwrap().ends_with("slow ok"));
+    assert!(get(&addr, "/busy", &[]).ends_with("slow ok"));
+    accepted.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    for response in [&refused, &declared, &chunked, &limited, &busy] {
+        assert!(response.contains("\r\nx-request-id: c3-"), "{response}");
+    }
+    let output = stop(child);
+    for (request_id, status) in [
+        ("c3-method", 405),
+        ("c3-length", 413),
+        ("c3-chunked", 413),
+        ("c3-rate", 429),
+        ("c3-busy", 503),
+    ] {
+        let lines = lines_with_request_id(&output, request_id);
+        assert_eq!(lines.len(), 1, "{request_id}: {output}");
+        assert!(
+            lines[0].contains(&format!(r#""http.status_code":{status}"#)),
+            "{lines:?}"
+        );
+    }
+}
+
+type Backlog = (
+    String,
+    tokio::runtime::Runtime,
+    tokio::net::TcpListener,
+    Vec<tokio::net::TcpStream>,
+);
+
+fn full_backlog() -> Backlog {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (listener, fillers) = runtime.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut fillers = Vec::new();
+        while let Ok(Ok(filler)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            fillers.push(filler);
+            assert!(fillers.len() < 16, "the accept queue never filled");
+        }
+        (listener, fillers)
+    });
+    let addr = listener.local_addr().unwrap().to_string();
+    (addr, runtime, listener, fillers)
+}
+
+#[test]
+fn test_each_timeout_answers_504_through_the_binary() {
+    let dir = work_dir("timeouts");
+    let (silent, _accepted) = upstream(None);
+    let (full, _runtime, _listener, _fillers) = full_backlog();
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [
+                {{ "base": "http://{silent}", "path": "/response", "timeouts": {{ "response_ms": 300 }} }},
+                {{ "base": "http://{silent}", "path": "/total",
+                   "timeouts": {{ "response_ms": 5000, "total_ms": 300 }} }},
+                {{ "base": "http://{full}", "path": "/connect", "timeouts": {{ "connect_ms": 300 }} }}
+            ] }}"#
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+
+    let cases = ["response", "total", "connect"];
+    for cause in cases {
+        let started = Instant::now();
+        let response = get(
+            &addr,
+            &format!("/{cause}"),
+            &[&format!("x-request-id: c4-{cause}")],
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(status_line(&response), "HTTP/1.1 504 Gateway Timeout");
+        assert!(elapsed >= Duration::from_millis(300), "{cause} {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2300), "{cause} {elapsed:?}");
+    }
+    let output = stop(child);
+    for cause in cases {
+        let lines = lines_with_request_id(&output, &format!("c4-{cause}"));
+        assert_eq!(lines.len(), 1, "{output}");
+        assert!(lines[0].contains(r#""level":"ERROR""#), "{lines:?}");
+        assert!(
+            lines[0].contains(r#""message":"Upstream did not answer in time""#),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(&format!(r#""gateway.timeout":"{cause}""#)),
+            "{lines:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn client_connections(child: &Gateway, port: u16) -> usize {
+    let pid = child.child.id();
+    let inodes: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|target| {
+            let target = target.to_string_lossy().into_owned();
+            Some(
+                target
+                    .strip_prefix("socket:[")?
+                    .strip_suffix(']')?
+                    .to_string(),
+            )
+        })
+        .collect();
+    let local_port = format!(":{port:04X}");
+    ["tcp", "tcp6"]
+        .iter()
+        .filter_map(|table| fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    line.split_whitespace()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|fields| {
+            fields
+                .get(1)
+                .is_some_and(|local| local.ends_with(&local_port))
+        })
+        .filter(|fields| fields.get(3).is_some_and(|state| state == "01"))
+        .filter(|fields| fields.get(9).is_some_and(|inode| inodes.contains(inode)))
+        .count()
+}
+
+fn read_response(stream: &mut TcpStream) -> String {
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut byte).unwrap(), 1, "the connection closed");
+        seen.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |value| value.trim().parse().unwrap());
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).unwrap();
+    seen.extend_from_slice(&body);
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_one_client_connection_carries_many_requests_through_the_binary() {
+    let dir = work_dir("keep-alive");
+    let (upstream, _seen) = echo_upstream();
+    locked_config(&dir, &upstream, r#""expected_value": "open""#);
+    let addr = free_addr();
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+    let child = serving_gateway(&dir, &["--listen-addr", &addr], &[], &addr);
+    let listening = socket_count(&child);
+    assert_eq!(client_connections(&child, port), 0);
+
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    for index in 0..20 {
+        let (key, expected) = if index % 2 == 0 {
+            ("open", "HTTP/1.1 200 OK")
+        } else {
+            ("wrong", "HTTP/1.1 401 Unauthorized")
+        };
+        stream
+            .write_all(
+                format!("GET /up HTTP/1.1\r\nHost: gateway\r\nx-key: {key}\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
+        let response = read_response(&mut stream);
+        assert_eq!(status_line(&response), expected, "request {index}");
+        assert_eq!(client_connections(&child, port), 1, "request {index}");
+    }
+    assert_eq!(socket_count(&child), listening);
+    drop(stream);
+    stop(child);
+}
+
+#[test]
+fn test_a_refused_target_is_retried_and_counted_through_the_binary() {
+    let dir = work_dir("refused-target");
+    let (alive, seen) = echo_upstream();
+    fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{ "endpoints": [
+                {{ "targets": ["http://127.0.0.1:1", "http://{alive}"], "path": "/pair",
+                   "circuit_breaker": {{ "failures": 1, "open_ms": 60000 }},
+                   "retries": {{ "per_request": 1, "budget_percent": 100 }} }}
+            ] }}"#
+        ),
+    )
+    .unwrap();
+    let (addr, metrics_addr) = (free_addr(), free_addr());
+    let child = serving_gateway(
+        &dir,
+        &["--listen-addr", &addr, "--metrics-addr", &metrics_addr],
+        &[],
+        &addr,
+    );
+
+    let response = get(&addr, "/pair", &[]);
+    assert_eq!(status_line(&response), "HTTP/1.1 200 OK", "{response}");
+    assert!(response.ends_with("\r\n\r\nok"), "{response}");
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let metrics = get(&metrics_addr, "/metrics", &[]);
+    assert!(
+        metrics.contains("\nrapig_upstream_errors_total{endpoint=\"/pair\",error=\"connect\"} 1\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("\nrapig_http_requests_total{endpoint=\"/pair\",status=\"200\"} 1\n"),
+        "{metrics}"
+    );
+    stop(child);
+}
