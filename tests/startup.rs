@@ -834,3 +834,23 @@ fn test_second_signal_ends_the_drain() {
     assert!(exited - second < Duration::from_secs(2), "{output}");
     assert!(!output.contains("Shutdown timeout passed"), "{output}");
 }
+
+#[test]
+fn test_health_routes_belong_to_the_gateway() {
+    let dir = work_dir("health-routes");
+    fs::write(dir.join("config.json"), EMPTY_CONFIG).unwrap();
+    let addr = free_addr();
+    let (response, output) =
+        request_gateway(&dir, &["--listen-addr", &addr], &[], &addr, "/healthz");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}{output}");
+    assert!(response.ends_with("\r\n\r\nok"), "{response}");
+
+    fs::write(
+        dir.join("config.json"),
+        r#"{ "endpoints": [{ "base": "http://host", "path": "/readyz" }] }"#,
+    )
+    .unwrap();
+    let (code, output) = run_gateway(&dir, &[], &[]);
+    assert_eq!(code, Some(1), "{output}");
+    assert_one_error_line(&output, &["endpoints[0].path", "kept for the gateway"]);
+}

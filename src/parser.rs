@@ -68,6 +68,7 @@ const METHODS: [&str; 9] = [
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
 ];
 
+const GATEWAY_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 const MAX_CONCURRENT_REQUESTS: usize = 1_000_000;
 const MAX_RATE_LIMIT_REQUESTS: u64 = 1_000_000;
 const MAX_RATE_LIMIT_PER_SECONDS: u64 = 86_400;
@@ -136,6 +137,11 @@ fn validate(config: &Config) -> Result<(), String> {
         }
         if !endpoint.path.starts_with('/') {
             problems.push(format!("endpoints[{index}].path must start with `/`"));
+        }
+        if GATEWAY_PATHS.contains(&endpoint.path.as_str()) {
+            problems.push(format!(
+                "endpoints[{index}].path is kept for the gateway's own health route"
+            ));
         }
         if let Some(cause) = endpoint.methods.as_deref().and_then(methods_problem) {
             problems.push(format!("endpoints[{index}].methods {cause}"));
@@ -710,6 +716,22 @@ mod tests {
             "rate_limit": { "requests": 5, "per_seconds": 1, "burst": 9 } }] }"#;
         let error = parse_config_from_str(raw).expect_err("the config must not load");
         assert!(error.contains("unknown field `burst`"), "{error}");
+    }
+
+    #[test]
+    fn test_health_paths_are_kept_for_the_gateway() {
+        for path in ["/readyz", "/healthz"] {
+            let problems = problems_of(&format!(r#"{{ "base": "http://a", "path": "{path}" }}"#));
+            assert_eq!(
+                problems,
+                "endpoints[0].path is kept for the gateway's own health route"
+            );
+        }
+
+        for path in ["/healthz/", "/health", "/readyz/x", "/HEALTHZ"] {
+            let raw = format!(r#"{{ "endpoints": [{{ "base": "http://a", "path": "{path}" }}] }}"#);
+            assert!(parse_config_from_str(&raw).is_ok(), "{path}");
+        }
     }
 
     #[test]

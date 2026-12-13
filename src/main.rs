@@ -6,6 +6,7 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::Response,
+    routing::get,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use parser::Config;
@@ -426,11 +427,17 @@ fn app_router(config: Config) -> Result<Router, String> {
     });
 
     Ok(Router::new()
+        .route("/healthz", get(health_handler))
+        .route("/readyz", get(health_handler))
         .fallback(proxy_handler)
         .layer(PropagateRequestIdLayer::new(REQUEST_ID.clone()))
         .layer(SetRequestIdLayer::new(REQUEST_ID.clone(), MakeRequestUuid))
         .layer(MapRequestLayer::new(drop_invalid_request_id))
         .with_state(state))
+}
+
+async fn health_handler() -> &'static str {
+    "ok"
 }
 
 fn is_valid_request_id(value: &HeaderValue) -> bool {
@@ -2483,5 +2490,103 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
         }
         assert_eq!(hits.load(Ordering::Relaxed), 1000);
+    }
+
+    #[tokio::test]
+    async fn test_health_routes_answer_ok_without_an_upstream() {
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/" }}"#
+        ));
+
+        for uri in ["/healthz", "/readyz", "/readyz?probe=1"] {
+            let (status, headers, body) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(body, "ok", "{uri}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+            assert_eq!(request_ids(&headers).len(), 1);
+        }
+
+        let (status, headers, body) = send(app.clone(), with_method("HEAD", "/readyz")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "");
+        assert_eq!(request_ids(&headers).len(), 1);
+
+        let (status, headers, _) = send(app, get_with_request_id("/healthz", b"probe-1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(request_ids(&headers), ["probe-1"]);
+        assert!(captured_logs().lines_for("probe-1").is_empty());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let empty = app_router(parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap()).unwrap();
+        for uri in ["/healthz", "/readyz"] {
+            let (status, _, body) = send(empty.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(body, "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_health_routes_allow_only_get_and_head() {
+        let app = app_router(parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap()).unwrap();
+
+        for (method, uri) in [("POST", "/healthz"), ("DELETE", "/readyz")] {
+            let (status, headers, _) = send(app.clone(), with_method(method, uri)).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+            assert_eq!(headers[header::ALLOW], "GET,HEAD");
+            assert_eq!(request_ids(&headers).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_health_routes_skip_limits_rates_and_auth() {
+        let upstream = spawn_gated_upstream().await;
+        let app = limited_gateway(r#""max_concurrent_requests": 1,"#, upstream.addr, "");
+        let held = in_flight(&app, "/a/hold");
+        upstream.wait_for_hits(1).await;
+        let (status, _, _) = send(app.clone(), with_method("GET", "/healthz")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(app.clone(), with_method("GET", "/b")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        upstream.gate.add_permits(1);
+        assert_eq!(held.await.unwrap().0, StatusCode::OK);
+
+        let (counting, hits) = spawn_counting_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{counting}", "path": "/",
+                  "auth": {{ "header_name": "x-key", "expected_value": "open" }},
+                  "rate_limit": {{ "requests": 1, "per_seconds": 60 }} }}"#
+        ));
+        for _ in 0..20 {
+            let (status, _, _) = send(app.clone(), from_peer("GET", "/readyz", "192.0.2.20")).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let mut request = from_peer("GET", "/up", "192.0.2.20");
+        request
+            .headers_mut()
+            .insert("x-key", HeaderValue::from_static("open"));
+        let (status, _, _) = send(app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_paths_below_the_health_routes_are_not_health_routes() {
+        let app = app_router(parse_config_from_str(r#"{ "endpoints": [] }"#).unwrap()).unwrap();
+        for uri in ["/healthz/", "/healthz/x", "/readyz/"] {
+            let (status, _, _) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        let (upstream, hits) = spawn_counting_upstream().await;
+        let app = gateway_with(&format!(
+            r#"{{ "base": "http://{upstream}", "path": "/" }}"#
+        ));
+        for uri in ["/healthz/", "/healthz/x"] {
+            let (status, _, body) = send(app.clone(), with_method("GET", uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(body, "upstream saw GET");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 }
